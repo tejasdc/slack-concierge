@@ -5,6 +5,7 @@ import {inflateRawSync} from 'node:zlib';
 import {Database} from 'bun:sqlite';
 import {db} from './state-database';
 import {log} from './log';
+import {awaitingOutside} from './storage-observation';
 import type {CapabilitySource} from './session-capability-client';
 import {indexedArchiveSource} from './archive-search-source';
 import {embedWithWorkersAi,workersAiEmbeddingsEnabled,workersAiEmbeddingsServe,WORKERS_AI_EMBEDDING_MODEL} from './workers-ai';
@@ -270,9 +271,16 @@ export class MeaningIndex {
     }
     const write=this.store.query('INSERT OR REPLACE INTO documents(key,digest,vector) VALUES(?,?,?)');
     for(let start=0;start<missing.length;start+=this.engine.batch){
-      while(this.searching>0)await Bun.sleep(50);
       const batch=missing.slice(start,start+this.engine.batch);
-      const vectors=await this.engine.embed(batch.map(item=>this.engine.documentPrefix+item.text.slice(0,PASSAGE_CHARS)));
+      // The embedding engine is another process (or Workers AI): a request that asks for these
+      // vectors waits for it, and for searches ahead of it, without using the owner. After his
+      // taste profile changed, the first requirements read re-embedded its passages for 10.4 s
+      // with no loop lag and no ledger call, and was counted as a slow owner request (work-flow
+      // supervisor incident 3f1fe8b4, 2026-11-29).
+      const vectors=await awaitingOutside(async()=>{
+        while(this.searching>0)await Bun.sleep(50);
+        return this.engine.embed(batch.map(item=>this.engine.documentPrefix+item.text.slice(0,PASSAGE_CHARS)));
+      });
       this.store.transaction(()=>{for(const [index,item] of batch.entries()){write.run(item.key,item.digest,new Uint8Array(vectors[index]!.buffer));out.set(item.key,vectors[index]!);}})();
     }
     return out;
@@ -440,7 +448,7 @@ export class MeaningIndex {
     let vector:Float32Array;
     const embedStarted=performance.now();
     this.searching++;
-    try{[vector]=(await this.questions.embed([this.questions.queryPrefix+query.slice(0,PASSAGE_CHARS)],6_000)) as [Float32Array];}
+    try{[vector]=(await awaitingOutside(()=>this.questions.embed([this.questions.queryPrefix+query.slice(0,PASSAGE_CHARS)],6_000))) as [Float32Array];}
     catch(error){return {available:false,hits:[],reason:`Meaning search unavailable: ${error instanceof Error?error.message:String(error)}`,indexed,pending:!this.caughtUp};}
     finally{this.searching--;if(timing)timing.embed_ms=Math.round(performance.now()-embedStarted);}
     const rankStarted=performance.now();
@@ -454,7 +462,7 @@ export class MeaningIndex {
   /** A question embedded at search priority: indexing steps aside for it as it does for a search, where queryVectors waits behind searches. */
   async questionVector(query:string):Promise<Float32Array> {
     this.searching++;
-    try{const [vector]=await this.questions.embed([this.questions.queryPrefix+query.slice(0,PASSAGE_CHARS)],6_000) as [Float32Array];return vector;}
+    try{const [vector]=await awaitingOutside(()=>this.questions.embed([this.questions.queryPrefix+query.slice(0,PASSAGE_CHARS)],6_000)) as [Float32Array];return vector;}
     finally{this.searching--;}
   }
   async searchVector(vector:Float32Array,limit:number):Promise<MeaningSearch> {

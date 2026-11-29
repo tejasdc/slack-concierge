@@ -95,6 +95,21 @@ try {
   assert.ok(readDeclared > 0 && ownerSource.slice(readDeclared, searchRead).includes('awaitingOutside(async()=>{'),
     'the search read is awaited as outside work');
 
+  // Embeddings come from the embedding engine, another process. The first requirements read after
+  // his taste profile changed waited 10.4 s for it with no loop lag and no ledger call, and was
+  // counted as a slow owner request (work-flow supervisor incident 3f1fe8b4, 2026-11-29), so every
+  // embedding a request can wait for must stay inside the outside-wait accounting.
+  const meaningSource = readFileSync(join(import.meta.dir, '..', 'src', 'meaning-index.ts'), 'utf8');
+  const indexClass = meaningSource.slice(meaningSource.indexOf('export class MeaningIndex'));
+  for (const method of ['async search(', 'async questionVector(', 'async documentVectors(']) {
+    const from = indexClass.indexOf(method);
+    assert.ok(from > 0, `the meaning index still has ${method}`);
+    const body = indexClass.slice(from, indexClass.indexOf('\n  }\n', from));
+    const embeds = body.split('.embed(').length - 1;
+    assert.ok(embeds > 0, `${method} still asks the embedding engine`);
+    assert.equal(body.split(/awaitingOutside\((?:async)?\(\)=>/).length - 1, embeds, `${method} awaits the embedding engine as outside work`);
+  }
+
   const failures = storageObservationFailures();
   assert.equal(observeStorageOperation('sink-failure', () => 42, () => { throw new Error('sink down'); }), 42);
   assert.equal(storageObservationFailures(), failures + 1);
