@@ -6,7 +6,10 @@ import {comparisonContext,type ComparisonContext} from './lab-invocation-facts';
 import {isLiveCommandTurn} from './claude-terminal-process';
 
 type Source={inputId:string;runId:string};
-type Authority={agent:boolean;principal?:AgentPrincipal;source?:Source;invalid?:string;expired?:boolean};
+// `reader` is the request's resolved reader, kept so a page that checks forty rows reads the agent's
+// own input and turn once, not forty times: re-reading them per receipt spent the Inbox router's
+// receipt page past its byte budget for agent browsers, refused every read (2026-11-29).
+type Authority={agent:boolean;principal?:AgentPrincipal;source?:Source;invalid?:string;expired?:boolean;reader?:Reader};
 type Reader={kind:'trusted'}|{kind:'unknown'}|{kind:'actor';input:AcceptedSessionInput;turn:any;comparison:ComparisonContext|null};
 const authority=contentReaderScope as import('node:async_hooks').AsyncLocalStorage<Authority>;
 export {outsideContentReader};
@@ -37,17 +40,22 @@ export function trustedContentReader():boolean {const scope=authority.getStore()
 /** Called after the communication command has checked its ordinary source contract. */
 export function adoptContentSource(source:Source):void {
  const existing=authority.getStore();
- if(existing&&!existing.expired){existing.agent=true;existing.source=source;contentReader();}
+ if(existing&&!existing.expired){existing.agent=true;existing.source=source;delete existing.reader;contentReader();}
 }
 export function verifiedContentSource(source:Source):{inputId:string;runId:string;sessionId:number} {
  return withContentSource(source,()=>{const reader=contentReader();if(reader.kind!=='actor')throw new LabDisclosureError('AGENT_SOURCE_REQUIRED');return {...source,sessionId:reader.input.session_id};});
 }
 export function withContentSource<T>(source:Source,work:()=>T):T {
  const existing=authority.getStore();
- return scoped({...existing,agent:true,source,expired:false},()=>{contentReader();return work();});
+ const {reader:_inherited,...outer}=existing??{agent:true};
+ return scoped({...outer,agent:true,source,expired:false},()=>{contentReader();return work();});
 }
 export function contentReader():Reader {
  const scope=authority.getStore();if(!scope||scope.expired)return {kind:'trusted'};if(scope.invalid)throw new LabDisclosureError(scope.invalid);if(!scope.agent)return {kind:'trusted'};
+ if(scope.reader)return scope.reader;
+ return scope.reader=resolveReader(scope);
+}
+function resolveReader(scope:Authority):Reader {
  let input=scope.source?getAcceptedSessionInput(scope.source.inputId):null;
  const turnId=input?.turn_id??(input?.steering_id?(db.query('SELECT turn_id FROM turn_steering_messages WHERE id=?').get(input.steering_id) as any)?.turn_id:null);
  let turn=turnId?db.query('SELECT * FROM turns WHERE id=?').get(turnId) as any:null;
