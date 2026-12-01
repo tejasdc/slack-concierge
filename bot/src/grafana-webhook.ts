@@ -38,6 +38,9 @@ export const GRAFANA_CONDITIONS: Readonly<Record<string, string>> = {
   RecurringMacJobFailedWhileAwake: "A stopped Mac scheduled job last exited unsuccessfully while awake observations were current.",
   RecurringMacJobStaleWhileAwake: "A Mac interval job missed repeated starts while awake observations were current.",
   RecurringMacObservationMissing: "The Mac recurring-job report has not reached the server for more than a day; sleep and connectivity must be distinguished.",
+  TailscalePeerKeyExpiring: "A machine Concierge depends on (normally his Mac) has a Tailscale key that expired or expires within 7 days; once expired the server cannot reach it and Mac conversations fail. Only Tejas can fix it: log in to Tailscale on that machine, then disable key expiry for it in the Tailscale admin console.",
+  ConciergePeerUnreachable: "For over an hour the server could not reach Concierge on a peer machine (normally his Mac) although Tailscale shows it awake or its key expired. If its key expired, Tejas must log in to Tailscale on the Mac and disable key expiry; otherwise repair the Mac's Concierge over SSH. A sleeping Mac never raises this.",
+  TailscalePeerEvidenceUnavailable: "The server cannot read Tailscale status or Concierge's peer list, or a peer's address is no longer in the tailnet, so Mac key expiry and reachability are unknown.",
   TestAlert: "Grafana contact test.",
   ConciergeWebhookAcceptance: "Grafana firing and recovery acceptance test.",
 };
