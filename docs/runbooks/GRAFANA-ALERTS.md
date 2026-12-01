@@ -47,6 +47,13 @@ alert. The old Slack design is historical reference only.
   half hour on isolated one-minute app stalls; that name stays accepted only so its last
   recovery is received. Thresholds and their history replay: remote-box
   `docs/observability.md#logging-cost`.
+- `TailscalePeerKeyExpiring`, `ConciergePeerUnreachable` and
+  `TailscalePeerEvidenceUnavailable` enter that same queue. The first warns 7 days before a
+  Concierge peer's Tailscale key expires (or once it has); the second fires after an hour in
+  which the peer's Concierge did not answer while Tailscale shows the machine awake or
+  expired, never for a sleeping Mac [decision: sleeping-peer-is-not-a-notice]. Logging in to
+  Tailscale on the Mac is a step only Tejas can take, so the Repair agent asks him for it in
+  his Inbox. Signals and thresholds: remote-box `docs/observability.md#tailscale-peers`.
 - Reserved `TestAlert` and `ConciergeWebhookAcceptance` are receipt-only: no human
   thread, repair notice, or investigator starts.
 
