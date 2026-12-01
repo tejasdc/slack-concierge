@@ -9,7 +9,7 @@ import {scheduledFiringEvidence} from '../src/scheduled-firing-evidence';
 
 const db=new Database(':memory:');
 db.exec(`CREATE TABLE turns(id INTEGER PRIMARY KEY,session_id INTEGER,status TEXT,accepted_input_id TEXT,native_run_id TEXT,saved_kind TEXT,
-  saved_root_id INTEGER,saved_sequence INTEGER,saved_fire_at_ms INTEGER,started_at TEXT,ended_at TEXT,provider_duration_ms INTEGER,agent_text TEXT);
+  saved_root_id INTEGER,saved_sequence INTEGER,saved_fire_at_ms INTEGER,started_at TEXT,provider_started_at TEXT,provider_input_acknowledged_at TEXT,ended_at TEXT,provider_duration_ms INTEGER,agent_text TEXT);
   CREATE TABLE session_owner_events(sequence INTEGER PRIMARY KEY,turn_id INTEGER,kind TEXT,payload_json TEXT)`);
 const declare=(turnId:number,payload:Record<string,unknown>)=>db.query("INSERT INTO session_owner_events(turn_id,kind,payload_json) VALUES (?,'turn_outcome',?)").run(turnId,JSON.stringify(payload));
 const add=(row:Record<string,unknown>)=>{const keys=Object.keys(row);
@@ -17,7 +17,7 @@ const add=(row:Record<string,unknown>)=>{const keys=Object.keys(row);
 
 // The real shape of concierge:10173 on 2026-12-01.
 add({id:1,session_id:1,status:'done',accepted_input_id:'saved-repeat:1:0',native_run_id:'root',saved_kind:'scheduled',saved_root_id:1,saved_sequence:0,saved_fire_at_ms:1,started_at:'2026-11-01 06:00:00',ended_at:'2026-11-01 06:30:00',agent_text:'report'});
-add({id:2,session_id:1,status:'done',accepted_input_id:'saved-repeat:1:32',native_run_id:'a59fe4b7',saved_kind:'scheduled',saved_root_id:1,saved_sequence:32,saved_fire_at_ms:Date.parse('2026-12-01T06:00:00Z'),started_at:'2026-12-01 06:00:00',ended_at:'2026-12-01 06:57:53',provider_duration_ms:3473000,agent_text:'Nightly review report'});
+add({id:2,session_id:1,status:'done',accepted_input_id:'saved-repeat:1:32',native_run_id:'a59fe4b7',saved_kind:'scheduled',saved_root_id:1,saved_sequence:32,saved_fire_at_ms:Date.parse('2026-12-01T06:00:00Z'),started_at:'2026-11-30 06:00:00',provider_started_at:'2026-12-01 06:00:00',provider_input_acknowledged_at:'2026-12-01 06:00:01',ended_at:'2026-12-01 06:57:53',provider_duration_ms:3473000,agent_text:'Nightly review report'});
 declare(2,{outcome:'response',summary:'Nightly review report',inputId:'saved-repeat:1:32'});
 add({id:3,session_id:1,status:'done',accepted_input_id:'return:560c7fde',native_run_id:'repair-return',started_at:'2026-12-01 07:04:58',ended_at:'2026-12-01 07:05:38',agent_text:'ok'});
 add({id:4,session_id:1,status:'queued',accepted_input_id:'saved-repeat:1:33',saved_kind:'scheduled',saved_root_id:1,saved_sequence:33,saved_fire_at_ms:Date.parse('2026-12-02T06:00:00Z')});
@@ -27,7 +27,7 @@ assert.equal(real.timing?.inputId,'return:560c7fde');
 assert.equal(real.timing?.scheduledFiring,null,'the 40-second run is not a scheduled firing');
 assert.equal(real.lastScheduledFiring?.inputId,'saved-repeat:1:32');
 assert.equal(real.lastScheduledFiring?.runId,'a59fe4b7');
-assert.equal(real.lastScheduledFiring?.startedAt,'2026-12-01T06:00:00.000Z');
+assert.equal(real.lastScheduledFiring?.startedAt,'2026-12-01T06:00:00.000Z','the provider start, not the turn row created the day before');
 assert.equal(real.lastScheduledFiring?.endedAt,'2026-12-01T06:57:53.000Z');
 assert.equal(real.lastScheduledFiring?.execution,'completed');
 assert.equal(real.lastScheduledFiring?.answerText,'present');
