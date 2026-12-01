@@ -773,6 +773,17 @@ router-actions.sh sessions ask '<exact-discovered-address>' \
   --requested-effect work --capture-id '<retained-captureId>' --text-file '<brief-path>'
 ```
 
+A local `sessions context` also returns `runs`. Its `timing` names the run that
+`session.timing` describes (`runId`, `inputId`, and `scheduledFiring` when that run
+was a scheduled firing): the latest run, whatever started it, so a short follow-up
+after a scheduled job is not that job. `lastScheduledFiring` reports the newest
+scheduled firing that has left the queue: input, run, due/start/end times,
+`state`, `succeeded` (true only for a finished run with an answer), `reason` when it
+did not succeed, and `missedSinceLast` booked firings skipped before the next one.
+It is `null` when the schedule has never fired. Judge a scheduled job from this
+record, never from `session.timing` (2026-12-01: a 40-second repair return was read
+as the nightly review, which had run 57 minutes and answered).
+
 Mere topical similarity and consultation-only evidence do not establish an
 owner. Clarify ambiguous ownership instead of choosing a near-match. If no
 session owns the work or the surface is genuinely different, create a fresh
