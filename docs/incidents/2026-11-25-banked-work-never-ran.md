@@ -170,3 +170,11 @@ banked again.
 The disposable-ledger check `bot/scripts/banked-thread-fixture.ts` (part of the build) replays it:
 a worker banks naming a thread, the thread is on the request and in the saved list, survives a
 coordinator restart, and the answer posts in the thread with the requester's return marked posted.
+
+The first candidate of this change failed the release check: the saved-work list read each item's
+thread with its own query against tables the list's bounded-read contract did not declare, and the
+check's growth fixture (which stands in for the live ledger with only the declared tables) could not
+prepare it. The scratch-ledger fixture above never exercised the list. The list now reads the
+threads of a whole page in two primary-key lookups (the requests, then their topic roots) and the
+contract names both tables beside the saved-work reader's other sources, so the list's database
+calls stay flat as it grows; its growth fixture now carries banked items with threads.

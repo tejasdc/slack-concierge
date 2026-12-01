@@ -21,6 +21,8 @@ function source(count:number){
     saved_expires_at_ms INTEGER,saved_account TEXT,saved_window TEXT,saved_repeat_ms INTEGER,saved_sequence INTEGER,
     saved_daily_time TEXT,saved_time_zone TEXT,
     dispatch_failure_class TEXT,dispatch_next_attempt_ms INTEGER);
+  CREATE TABLE session_communication_requests(request_id TEXT PRIMARY KEY,thread_root_input_id TEXT);
+  CREATE TABLE inbox_topic_roots(root_input_id TEXT PRIMARY KEY,topic_id TEXT);
   CREATE TABLE session_inputs(id TEXT PRIMARY KEY,origin TEXT,kind TEXT,steering_id INTEGER,receipt_json TEXT,payload_json TEXT,created_at TEXT);
   CREATE INDEX saved_message_page ON session_saved_messages(created_at DESC,session_id DESC,message_id DESC);
   CREATE INDEX followed_message_page ON session_followed_messages(created_at DESC,session_id DESC,message_id DESC);
@@ -32,12 +34,14 @@ function source(count:number){
  const session=db.query("INSERT INTO sessions VALUES(?,1,'codex',?,NULL,NULL)");
  const inboxTurn=db.query("INSERT INTO turns(id,session_id,saved_kind,status,turn_kind,accepted_input_id,queue_priority) VALUES(?,1,NULL,'queued','native',?,?)");
  const inboxInput=db.query("INSERT INTO session_inputs VALUES(?,'human','input',NULL,NULL,?,'2026-10-10')");
+ for(let k=0;k<7;k++)db.query('INSERT INTO inbox_topic_roots VALUES(?,?)').run(`root-${k}`,`topic:${k}`);
  for(let id=1;id<=23;id++)session.run(id,JSON.stringify({title:`Session ${id}`}));
  for(let id=1;id<=count;id++){
   const at=new Date(Date.UTC(2026,9,8)+Math.floor(id/3)*1000).toISOString();
   saved.run(id%23+1,`saved-${id}`,'A saved message',at);
   followed.run(id%23+1,`followed-${id}`,'A followed thread',at);
   turn.run(id,id%23+1,id%2===0?'banked':null,id%2===0?'queued':'done');
+  if(id%2===0){db.query('UPDATE turns SET accepted_input_id=? WHERE id=?').run(`request:r${id}`,id);db.query('INSERT INTO session_communication_requests VALUES(?,?)').run(`r${id}`,`root-${id%7}`);}
   const name=`capture:${id}`;
   inboxTurn.run(count+id,name,id%13===0?1:0);
   inboxInput.run(name,JSON.stringify({text:`Capture ${id}`,capture:{id:String(id)}}));
@@ -77,6 +81,7 @@ async function savedWorkGrowth(){
   const first=bounded('savedWork',()=>savedWorkListPage(db),32);
   assert.equal(first.items.length,10);assert.ok(first.nextCursor);
   assert.equal(new Set(first.items.map(row=>row.session.id)).size,10);
+  assert.ok(first.items.every(row=>row.savedWork.thread?.topicId?.startsWith('topic:')),'every banked item shows its thread');
   assert.equal(first.items[0]?.session.title,`Session ${count%23+1}`);
   const second=bounded('savedWork',()=>savedWorkListPage(db,first.nextCursor),32);
   assert.equal(second.items.length,10);assert.ok(second.items.every(row=>!first.items.some(prior=>prior.turnId===row.turnId)));

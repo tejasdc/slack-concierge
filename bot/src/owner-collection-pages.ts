@@ -42,14 +42,29 @@ export function savedWorkPage(source:Database,cursor:string|null=null,limit=COLL
  return {items,nextCursor:rows.length>size&&last?encode(last.id):null};
 }
 
-/** The Inbox thread a saved turn's request answers into, retained on the request, not on the wait. */
-function savedWorkThread(source:Database,turnId:number):{topicId:string|null;root:string}|null {
- const request=source.query(`SELECT request.thread_root_input_id AS root FROM turns turn
-   JOIN session_communication_requests request ON turn.accepted_input_id='request:'||request.request_id
-   WHERE turn.id=? AND request.thread_root_input_id IS NOT NULL`).get(turnId) as {root:string}|null;
- if(!request)return null;
- const topic=source.query('SELECT topic_id FROM inbox_topic_roots WHERE root_input_id=?').get(request.root) as {topic_id:string}|null;
- return {topicId:topic?.topic_id??null,root:request.root};
+/**
+ * The Inbox thread each saved turn's request answers into, kept on the request. One read by the
+ * request's primary key and one by the root's primary key serve the whole page, however many items
+ * it holds, so the list's database calls do not grow with its length.
+ */
+function savedWorkThreads(source:Database,turns:{id:number;accepted_input_id:string|null}[]):Map<number,{topicId:string|null;root:string}> {
+ const requestOf=new Map<number,string>();
+ for(const turn of turns)if(turn.accepted_input_id?.startsWith('request:'))requestOf.set(turn.id,turn.accepted_input_id.slice('request:'.length));
+ const found=new Map<number,{topicId:string|null;root:string}>();
+ if(!requestOf.size)return found;
+ const ids=[...new Set(requestOf.values())];
+ const roots=new Map((source.query(`SELECT request_id,thread_root_input_id AS root FROM session_communication_requests
+   WHERE request_id IN (${ids.map(()=>'?').join(',')}) AND thread_root_input_id IS NOT NULL LIMIT ?`).all(...ids,ids.length) as {request_id:string;root:string}[])
+   .map(row=>[row.request_id,row.root]));
+ const distinct=[...new Set(roots.values())];
+ const topics=new Map(distinct.length?(source.query(`SELECT root_input_id,topic_id FROM inbox_topic_roots
+   WHERE root_input_id IN (${distinct.map(()=>'?').join(',')}) LIMIT ?`).all(...distinct,distinct.length) as {root_input_id:string;topic_id:string}[])
+   .map(row=>[row.root_input_id,row.topic_id]):[]);
+ for(const [turnId,requestId] of requestOf){
+  const root=roots.get(requestId);
+  if(root)found.set(turnId,{topicId:topics.get(root)??null,root});
+ }
+ return found;
 }
 
 /** The saved-work list needs a title and control identity, not each session's history. */
@@ -61,11 +76,12 @@ export function savedWorkListPage(source:Database,cursor:string|null=null){
  const sessions=ids.length?source.query(`SELECT id,binding_generation,provider_id,native_metadata_json,slack_channel_id,slack_thread_ts
    FROM sessions WHERE id IN (${ids.map(()=>'?').join(',')}) LIMIT ?`).all(...ids,ids.length) as SavedWorkSession[]:[];
  const byId=new Map(sessions.map(session=>[session.id,session]));
+ const threads=savedWorkThreads(source,page.items);
  return {items:page.items.map(turn=>{
    const session=byId.get(turn.session_id);
    if(!session)throw new Error('Saved work session is missing.');
    const labels=sessionCatalogueLabels(source,session);
-   const thread=savedWorkThread(source,turn.id);
+   const thread=threads.get(turn.id);
    return {turnId:turn.id,session:{id:`concierge:${session.id}`,address:sessionAddress(session),
      provider:session.provider_id,title:labels.title,project:labels.project},
     savedWork:{kind:turn.saved_kind,status:turn.status,quietOnly:turn.saved_quiet_only===1,startsAt:savedStartAt(turn),
