@@ -20,6 +20,19 @@ import {validCertain} from './agent-proposals';
 import { heldRequestNotice, inputHold, inputWaitDetail, readInputExecution, resolveSessionAddress, sessionAddress, SessionOwnerError, type SessionOwner } from './session-owner';
 import { retainedInboxCapture, inboxRequestThread, inboxSession, inboxThreadLink, inboxThreadRoot, messageRouteForSource, threadOwedByTurn, turnPostedInto } from './session-inbox';
 import {inboxRequestRoot,returnsToRequester,topicRouteAnchor} from './inbox-request-root';
+/** The same resolution and refusals as an Inbox ask's --thread, for banked work asked from another session; `topic:` ids resolve as a post's do. */
+function bankedWorkThread(thread:unknown):string {
+    const inbox=inboxSession();
+    if(!inbox)throw new Error('There is no Inbox to name a thread of. Nothing was sent.');
+    if(typeof thread==='string'&&thread.trim().startsWith('topic:')){
+        const root=inboxPostTopicRoot(thread.trim());
+        if(!root)throw new Error('That thread has no placed root. Nothing was sent.');
+        return root;
+    }
+    const root=inboxRequestThread(inbox,thread);
+    if(!root)throw new Error('That message is not in the Inbox. Nothing was sent.');
+    return root;
+}
 import { INBOX_LINEAGE_SQL } from './inbox-lineage-sql';
 import { holdsRequesterPlace } from './requester-place';
 import { BUG_REPORT_OWN_THREAD, followForwardedReply, forwardedReplyFraming, isBugReportInput } from './session-inbox';
@@ -2520,7 +2533,10 @@ export class SessionCommunicationCoordinator {
         }
         // The thread this request works for, decided here and recorded on the request, so its
         // returns are filed there whatever input started the turn that sent it.
-        const threadRoot=input.implementation?null:routedFrom?.root??inboxRequestThread(getSessionById(actor.session)!,input.thread);
+        // Only the Inbox names a thread on an ordinary request. Banked work may name one from any session:
+        // it waits days, so its answer needs a return address that is not the asker's own turn.
+        const bankedForThread=!!input.saved&&input.saved.kind==='banked'&&input.thread!==undefined&&!sessionMetadata(getSessionById(actor.session)!).inbox;
+        const threadRoot=input.implementation?null:routedFrom?.root??(bankedForThread?bankedWorkThread(input.thread):inboxRequestThread(getSessionById(actor.session)!,input.thread));
         if(threadRoot&&(typeof input.summary!=='string'||!input.summary.trim()||/[\r\n]/.test(input.summary)))
             throw new Error('A thread request needs a one-line summary for its visible handoff.');
         const currentInput=actor.inputId?getAcceptedSessionInput(actor.inputId):null;
@@ -2648,7 +2664,7 @@ export class SessionCommunicationCoordinator {
             ...(input.correction_of?{correctionOf:input.correction_of}:{}),
             ...(input.consult===undefined?{}:{consult:input.consult}),
             ...(input.summary?{summary:input.summary}:{}),...(input.answer_view?{answerView:input.answer_view}:{}),
-            ...(input.return_to_requester?{returnToRequester:true}:{}),...(input.implementation?{implementation:true}:{}),
+            ...(input.return_to_requester||bankedForThread?{returnToRequester:true}:{}),...(bankedForThread?{workerThread:true}:{}),...(input.implementation?{implementation:true}:{}),
             ...(input.saved?{saved:input.saved}:{}),
             ...(input.effort===undefined?{}:{effort:input.effort}),...(input.escalationReason===undefined?{}:{escalationReason:input.escalationReason}),...(input.project===undefined?{}:{project:input.project}),
             ...(input.outside?{outside:true}:{}),...(input.onRunner?{onRunner:true}:{}),
@@ -3002,26 +3018,32 @@ export class SessionCommunicationCoordinator {
         return receipt;
     }
     /** Post every fresh reply for a named Inbox thread, independently of its effect scope. */
-    private threadAnswer(request:RequestRow,event:EventRow,declared:any):{root:string;forwarded:{inboxInputId:string}|null}|null {
+    private threadAnswer(request:RequestRow,event:EventRow,declared:any):{root:string;forwarded:{inboxInputId:string}|null;inboxSessionId:number}|null {
         const thread=this.answerThread(request);
         // Pending old returns use the same post identity when custody moves to the thread.
         const agentReply=((event.kind==='progress'&&!!declared.source)||event.kind==='final'||event.kind==='overdue');
         return thread&&(thread.forwarded||agentReply)?thread:null;
     }
     /** The Inbox thread this request's agent replies are posted into, if any. */
-    private answerThread(request:RequestRow):{root:string;forwarded:{inboxInputId:string}|null}|null {
+    private answerThread(request:RequestRow):{root:string;forwarded:{inboxInputId:string}|null;inboxSessionId:number}|null {
         if(!request.source_input_id)return null;
         const payload=JSON.parse(request.payload_json);
         const forwarded=payload.forwardedReply;
         if(forwarded&&typeof forwarded.inboxInputId==='string'){
             const route=messageRouteForSource(forwarded.inboxInputId);
             if(route&&'sessionId' in route)return null;
-            return {root:route&&'topicId' in route?route.messageId:request.thread_root_input_id??request.source_input_id,forwarded};
+            return {root:route&&'topicId' in route?route.messageId:request.thread_root_input_id??request.source_input_id,forwarded,inboxSessionId:request.source_session_id};
         }
-        const inbox=getSessionById(request.source_session_id);
+        const inbox=this.threadInbox(request);
         const root=inboxRequestRoot(db,request.request_id,request.thread_root_input_id??payload.routedFrom?.root??null);
-        if(!root||!inbox||!sessionMetadata(inbox).inbox||!topicOfRoot(root))return null;
-        return {root,forwarded:null};
+        if(!root||!inbox||!topicOfRoot(root))return null;
+        return {root,forwarded:null,inboxSessionId:inbox.id};
+    }
+    /** The Inbox session an answer is filed under: the sender when it is the Inbox, else the Inbox a worker's banked request named a thread of. */
+    private threadInbox(request:RequestRow):SessionRow|null {
+        const source=getSessionById(request.source_session_id);
+        if(source&&sessionMetadata(source).inbox)return source;
+        return request.thread_root_input_id&&JSON.parse(request.payload_json).workerThread===true?inboxSession():null;
     }
     /**
      * He stopped the run working for one of his threads: the thread gets a quiet service line and
@@ -3035,13 +3057,13 @@ export class SessionCommunicationCoordinator {
         const forwarded=JSON.parse(request.payload_json).forwardedReply;
         const route=forwarded?.inboxInputId?messageRouteForSource(forwarded.inboxInputId):null;
         if(route&&'sessionId' in route)return false;
-        const inbox=getSessionById(request.source_session_id);
+        const inbox=this.threadInbox(request);
         const routedFrom=JSON.parse(request.payload_json).routedFrom;
         const root=route&&'topicId' in route?route.messageId:inboxRequestRoot(db,request.request_id,request.thread_root_input_id??routedFrom?.root??(forwarded?request.source_input_id:null));
-        if(!root||!inbox||!sessionMetadata(inbox).inbox||!topicOfRoot(root))return false;
+        if(!root||!inbox||!topicOfRoot(root))return false;
         const responder=getSessionById(request.target_session_id);
         const title=responder?sessionMetadata(responder).title??null:null;
-        postAgentAnswer({inboxSessionId:request.source_session_id,eventId:event.event_id,requestId:request.request_id,root,
+        postAgentAnswer({inboxSessionId:inbox.id,eventId:event.event_id,requestId:request.request_id,root,
             inboxInputId:forwarded?.inboxInputId??routedFrom?.messageId??root,respondingSessionId:`concierge:${request.target_session_id}`,respondingTitle:title,
             text:`You stopped ${title?`“${title}”`:'this agent'} at ${noticeTime(db,declared.output.stoppedAtMs)}; its work on this ended there.`,
             attachments:[],stalled:true,final:true,workDisposition:null,hisInputId:null,quiet:'Stopped by Tejas',
@@ -3051,11 +3073,11 @@ export class SessionCommunicationCoordinator {
         log('info','his_stop_posted_to_thread',{request_id:request.request_id,thread:root});
         return true;
     }
-    private postThreadAnswer(request:RequestRow,event:EventRow,declared:any,thread:{root:string;forwarded:{inboxInputId:string}|null},reconcileNotification=false) {
+    private postThreadAnswer(request:RequestRow,event:EventRow,declared:any,thread:{root:string;forwarded:{inboxInputId:string}|null;inboxSessionId:number},reconcileNotification=false) {
         const responder=getSessionById(request.target_session_id);
         const requestPayload=JSON.parse(request.payload_json);
         const forwarded=requestPayload.forwardedReply;
-        postAgentAnswer({inboxSessionId:request.source_session_id,eventId:event.event_id,requestId:request.request_id,root:thread.root,
+        postAgentAnswer({inboxSessionId:thread.inboxSessionId,eventId:event.event_id,requestId:request.request_id,root:thread.root,
             inboxInputId:thread.forwarded?.inboxInputId??requestPayload.routedFrom?.messageId??thread.root,respondingSessionId:`concierge:${request.target_session_id}`,
             respondingTitle:responder?sessionMetadata(responder).title??null:null,text:String(declared.replyBody??declared.text??''),todoId:typeof declared.todoId==='string'?declared.todoId:null,
             attachments:Array.isArray(declared.attachments)?declared.attachments as string[]:[],
@@ -3093,8 +3115,8 @@ export class SessionCommunicationCoordinator {
             ||session.status==='archived'||sessionMetadata(session).suspended)
             throw new Error('The original reply source is unproven or held by Stop, pause or archive.');
         const upkeep=db.query(`SELECT json_extract(payload_json,'$.postId') AS postId
-            FROM session_owner_events WHERE event_id=? AND session_id=?`).get(`answer-upkeep:${event.event_id}`,request.source_session_id) as {postId:string}|null;
-        if(!upkeep?.postId||!db.query("SELECT 1 FROM session_owner_events WHERE event_id=? AND session_id=? AND kind='post'").get(upkeep.postId,request.source_session_id))
+            FROM session_owner_events WHERE event_id=? AND session_id=?`).get(`answer-upkeep:${event.event_id}`,this.threadInbox(request)?.id??request.source_session_id) as {postId:string}|null;
+        if(!upkeep?.postId||!db.query("SELECT 1 FROM session_owner_events WHERE event_id=? AND session_id=? AND kind='post'").get(upkeep.postId,this.threadInbox(request)?.id??request.source_session_id))
             throw new Error('The accepted final has no completed retained answer post to reconcile.');
         const operation=db.transaction(()=>{
             const saved=retainSessionInput({sessionId:actor.session,scope:`communication:${actor.inputId}`,actionId:input.action_id,
@@ -3532,8 +3554,8 @@ export class SessionCommunicationCoordinator {
         const requestPayload=JSON.parse(request.payload_json);
         if(input.notify){
             const root=inboxRequestRoot(db,request.request_id,request.thread_root_input_id);
-            const inbox=getSessionById(request.source_session_id);
-            if(!root||!inbox||!sessionMetadata(inbox).inbox||!topicOfRoot(root))
+            const inbox=this.threadInbox(request);
+            if(!root||!inbox||!topicOfRoot(root))
                 throw new Error('--notify requires a reply that posts into an Inbox thread.');
         }
         const requestedEffect = requestPayload.requestedEffect;

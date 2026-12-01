@@ -144,3 +144,29 @@ turn's own recorded reason, not from the watch. The rule is now in
 [watches](../architecture/WATCHES.md#writing-a-condition-that-can-actually-pass) as the fourth
 mistake: a watched command's check cannot depend on the identity of the run that registered it, and
 "could not read" is not "read, still false".
+
+## Nobody was told it ran: banked work had no way to name a thread
+
+On 2026-12-01 Tejas asked why he had heard nothing about banked work that ran on November 25 and 26.
+Three banked jobs ran and two produced real results (a finished autocorrect experiment with a
+measured winner, and a shipped API-credit route). Nothing appeared in the Inbox thread where he had
+asked for the bank to be fixed.
+
+This was the other half of the record above: that gap was banked work never *running*; this one is
+nobody *hearing* when it did. The sessions that banked the work did nothing wrong. An ordinary
+request names the Inbox thread it works for, and its progress and final answer post there, but only
+the Inbox may name a thread on a request, and `sessions bank` took no thread at all. A worker's
+banked job could therefore only answer the request that created it, and when that request named no
+thread its result had nowhere to surface.
+
+`sessions bank` now takes `--thread <topicId|message-id>` from any session. The thread resolves and
+is refused exactly as an Inbox ask's is, is retained on the request (so it outlasts the days of
+waiting, Concierge restarts, releases, and a yield and its continuation, none of which replace the
+request), is shown by `sessions saved list`, and the existing thread-answer path posts the working
+agent's progress and final answer there. The requester still gets its own return, marked already
+posted. A request banked before this change cannot be given a thread afterwards; it has to be
+banked again.
+
+The disposable-ledger check `bot/scripts/banked-thread-fixture.ts` (part of the build) replays it:
+a worker banks naming a thread, the thread is on the request and in the saved list, survives a
+coordinator restart, and the answer posts in the thread with the requester's return marked posted.

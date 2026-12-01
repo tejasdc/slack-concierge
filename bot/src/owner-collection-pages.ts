@@ -42,6 +42,16 @@ export function savedWorkPage(source:Database,cursor:string|null=null,limit=COLL
  return {items,nextCursor:rows.length>size&&last?encode(last.id):null};
 }
 
+/** The Inbox thread a saved turn's request answers into, retained on the request, not on the wait. */
+function savedWorkThread(source:Database,turnId:number):{topicId:string|null;root:string}|null {
+ const request=source.query(`SELECT request.thread_root_input_id AS root FROM turns turn
+   JOIN session_communication_requests request ON turn.accepted_input_id='request:'||request.request_id
+   WHERE turn.id=? AND request.thread_root_input_id IS NOT NULL`).get(turnId) as {root:string}|null;
+ if(!request)return null;
+ const topic=source.query('SELECT topic_id FROM inbox_topic_roots WHERE root_input_id=?').get(request.root) as {topic_id:string}|null;
+ return {topicId:topic?.topic_id??null,root:request.root};
+}
+
 /** The saved-work list needs a title and control identity, not each session's history. */
 export function savedWorkListPage(source:Database,cursor:string|null=null){
  const page=savedWorkPage(source,cursor);
@@ -55,6 +65,7 @@ export function savedWorkListPage(source:Database,cursor:string|null=null){
    const session=byId.get(turn.session_id);
    if(!session)throw new Error('Saved work session is missing.');
    const labels=sessionCatalogueLabels(source,session);
+   const thread=savedWorkThread(source,turn.id);
    return {turnId:turn.id,session:{id:`concierge:${session.id}`,address:sessionAddress(session),
      provider:session.provider_id,title:labels.title,project:labels.project},
     savedWork:{kind:turn.saved_kind,status:turn.status,quietOnly:turn.saved_quiet_only===1,startsAt:savedStartAt(turn),
@@ -62,6 +73,7 @@ export function savedWorkListPage(source:Database,cursor:string|null=null){
       expiresAt:turn.saved_expires_at_ms?new Date(turn.saved_expires_at_ms).toISOString():null,
       account:turn.saved_account,window:turn.saved_window,repeatEveryMs:turn.saved_repeat_ms,
       dailyLocal:turn.saved_daily_time?{time:turn.saved_daily_time,timeZone:turn.saved_time_zone}:null,sequence:turn.saved_sequence,
-      ...(turn.saved_kind==='banked'?{waitingBecause:turn.saved_wait_reason??null}:{})}};
+      ...(turn.saved_kind==='banked'?{waitingBecause:turn.saved_wait_reason??null}:{}),
+      ...(thread?{thread}:{})}};
   }),nextCursor:page.nextCursor,coverage:{complete:true}};
 }

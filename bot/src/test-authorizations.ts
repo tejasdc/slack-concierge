@@ -35,3 +35,5 @@ export const CODEX_RUNTIME_MAINTENANCE_TEST_AUTHORIZATION='codex-runtime-mainten
 export const KEEP_WORKING_TEST_AUTHORIZATION='keep-working-2026-11-18';
 // Worker request e10abd14 requires acceptance of the Claude API-credit route in a disposable ledger.
 export const API_CREDITS_ROUTE_TEST_AUTHORIZATION='api-credits-route-e10abd14';
+// Worker request 770ad3fa: banked work naming an Inbox thread is checked in a disposable ledger.
+export const BANKED_THREAD_TEST_AUTHORIZATION='banked-thread-770ad3fa';

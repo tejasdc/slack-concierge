@@ -559,7 +559,7 @@ The server Codex turn-exit audit has one narrowly scoped report group for surviv
 the capture, reply or post the work is for. The owner resolves it to its root at admission
 and refuses, before anything is sent, an Inbox ask with no thread, one naming a message that
 is not in the Inbox, or one whose thread is not yet placed in a topic; other sessions have
-no threads and name none. The root is recorded on the request (`thread_root_input_id`, local
+no threads and name none, except that banked work (`sessions bank --thread`) may name one from any session: it resolves the same way against the Inbox, is recorded on the request with the requester still receiving its own return (marked already posted), and posts progress and the final answer under the Inbox's thread. The root is recorded on the request (`thread_root_input_id`, local
 and peer rows), so progress and final returns file under that thread and its Timeline lists
 the dispatch, whatever input started the turn that sent it. The thread is fixed when the request
 is sent: a router handoff moves an open request's custody (its source session) to the successor
