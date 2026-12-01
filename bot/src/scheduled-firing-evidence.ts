@@ -11,10 +11,12 @@ import {TURN_STATE} from './session-receipt-state';
  * names the run the timing describes, and reports the most recent scheduled firing and its result
  * as their own record, read from the firing's turn rather than from whatever ran last.
  *
- * A firing that failed, was cancelled, is uncertain, or finished without an answer has
- * `succeeded:false`; a schedule whose last firing has not happened yet has `lastScheduledFiring:null`;
- * firings the schedule skipped between the last one and the next booked one are counted in
- * `missedSinceLast`. None of these can read as a successful review.
+ * Execution, answer text and the run's own declared outcome are separate facts, and none of them
+ * is a verdict that the job's work succeeded: a finished run with prose can still declare failure
+ * or report partial coverage (2026-12-01 review of this read). So this reports `execution` (how the
+ * provider run ended), `answerText` (whether it left any), `declaredOutcome` (the exact outcome
+ * the run declared for its input, or null) and no success flag. A schedule that has not fired has
+ * `lastScheduledFiring:null`; booked firings skipped before the next one are `missedSinceLast`.
  */
 export type FiringTurn={id:number;status:string;accepted_input_id:string|null;native_run_id:string|null;saved_root_id:number|null;
   saved_sequence:number|null;saved_fire_at_ms:number|null;started_at:string|null;ended_at:string|null;provider_duration_ms:number|null;
@@ -32,15 +34,18 @@ export function timingRunView(timing:{startedAt:string|null}|null,timed:TimedTur
     runId:timed.native_run_id,inputId:timed.accepted_input_id,scheduledFiring:timed.saved_kind==='scheduled'?{sequence:timed.saved_sequence}:null};
 }
 
-export function lastScheduledFiringView(firing:FiringTurn|null,nextQueuedSequence:number|null) {
+export type DeclaredOutcome={outcome:string|null;summary:string|null;question:string|null;inputId:string|null}|null;
+const clip=(text:unknown)=>typeof text==='string'&&text.trim()?text.trim().slice(0,300):null;
+
+export function lastScheduledFiringView(firing:FiringTurn|null,nextQueuedSequence:number|null,declared:DeclaredOutcome=null) {
   if(!firing)return null;
-  const state=TURN_STATE[firing.status]??firing.status;
-  const answered=firing.status==='done'&&(firing.answer_length??0)>0;
+  const execution=TURN_STATE[firing.status]??firing.status;
   return {inputId:firing.accepted_input_id,runId:firing.native_run_id,sequence:firing.saved_sequence,
     dueAt:firing.saved_fire_at_ms===null?null:new Date(firing.saved_fire_at_ms).toISOString(),
     startedAt:iso(firing.started_at),endedAt:iso(firing.ended_at),workMs:firing.provider_duration_ms,
-    state,answered,succeeded:answered,
-    reason:answered?null:firing.status==='done'?'Finished without an answer.':firing.agent_text_head?.trim()||null,
+    execution,answerText:(firing.answer_length??0)>0?'present':'absent',
+    declaredOutcome:declared,
+    executionReason:firing.status==='done'?null:firing.agent_text_head?.trim()||null,
     missedSinceLast:nextQueuedSequence!==null&&firing.saved_sequence!==null?Math.max(0,nextQueuedSequence-firing.saved_sequence-1):null};
 }
 
@@ -52,5 +57,10 @@ export function scheduledFiringEvidence(source:Database,sessionId:number,timing:
     FROM turns WHERE session_id=? AND saved_kind='scheduled' AND status<>'queued' ORDER BY id DESC LIMIT 1`).get(sessionId) as FiringTurn|null;
   const next=firing?.saved_root_id?source.query(`SELECT saved_sequence FROM turns WHERE saved_root_id=? AND status='queued'
     ORDER BY saved_sequence DESC LIMIT 1`).get(firing.saved_root_id) as {saved_sequence:number}|null:null;
-  return {timing:timingRunView(timing,timed),lastScheduledFiring:lastScheduledFiringView(firing,next?.saved_sequence??null)};
+  const event=firing?source.query(`SELECT payload_json FROM session_owner_events WHERE turn_id=? AND kind='turn_outcome'
+    ORDER BY sequence DESC LIMIT 1`).get(firing.id) as {payload_json:string}|null:null;
+  const payload=event?JSON.parse(event.payload_json):null;
+  const declared=payload?{outcome:clip(payload.outcome),summary:clip(payload.summary),question:clip(payload.question),
+    inputId:clip(payload.inputId)}:null;
+  return {timing:timingRunView(timing,timed),lastScheduledFiring:lastScheduledFiringView(firing,next?.saved_sequence??null,declared)};
 }

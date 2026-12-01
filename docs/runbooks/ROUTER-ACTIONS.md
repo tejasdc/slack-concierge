@@ -778,8 +778,12 @@ A local `sessions context` also returns `runs`. Its `timing` names the run that
 was a scheduled firing): the latest run, whatever started it, so a short follow-up
 after a scheduled job is not that job. `lastScheduledFiring` reports the newest
 scheduled firing that has left the queue: input, run, due/start/end times,
-`state`, `succeeded` (true only for a finished run with an answer), `reason` when it
-did not succeed, and `missedSinceLast` booked firings skipped before the next one.
+`execution` (how the provider run ended) with `executionReason` when it did not
+complete, `answerText` (`present`/`absent`), `declaredOutcome` (the exact outcome
+the run declared for its input, or null), and `missedSinceLast` booked firings
+skipped before the next one. None of these says the job's work succeeded: a
+finished run with prose can declare failure or report partial coverage, so read
+its declared outcome and its own report.
 It is `null` when the schedule has never fired. Judge a scheduled job from this
 record, never from `session.timing` (2026-12-01: a 40-second repair return was read
 as the nightly review, which had run 57 minutes and answered).
