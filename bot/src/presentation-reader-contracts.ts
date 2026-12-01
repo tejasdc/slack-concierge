@@ -72,7 +72,7 @@ export const PRESENTATION_READERS={
     sourceTables:['session_saved_messages','session_followed_messages','sessions'],fixture:'saved-messages-growth'},
   savedWork:{route:'GET /sessions/v1/saved-work',collection:'queued saved work',
     growth:'older saved turns and unrelated provider turns',maxRows:10,maxStorageRows:200,maxResponseBytes:262_144,
-    sourceTables:['turns','sessions'],fixture:'saved-work-growth'},
+    sourceTables:['turns','sessions','session_communication_requests','inbox_topic_roots'],fixture:'saved-work-growth'},
   lab:{route:'GET /sessions/v1/lab',collection:'lab requests and sessions',
     growth:'unrelated requests and sessions plus project moves',maxRows:40,maxStorageRows:300,maxResponseBytes:524_288,
     sourceTables:['presentation_lab_requests','presentation_session_cards','session_communication_requests','sessions'],fixture:'lab-growth'},

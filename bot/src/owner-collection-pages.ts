@@ -42,6 +42,31 @@ export function savedWorkPage(source:Database,cursor:string|null=null,limit=COLL
  return {items,nextCursor:rows.length>size&&last?encode(last.id):null};
 }
 
+/**
+ * The Inbox thread each saved turn's request answers into, kept on the request. One read by the
+ * request's primary key and one by the root's primary key serve the whole page, however many items
+ * it holds, so the list's database calls do not grow with its length.
+ */
+function savedWorkThreads(source:Database,turns:{id:number;accepted_input_id:string|null}[]):Map<number,{topicId:string|null;root:string}> {
+ const requestOf=new Map<number,string>();
+ for(const turn of turns)if(turn.accepted_input_id?.startsWith('request:'))requestOf.set(turn.id,turn.accepted_input_id.slice('request:'.length));
+ const found=new Map<number,{topicId:string|null;root:string}>();
+ if(!requestOf.size)return found;
+ const ids=[...new Set(requestOf.values())];
+ const roots=new Map((source.query(`SELECT request_id,thread_root_input_id AS root FROM session_communication_requests
+   WHERE request_id IN (${ids.map(()=>'?').join(',')}) AND thread_root_input_id IS NOT NULL LIMIT ?`).all(...ids,ids.length) as {request_id:string;root:string}[])
+   .map(row=>[row.request_id,row.root]));
+ const distinct=[...new Set(roots.values())];
+ const topics=new Map(distinct.length?(source.query(`SELECT root_input_id,topic_id FROM inbox_topic_roots
+   WHERE root_input_id IN (${distinct.map(()=>'?').join(',')}) LIMIT ?`).all(...distinct,distinct.length) as {root_input_id:string;topic_id:string}[])
+   .map(row=>[row.root_input_id,row.topic_id]):[]);
+ for(const [turnId,requestId] of requestOf){
+  const root=roots.get(requestId);
+  if(root)found.set(turnId,{topicId:topics.get(root)??null,root});
+ }
+ return found;
+}
+
 /** The saved-work list needs a title and control identity, not each session's history. */
 export function savedWorkListPage(source:Database,cursor:string|null=null){
  const page=savedWorkPage(source,cursor);
@@ -51,10 +76,12 @@ export function savedWorkListPage(source:Database,cursor:string|null=null){
  const sessions=ids.length?source.query(`SELECT id,binding_generation,provider_id,native_metadata_json,slack_channel_id,slack_thread_ts
    FROM sessions WHERE id IN (${ids.map(()=>'?').join(',')}) LIMIT ?`).all(...ids,ids.length) as SavedWorkSession[]:[];
  const byId=new Map(sessions.map(session=>[session.id,session]));
+ const threads=savedWorkThreads(source,page.items);
  return {items:page.items.map(turn=>{
    const session=byId.get(turn.session_id);
    if(!session)throw new Error('Saved work session is missing.');
    const labels=sessionCatalogueLabels(source,session);
+   const thread=threads.get(turn.id);
    return {turnId:turn.id,session:{id:`concierge:${session.id}`,address:sessionAddress(session),
      provider:session.provider_id,title:labels.title,project:labels.project},
     savedWork:{kind:turn.saved_kind,status:turn.status,quietOnly:turn.saved_quiet_only===1,startsAt:savedStartAt(turn),
@@ -62,6 +89,7 @@ export function savedWorkListPage(source:Database,cursor:string|null=null){
       expiresAt:turn.saved_expires_at_ms?new Date(turn.saved_expires_at_ms).toISOString():null,
       account:turn.saved_account,window:turn.saved_window,repeatEveryMs:turn.saved_repeat_ms,
       dailyLocal:turn.saved_daily_time?{time:turn.saved_daily_time,timeZone:turn.saved_time_zone}:null,sequence:turn.saved_sequence,
-      ...(turn.saved_kind==='banked'?{waitingBecause:turn.saved_wait_reason??null}:{})}};
+      ...(turn.saved_kind==='banked'?{waitingBecause:turn.saved_wait_reason??null}:{}),
+      ...(thread?{thread}:{})}};
   }),nextCursor:page.nextCursor,coverage:{complete:true}};
 }
