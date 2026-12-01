@@ -1,7 +1,7 @@
 ---
 failure: An agent read a 40-second follow-up run in the nightly review session as the nightly review itself, because the session's timing showed only its latest run.
 date: 2026-12-01
-fix_commits: []
+fix_commits: [969cfe5d]
 cause_status: confirmed
 ---
 
@@ -24,8 +24,9 @@ read reported the last firing or its result.
 ## Fix
 
 An agent's `sessions context` for a local session now returns `runs`: the run and input the
-timing describes, and the last scheduled firing with its own run, times, state and whether it
-succeeded (finished with an answer), plus how many booked firings were skipped since. Timing
+timing describes, and the last scheduled firing with its own run and times, how its execution ended, whether it left answer
+text, and the exact outcome it declared, plus how many booked firings were skipped since. No
+field claims the review succeeded: execution, answer text and coverage are separate facts. Timing
 fields for existing clients are unchanged.
 
 ## Acceptance scenario
@@ -35,6 +36,7 @@ fields for existing clients are unchanged.
   answer, or never happened.
 - **Action:** read the agent context.
 - **Expected:** timing names the follow-up run and says it is not a scheduled firing; the last
-  scheduled firing is the 57-minute run with `succeeded: true`; failed, cancelled, unanswered
-  firings have `succeeded: false`, and a never-fired schedule has no last firing.
+  scheduled firing is the 57-minute run with its declared response; failed and cancelled
+  firings show that execution, a finished run with prose that declared failure shows the failure,
+  no success flag exists, and a never-fired schedule has no last firing.
 - **Replayable offline:** yes (`bot/scripts/scheduled-firing-evidence-fixture.ts`)
