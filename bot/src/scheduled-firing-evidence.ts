@@ -1,0 +1,56 @@
+import type {Database} from 'bun:sqlite';
+import {TURN_STATE} from './session-receipt-state';
+
+/**
+ * What an agent reading another session's context needs so it never mistakes one run for another.
+ *
+ * A session view's `timing` is the session's latest (or running) run, whatever started it. On
+ * 2026-12-01 an agent read the nightly review session's timing, saw a 40-second run at 2:04 AM and
+ * reported the nightly review had run for 40 seconds; that run was a repair return, and the
+ * scheduled review itself (saved-repeat:12834:32) had run 06:00–06:57 UTC and answered. This
+ * names the run the timing describes, and reports the most recent scheduled firing and its result
+ * as their own record, read from the firing's turn rather than from whatever ran last.
+ *
+ * A firing that failed, was cancelled, is uncertain, or finished without an answer has
+ * `succeeded:false`; a schedule whose last firing has not happened yet has `lastScheduledFiring:null`;
+ * firings the schedule skipped between the last one and the next booked one are counted in
+ * `missedSinceLast`. None of these can read as a successful review.
+ */
+export type FiringTurn={id:number;status:string;accepted_input_id:string|null;native_run_id:string|null;saved_root_id:number|null;
+  saved_sequence:number|null;saved_fire_at_ms:number|null;started_at:string|null;ended_at:string|null;provider_duration_ms:number|null;
+  answer_length:number|null;agent_text_head:string|null};
+export type TimedTurn={id:number;accepted_input_id:string|null;native_run_id:string|null;saved_kind:string|null;saved_sequence:number|null;started_at:string|null};
+
+const iso=(value:string|null)=>value?new Date(value.includes('T')?value:value+'Z').toISOString():null;
+
+export function timingRunView(timing:{startedAt:string|null}|null,timed:TimedTurn|null) {
+  if(!timing)return null;
+  // Provider work observed outside Concierge has no owner run; say so instead of borrowing one.
+  if(!timed||iso(timed.started_at)!==timing.startedAt)
+    return {describes:'provider work observed outside a Concierge run',runId:null,inputId:null,scheduledFiring:null};
+  return {describes:'the latest run in this session, whatever started it; a scheduled firing is reported separately in lastScheduledFiring',
+    runId:timed.native_run_id,inputId:timed.accepted_input_id,scheduledFiring:timed.saved_kind==='scheduled'?{sequence:timed.saved_sequence}:null};
+}
+
+export function lastScheduledFiringView(firing:FiringTurn|null,nextQueuedSequence:number|null) {
+  if(!firing)return null;
+  const state=TURN_STATE[firing.status]??firing.status;
+  const answered=firing.status==='done'&&(firing.answer_length??0)>0;
+  return {inputId:firing.accepted_input_id,runId:firing.native_run_id,sequence:firing.saved_sequence,
+    dueAt:firing.saved_fire_at_ms===null?null:new Date(firing.saved_fire_at_ms).toISOString(),
+    startedAt:iso(firing.started_at),endedAt:iso(firing.ended_at),workMs:firing.provider_duration_ms,
+    state,answered,succeeded:answered,
+    reason:answered?null:firing.status==='done'?'Finished without an answer.':firing.agent_text_head?.trim()||null,
+    missedSinceLast:nextQueuedSequence!==null&&firing.saved_sequence!==null?Math.max(0,nextQueuedSequence-firing.saved_sequence-1):null};
+}
+
+export function scheduledFiringEvidence(source:Database,sessionId:number,timing:{startedAt:string|null}|null,runId:string|null) {
+  const timed=runId?source.query(`SELECT id,accepted_input_id,native_run_id,saved_kind,saved_sequence,started_at FROM turns
+    WHERE session_id=? AND native_run_id=?`).get(sessionId,runId) as TimedTurn|null:null;
+  const firing=source.query(`SELECT id,status,accepted_input_id,native_run_id,saved_root_id,saved_sequence,saved_fire_at_ms,started_at,ended_at,
+      provider_duration_ms,length(agent_text) AS answer_length,substr(agent_text,1,300) AS agent_text_head
+    FROM turns WHERE session_id=? AND saved_kind='scheduled' AND status<>'queued' ORDER BY id DESC LIMIT 1`).get(sessionId) as FiringTurn|null;
+  const next=firing?.saved_root_id?source.query(`SELECT saved_sequence FROM turns WHERE saved_root_id=? AND status='queued'
+    ORDER BY saved_sequence DESC LIMIT 1`).get(firing.saved_root_id) as {saved_sequence:number}|null:null;
+  return {timing:timingRunView(timing,timed),lastScheduledFiring:lastScheduledFiringView(firing,next?.saved_sequence??null)};
+}

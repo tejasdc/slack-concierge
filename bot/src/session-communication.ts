@@ -77,6 +77,7 @@ import {parseMachineNeed} from './machine-need';
 import {signInWorkerActionId} from './signin-renewal';
 import {MAC_UPDATE_SOURCE_INPUT,MAC_UPDATE_SOURCE_RUN,macUpdateSourceProven} from './mac-update-source';
 import {MAC_FOCUS_PHRASE,MAC_FOCUS_REQUEST,MAC_FOCUS_SOURCE_INPUT,MAC_FOCUS_SOURCE_RUN,macFocusSourceProven} from './mac-focus-source';
+import { scheduledFiringEvidence } from './scheduled-firing-evidence';
 import {AUTHORIZED_WEB_APP} from './mac-surface-policy';
 import { backfillRequestTopics, consultPointer, forTopic, handBackText, newTopicNote, sessionWorkload, TO_INBOX, TO_INBOX_CLOSING, toInboxThreadLine, topicOf, topicRootFor } from './session-fit';
 export type CommunicationSource = {
@@ -791,7 +792,11 @@ export class SessionCommunicationCoordinator {
         }
         const address = this.address(input.address);
         const context:any = await (actor.inputId?withContentSource({inputId:actor.inputId,runId:nativeRunId(actor.turn)},()=>this.dependencies.owner.context({address:sessionAddress(getSessionById(address.session)!)})):this.dependencies.owner.context({address:sessionAddress(getSessionById(address.session)!)}));
-        return this.withWorkload([context],actor,input.thread)[0];
+        // Which run the timing describes, and the last scheduled firing with its own result.
+        const local=context?.session?.contentRestricted?null:/^concierge:(\d+)$/.exec(context?.session?.id??'');
+        const runs=local?scheduledFiringEvidence(db,Number(local[1]),context.session.timing??null,
+            context.session.activeRunId??context.session.latestRunId??null):null;
+        return this.withWorkload([runs?{...context,runs}:context],actor,input.thread)[0];
     }
     async projects(input:{source:CommunicationSource;peer?:string}) {
         this.actor(input.source);
