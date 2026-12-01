@@ -19,7 +19,7 @@ import {TURN_STATE} from './session-receipt-state';
  * `lastScheduledFiring:null`; booked firings skipped before the next one are `missedSinceLast`.
  */
 export type FiringTurn={id:number;status:string;accepted_input_id:string|null;native_run_id:string|null;saved_root_id:number|null;
-  saved_sequence:number|null;saved_fire_at_ms:number|null;started_at:string|null;ended_at:string|null;provider_duration_ms:number|null;
+  saved_sequence:number|null;saved_fire_at_ms:number|null;started_at:string|null;provider_started_at:string|null;provider_input_acknowledged_at:string|null;ended_at:string|null;provider_duration_ms:number|null;
   answer_length:number|null;agent_text_head:string|null};
 export type TimedTurn={id:number;accepted_input_id:string|null;native_run_id:string|null;saved_kind:string|null;saved_sequence:number|null;started_at:string|null};
 
@@ -42,7 +42,10 @@ export function lastScheduledFiringView(firing:FiringTurn|null,nextQueuedSequenc
   const execution=TURN_STATE[firing.status]??firing.status;
   return {inputId:firing.accepted_input_id,runId:firing.native_run_id,sequence:firing.saved_sequence,
     dueAt:firing.saved_fire_at_ms===null?null:new Date(firing.saved_fire_at_ms).toISOString(),
-    startedAt:iso(firing.started_at),endedAt:iso(firing.ended_at),workMs:firing.provider_duration_ms,
+    // A booked firing's turn row is created when the previous firing leaves the queue, so its
+    // started_at can be a day before the run (2026-12-01: Nov 30 06:00 for the Dec 1 06:00 firing).
+    // The run started when the provider started it.
+    startedAt:iso(firing.provider_started_at??firing.provider_input_acknowledged_at),endedAt:iso(firing.ended_at),workMs:firing.provider_duration_ms,
     execution,answerText:(firing.answer_length??0)>0?'present':'absent',
     declaredOutcome:declared,
     executionReason:firing.status==='done'?null:firing.agent_text_head?.trim()||null,
@@ -52,8 +55,8 @@ export function lastScheduledFiringView(firing:FiringTurn|null,nextQueuedSequenc
 export function scheduledFiringEvidence(source:Database,sessionId:number,timing:{startedAt:string|null}|null,runId:string|null) {
   const timed=runId?source.query(`SELECT id,accepted_input_id,native_run_id,saved_kind,saved_sequence,started_at FROM turns
     WHERE session_id=? AND native_run_id=?`).get(sessionId,runId) as TimedTurn|null:null;
-  const firing=source.query(`SELECT id,status,accepted_input_id,native_run_id,saved_root_id,saved_sequence,saved_fire_at_ms,started_at,ended_at,
-      provider_duration_ms,length(agent_text) AS answer_length,substr(agent_text,1,300) AS agent_text_head
+  const firing=source.query(`SELECT id,status,accepted_input_id,native_run_id,saved_root_id,saved_sequence,saved_fire_at_ms,started_at,provider_started_at,
+      provider_input_acknowledged_at,ended_at,provider_duration_ms,length(agent_text) AS answer_length,substr(agent_text,1,300) AS agent_text_head
     FROM turns WHERE session_id=? AND saved_kind='scheduled' AND status<>'queued' ORDER BY id DESC LIMIT 1`).get(sessionId) as FiringTurn|null;
   const next=firing?.saved_root_id?source.query(`SELECT saved_sequence FROM turns WHERE saved_root_id=? AND status='queued'
     ORDER BY saved_sequence DESC LIMIT 1`).get(firing.saved_root_id) as {saved_sequence:number}|null:null;
