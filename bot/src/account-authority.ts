@@ -40,6 +40,7 @@ import {
   codexCreditsCanCover,
   hasActiveFullAllowanceWindow,
   includedAllowanceWindows,
+  runningOnLongLivedSignInUnread,
   ACCOUNT_READING_MAX_AGE_MS,
 } from "./account-allowance-observation";
 import { claudeUsageAllowanceModel, CLAUDE_USAGE_FALLBACK_CHAIN } from "./aliases";
@@ -84,6 +85,7 @@ export type CapabilityReason =
   | "reading-stale"
   | "proven-attempt"
   | "last-showed-room"
+  | "long-lived-unread"
   | "unknown";
 
 export type CapabilityEvidence = Readonly<{
@@ -125,7 +127,7 @@ function makeVerdict(ok: boolean, reason: CapabilityReason, clearsAtMs: number |
 
 /** Maps the authority's `reason` to a stable UI badge token. */
 function badgeFor(reason: CapabilityReason): 'ready' | 'refused' | 'signed-out' | 'stale' | 'unknown' {
-  if (reason === 'ready' || reason === 'proven-attempt' || reason === 'last-showed-room') return 'ready';
+  if (reason === 'ready' || reason === 'proven-attempt' || reason === 'last-showed-room' || reason === 'long-lived-unread') return 'ready';
   if (reason === 'signed-out' || reason === 'no-home') return 'signed-out';
   if (reason === 'cached-refusal' || reason === 'reading-exhausted') return 'refused';
   if (reason === 'reading-stale') return 'stale';
@@ -137,6 +139,7 @@ function explainFor(reason: CapabilityReason, source: CapabilityEvidence, clears
   if (reason === 'ready') return `has room (${source.readingUsedPercent ?? 0}% used)`;
   if (reason === 'last-showed-room') return `last reading showed room (${source.readingUsedPercent ?? 0}% used)`;
   if (reason === 'proven-attempt') return 'recently proved by a successful turn';
+  if (reason === 'long-lived-unread') return 'on its long-lived sign-in; usage unknown';
   if (reason === 'signed-out') return 'needs sign-in on this machine';
   if (reason === 'no-home') return 'not set up on this machine';
   if (reason === 'cached-refusal') {
@@ -226,6 +229,13 @@ export function canTakeWork(
           refusalResetAtMs: cache.resetAtMs, refusalObservedAtMs: cache.observedAtMs,
           overageReason: cache.overageReason ?? null, rateLimitType: cache.rateLimitType ?? null });
     }
+  }
+
+  // A long-lived sign-in whose usage cannot be read: nothing says it is out, so it may be tried.
+  // A real usage refusal is cached above and stops it until the reset Claude stated.
+  if (provider === "claude-code" && accountUsage && !cache && runningOnLongLivedSignInUnread(accountUsage)) {
+    return makeVerdict(true, "long-lived-unread", null, "usage unknown; running on its long-lived sign-in",
+      { home: homePath, liveRootMirror, signedIn: true });
   }
 
   // Step 3 — Fresh reading authority.

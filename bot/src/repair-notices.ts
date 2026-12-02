@@ -87,6 +87,10 @@ export function repairNoticeText(notices: PendingRepairNotice[], when: (ms: numb
  * Delivers pending notices now and then once a minute. Writers outside Concierge (a failure hook,
  * the outside monitor) record while it is down; the first pass after it starts hands them over.
  */
+let runningDelivery: (() => void) | null = null;
+/** Hands pending notices over now instead of at the next minute: a refused login is renewed at once. */
+export function kickRepairNoticeDelivery(): void { runningDelivery?.(); }
+
 export function startRepairNoticeDelivery(deliver: () => number|Promise<number>, log: (level: "info" | "error", event: string, fields: Record<string, unknown>) => void): () => void {
   let running=false;
   const pass = () => {
@@ -103,7 +107,8 @@ export function startRepairNoticeDelivery(deliver: () => number|Promise<number>,
     }
   };
   pass();
+  runningDelivery = pass;
   const timer = setInterval(pass, 60_000);
   timer.unref?.();
-  return () => clearInterval(timer);
+  return () => { runningDelivery = null; clearInterval(timer); };
 }

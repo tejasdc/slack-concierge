@@ -485,9 +485,9 @@ export function resolveUsageHoldNoticesForSettledTurn(provider: UsageProvider, t
   releasedBy:'provider_succeeded'|'request_withdrawn'='provider_succeeded'): void {
   try {
     const notices = db.query(`SELECT event_id, session_id, input_id, turn_id FROM session_owner_events e
-      WHERE kind IN ('provider_outage','provider_hold_observed') AND turn_id=? AND (event_id LIKE ? OR event_id LIKE ? OR event_id LIKE ?)
+      WHERE kind IN ('provider_outage','provider_hold_observed') AND turn_id=? AND (event_id LIKE ? OR event_id LIKE ?)
         AND NOT EXISTS (SELECT 1 FROM session_owner_events r WHERE r.event_id = e.event_id || ':resolved')`)
-      .all(turnId,`provider-usage-hold:${provider}:%`, `provider-continuation-hold:${provider}:%`, `provider-auth-hold:${provider}:%`) as
+      .all(turnId,`provider-usage-hold:${provider}:%`, `provider-continuation-hold:${provider}:%`) as
       { event_id: string; session_id: number; input_id: string | null; turn_id: number | null }[];
     for (const notice of notices)
       recordSessionEvent({ eventId: `${notice.event_id}:resolved`, sessionId: notice.session_id, inputId: notice.input_id,

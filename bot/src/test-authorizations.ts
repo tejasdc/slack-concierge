@@ -37,3 +37,5 @@ export const KEEP_WORKING_TEST_AUTHORIZATION='keep-working-2026-11-18';
 export const API_CREDITS_ROUTE_TEST_AUTHORIZATION='api-credits-route-e10abd14';
 // Worker request 770ad3fa: banked work naming an Inbox thread is checked in a disposable ledger.
 export const BANKED_THREAD_TEST_AUTHORIZATION='banked-thread-770ad3fa';
+// Worker request e1b56502: the Dec 2 Claude sign-in outage is replayed in a disposable ledger.
+export const SIGNIN_HOLD_TEST_AUTHORIZATION='signin-hold-e1b56502';

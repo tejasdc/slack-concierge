@@ -3,6 +3,7 @@ import { agentLedgerImageCommand } from './agent-ledger-image-boundary';
 import { createHash, randomUUID } from "node:crypto";
 import { providerOwnerEnvironment } from "./provider-owner-environment";
 import { claudeConsultationEnvironment } from "./claude-consultation-environment";
+import { applyClaudeHomeSignIn, dropCredentialsOutrankingClaudeToken } from "./claude-token-login";
 import { splitTurnOutcomeMarker, type TurnOutcomeMark } from "./turn-outcome-marker";
 import { claudeHistoryMessages, claudeToolNames, providerMessageObserver, type ProviderMessageCallback } from "./provider-history";
 import { log } from "./log";
@@ -136,9 +137,11 @@ export class SubprocessClaudeCodeTransport implements ClaudeCodeTransport {
     onProtocolActivityReady?: (record: () => void) => void;
   }): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
     const [executable, ...args] = agentLedgerImageCommand([this.executable, ...input.args]);
+    const env: Record<string, string | undefined> = { ...(input.inheritEnvironment === false ? {} : process.env), ...input.environment };
+    dropCredentialsOutrankingClaudeToken(env, input.environment ?? {});
     const proc = spawn(executable!, args, {
       cwd: input.cwd,
-      env: { ...(input.inheritEnvironment === false ? {} : process.env), ...input.environment },
+      env,
       stdio: ["pipe", "pipe", "pipe"],
     });
 
@@ -1471,11 +1474,16 @@ export async function runClaudeCodeTurn(input: {
   });
   // Watching starts before Claude does, so only what this process writes is read.
   if (input.sessionUUID && !input.forkSession) startTranscriptWatch(input.sessionUUID, false);
+  const environment: Record<string, string> = { ...(input.interactionPolicy === "consultation-only" ? claudeConsultationEnvironment(input.environment) : providerOwnerEnvironment(input.environment)),
+    CLAUDE_CODE_SUBAGENT_MODEL: input.environment?.CLAUDE_CODE_SUBAGENT_MODEL || DEFAULT_CLAUDE_SUBAGENT_MODEL };
+  // A launch on this machine reads its home's long-lived sign-in here. A runner's job names an
+  // account instead (CONCIERGE_PROVIDER_ID) and reads it there, so no token travels in the job.
+  if (!input.environment?.CONCIERGE_PROVIDER_ID && !input.environment?.CONCIERGE_CLAUDE_ROUTE && environment.CLAUDE_CONFIG_DIR)
+    applyClaudeHomeSignIn(environment, environment.CLAUDE_CONFIG_DIR);
   const outcome = await transport.run({
     args,
     cwd: input.cwd,
-    environment: { ...(input.interactionPolicy === "consultation-only" ? claudeConsultationEnvironment(input.environment) : providerOwnerEnvironment(input.environment)),
-      CLAUDE_CODE_SUBAGENT_MODEL: input.environment?.CLAUDE_CODE_SUBAGENT_MODEL || DEFAULT_CLAUDE_SUBAGENT_MODEL },
+    environment,
     ...(input.interactionPolicy === "consultation-only" ? { inheritEnvironment: false } : {}),
     stdin: `${claudeCodeUserMessage(input.prompt)}\n`,
     onStdinReady: (write, close) => {

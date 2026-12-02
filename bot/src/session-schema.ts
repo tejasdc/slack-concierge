@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import {initializePeerCatalogueSchema} from './peer-catalogue-sync';
+import {SIGNIN_HOLD_SCHEMA} from './signin-hold-view';
 import {initializePresentationChanges} from './presentation-changes';
 import {initializeRunnerSchema} from './runner-leases';
 import {initializeArchiveImportObservation} from './archive-import-observation';
@@ -846,6 +847,8 @@ export function initializeSessionOwnerSchema(db: Database, schemaVersionAtOpen: 
         CREATE INDEX IF NOT EXISTS session_peer_failed_action ON session_peer_requests(action_id) WHERE outcome='failed';
         -- Whether a later renewal for any account got past a Mac obstacle reads its answered renewals by action name.
         CREATE INDEX IF NOT EXISTS session_peer_requests_action ON session_peer_requests(action_id);`);
+      // Claude sign-in holds: the episode, the held turns, refused accounts and the drill (signin-hold.ts).
+      db.exec(SIGNIN_HOLD_SCHEMA);
       // Inputs agents posted through his intake or sign-in, found by the September 23, 2026 audit
       // (docs/runbooks/THINKERING-CAPTURE.md#nothing-but-him). Applied only where the exact input and
       // author exist, so another instance's ledger is untouched. A correction never re-labels in the

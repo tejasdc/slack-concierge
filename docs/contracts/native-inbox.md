@@ -8,7 +8,10 @@ page and enter the queue or their retained exact reply target only on a user-sel
 release. See [Focus capture review](../architecture/PAUSE-ALL.md#focus-capture-review).
 
 The owner exposes a bounded, ordered page of human Inbox inputs and attributed outside-agent
-captures that are still queued and have never reached a provider. A new executable capture
+captures that are still queued and that no agent has read: never admitted to a provider,
+requeued before the provider acknowledged them, or refused for sign-in with proof the attempt
+did no work. Each item carries `state` (`waiting`, or `awaiting_routing` when it is held or
+being retried) and `reason` (the plain sentence, or null). A new executable capture
 joins the Inbox router's running turn by default; it appears in this waiting page when no
 run can accept it. Its bytes, accepted input and live-delivery intent commit together, and
 duplicate or restart recovery dispatches that exact input only if no turn or steering effect

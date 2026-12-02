@@ -17,6 +17,8 @@ import {db,getSessionById,SETTLED_EXECUTION_SQL,SETTLED_TURN_STATUSES} from './s
 import {holdsRequesterPlace} from './requester-place';
 import {TURN_STATE} from './session-receipt-state';
 import {meaningIndex} from './meaning-index';
+import {isSignInRenewalAction} from './signin-hold-view';
+import {supersededBy} from './session-handoff';
 import {acceptedInputForTurn,carryingTurn,enqueueSessionInput,getAcceptedSessionInput,handedToARun, withdrawUnstartedServiceInput,humanAuthored,isInferredFinal,nativeRunId,recordSessionEvent,recoverUnsentSteeredInput,retainSessionInput,sessionInputProvenance,sessionMetadata,updateSessionMetadata} from './session-inputs';
 import {heldRequestNotice,inputHold,readInputExecution,resolveSessionAddress,sessionAddress,SessionOwnerError,type SessionOwner} from './session-owner';
 import {log,errorFields} from './log';
@@ -257,6 +259,13 @@ export class PeerClient {
 
 type PeerRequestRow={request_id:string;peer:string;source_session_id:number;source_turn_id:number|null;source_input_id:string;action_id:string;payload_json:string;payload_hash:string;
   remote_session_id:string;remote_address:string;remote_operation_id:string;remote_status_json:string|null;delivery_json:string|null;status:string;outcome:string|null;result_json:string|null;due_at_ms:number;overdue_at_ms:number|null;prompt_reminded_at_ms:number|null;prompt_answered_at_ms:number|null;stalled_at_ms:number|null;created_at_ms:number;thread_root_input_id:string|null};
+/** The session now holding a handed-off session's work, following accepted handoffs to the end. */
+function currentHolderOf(sessionId:number):number {
+  let holder=sessionId;
+  for(let next=supersededBy(holder),hops=0;next&&hops<20;next=supersededBy(holder),hops++)holder=Number(next.slice('concierge:'.length));
+  return holder;
+}
+
 type CatalogueRow={peer:string;remote_session_id:string;address:string;runtime_thread_id:string|null;view_json:string;updated_at_ms:number};
 const OFFLINE_MS=60_000;
 const evidenceTime=(result:any):string|null=>{const times=(result.evidence??[]).map((item:any)=>item.at).filter((at:unknown)=>typeof at==='string');return times.length?times.sort().pop():null;};
@@ -1717,6 +1726,15 @@ export class SessionPeers {
             withdrawUnstartedServiceInput(`question-overdue:${row.request_id}`,"The overdue notice belongs to its Inbox thread.");
       db.query("UPDATE session_peer_events SET status='received',error=NULL WHERE event_id=? AND status IS NOT 'received'").run(event.event_id);
       return;
+    }
+    // The Mac's sign-in answer belongs to whoever holds the repair role now, even when the role
+    // moved to another provider after this renewal was sent.
+    if(isSignInRenewalAction(row.action_id)){
+      const holder=currentHolderOf(row.source_session_id);
+      if(holder!==row.source_session_id){
+        db.query('UPDATE session_peer_requests SET source_session_id=? WHERE request_id=?').run(holder,row.request_id);
+        row.source_session_id=holder;
+      }
     }
     const source=getSessionById(row.source_session_id);
     if(!source||!this.dependencies.owner.canSend(source)){

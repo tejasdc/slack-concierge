@@ -4,6 +4,7 @@ import {spaceForCwd,type SessionSpace} from './session-space';
 import {savedStartAt} from './saved-start-time';
 import {sessionAddress} from './session-address';
 import {heldRequests} from './request-standing';
+import {signInHoldView,type SessionSignInHold} from './signin-hold-view';
 import {sessionPresence,type SessionTiming} from './session-presence';
 
 type SourceSession={id:number;provider_id:string;status:string;native_metadata_json:string|null;
@@ -23,6 +24,7 @@ export type SessionCard=Readonly<{id:string;title:string;titleTruncated:boolean;
     expiresAt:string|null;account:string|null;window:string|null;repeatEveryMs:number|null;
     dailyLocal:{time:string;timeZone:string|null}|null;sequence:number|null}|null;
   heldRequests:{count:number;oldestAt:string}|null;
+  hold:SessionSignInHold|null;
   turnOutcome:{outcome:string;question:string|null;questionTruncated:boolean;inputId:string|null;at:string}|null;
   touch:SessionTouch;revision?:number}>;
 /**
@@ -181,6 +183,7 @@ export class PreparedSessionCards {
         account:saved.saved_account,window:saved.saved_window,repeatEveryMs:saved.saved_repeat_ms,
         dailyLocal:saved.saved_daily_time?{time:saved.saved_daily_time,timeZone:saved.saved_time_zone}:null,sequence:saved.saved_sequence}:null,
       heldRequests:heldRequests(this.source,sessionId),
+      hold:signInHoldView(this.source,sessionId,session.provider_id,Date.now()),
       model:presence.model?preview(presence.model,120).text:null,
       reasoningEffort:presence.reasoningEffort?preview(presence.reasoningEffort,80).text:null,
       turnOutcome:meta.turnOutcome&&typeof meta.turnOutcome.at==='string'
@@ -192,7 +195,9 @@ export class PreparedSessionCards {
     const prior=previous?JSON.parse(previous.card_json) as Partial<SessionCard>:null;
     const samePresence=!!prior&&typeof prior.presenceRevision==='number'&&prior.execution===card.execution&&prior.agentName===card.agentName
       &&prior.provider===card.provider&&prior.model===card.model&&prior.reasoningEffort===card.reasoningEffort
-      &&JSON.stringify(prior.timing)===JSON.stringify(card.timing)&&JSON.stringify(prior.cancellation)===JSON.stringify(card.cancellation);
+      &&JSON.stringify(prior.timing)===JSON.stringify(card.timing)&&JSON.stringify(prior.cancellation)===JSON.stringify(card.cancellation)
+      // A hold starting, ending or changing its next step is a new card he must see.
+      &&JSON.stringify(prior.hold??null)===JSON.stringify(card.hold);
     const encoded=JSON.stringify(samePresence?{...card,presenceRevision:prior!.presenceRevision}:card);
     if(Buffer.byteLength(encoded)>MAX_CARD_BYTES)throw new Error('SESSION_CARD_EXCEEDS_PREPARED_RECORD_BOUND');
     if(previous?.card_json===encoded)return;

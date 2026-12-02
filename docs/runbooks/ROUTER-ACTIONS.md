@@ -856,6 +856,12 @@ their independent Slack surface adapter. Capture custody is unchanged.
 
 The deployment runner initially installs the wrapper from trusted control/LKG. After health proof and promotion, it refreshes the wrapper from the promoted artifact before recording success. Omitting that refresh leaves the previous release's dispatch table installed even though `--help` reads the newer backing script. Wrapper changes therefore require both shell execution coverage and promotion-install coverage; checking the backing function alone cannot establish entrypoint reachability.
 
+## Claude accounts
+
+`router-actions.sh accounts status|verdict|usage-clear|refusals` inspect accounts and clear cached refusals.
+
+`router-actions.sh accounts long-lived-signin --account <email>` starts the one-year sign-in for that server Claude account. It prints the status only; the link and code box appear in thnkr.ing **Provider Accounts** under the account, where the Mac browser agent or Tejas finishes it within ten minutes. It never changes the account in use. See [sign-in approval](CLAUDE-SIGNIN-APPROVAL.md#one-year-sign-in).
+
 ## Legacy delivery evidence
 
 No new agent request publishes through a Slack user credential. Historical Slack
@@ -1616,3 +1622,18 @@ dispatch. See the [native Inbox contract](../contracts/native-inbox.md) for the 
   every request touching it with how it ended. thnkr.ing keeps lab sessions out of his everyday list, Inbox and
   notifications and shows them in its Lab view. An experiment that changes Concierge itself runs on a separate
   instance. See [the lab space](../plans/2026-10-08-lab-space.md).
+
+## Claude sign-in drill
+
+`sessions drill claude-signin-outage --minutes <1-30> [--session <session-address> ...] <source-flags> --action-id A`
+makes Claude dispatch treat every Claude account as signed out for the repair role's session and
+the named sessions only. No credential file is read or written and no renewal is sent to the
+Mac. It runs the real paths: the hold on the session and its receipts, the repair role's handoff
+to a provider with room, one `provider_outage` notice that says it is a drill (on the first pass
+after a hold), release when the drill ends, and `provider_outage_resolved` after the first real
+Claude turn that follows. The role needs waiting work to be refused and moved, so send the
+repair session a request after starting. The repair role stays on its new provider after the
+drill; hand it back with `sessions handoff` if wanted. `sessions drill end <source-flags>
+--action-id A` ends it early; it also ends by itself. The Inbox router is refused. One drill runs
+at a time, on this machine only, and start and end are logged (`signin_drill_started`,
+`signin_drill_ended`). See [sign-in holds](../architecture/PROVIDER-USAGE.md#sign-in-holds).

@@ -1,6 +1,7 @@
 import type {Database} from 'bun:sqlite';
 import {inputExecutionFacts,receiptOperationState,type ReceiptTurnFacts,type ReceiptSteeringFacts} from './session-receipt-state';
 import {receiptStatusFromFacts,type StatusContext,type InputStatusDetail} from './session-receipt-status';
+import {signInHoldView} from './signin-hold-view';
 import {survivableRunKinds} from './execution-survival';
 import {modelDisplayName} from './aliases';
 import {noticeTime} from './notice-time';
@@ -177,6 +178,8 @@ export function readCompactReceipt(source:Database,inputId:string):PreparedRecei
       return !(inputKind!=='fork'&&survivable.providers.includes(providerId));
     },
     codexAdmissionHold:(outside:boolean)=>codexAdmissionHoldFact(source,outside),
+    signInHold:(sessionId:number)=>signInHoldView(source,sessionId,
+      (source.query('SELECT provider_id FROM sessions WHERE id=?').get(sessionId) as {provider_id:string}|null)?.provider_id??null,Date.now()),
     focusHold:(sessionId)=>{
       const row=source.query(`SELECT hold.until_ms FROM focus_hold hold JOIN sessions session ON session.id=?
         WHERE hold.singleton=1 AND hold.until_ms>?

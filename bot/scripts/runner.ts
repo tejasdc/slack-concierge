@@ -31,10 +31,10 @@ import {controlSocketListeners,moveCodexDaemonToOwnScope,raiseCodexDaemonFileLim
 import {serveRunnerMachineCalls} from '../src/runner-machine-calls';
 import {codexLeftoverProcesses,codexProcessStillRunning} from '../src/codex-leftover-processes';
 import {localWatchMachine,serveWatchCall} from '../src/watch-machine';
-import {rewriteRelayedCodexRequest,runnerMachineEnvironment,writeRunnerConnection,type RunnerMachine} from '../src/runner-machine';
+import {rewriteRelayedCodexRequest,writeRunnerConnection,type RunnerMachine} from '../src/runner-machine';
 import {runnerAccountHome,runnerAccountHomes,runnerTranscriptHomes,runnerClaudeAccountEmail,findRunnerProviderSessionHome,runnerCodexRepairActive,serveRunnerAccountCall} from '../src/runner-provider-accounts';
 import {serveProviderHistoryCall} from '../src/runner-provider-history';
-import {API_CREDITS_ACCOUNT,apiCreditsEnvironment} from '../src/claude-api-route';
+import {runnerTurnEnvironment} from '../src/runner-turn-environment';
 import {serveRunnerProviderForkCall} from '../src/runner-provider-fork';
 import {serveProjectCall} from '../src/runner-projects';
 import {serveRunnerProviderCall} from '../src/runner-providers';
@@ -42,7 +42,6 @@ import {serveRunnerAside} from '../src/runner-asides';
 import {serveProviderUsageBreakdownCall} from '../src/runner-provider-usage-breakdown';
 import {runProjectSetupJob} from '../src/runner-project-setup';
 import {runProjectPlacementJob} from '../src/runner-project-placement';
-import {assertRunnerGoogleCreditPolicy} from '../src/runner-google-policy';
 import {loadedRunnerIdentity,serveCodexRelayPair} from '../src/runner-codex-relay';
 import {installedRouterActionsPath} from '../src/session-command-path';
 
@@ -197,37 +196,6 @@ async function runProjectJob(job:{jobId:string;attemptId:string;epoch:number;pay
     ...(result?.state==='done'||result?.state==='already_present'?{}:{failureClass:result?.failureClass??null,reason:String(result?.reason??'').slice(0,400)})});
 }
 
-/**
- * The provider's environment, built here from this runner's own: the owner's environment never
- * travels. The run's own variables (its identity, token, account home, model settings) come from
- * the job; the paths that name a machine (state folder, helper release, Bun) are this runner's.
- */
-function turnEnvironment(manifest:{environment:Record<string,string>;inheritEnvironment:boolean}) {
-  const localEnvironment={...manifest.environment};
-  const provider=localEnvironment.CONCIERGE_PROVIDER_ID;
-  const account=localEnvironment.CONCIERGE_PROVIDER_ACCOUNT;
-  // The API-credit route sends no key and no account: this machine reads its own Console key file
-  // (claude-api-route.ts), so the key never travels in a job payload or the owner's ledger.
-  if(provider==='claude-code'&&localEnvironment.CONCIERGE_CLAUDE_ROUTE===API_CREDITS_ACCOUNT){
-    if(account)throw new Error('An API-credit Claude turn names no subscription account.');
-    Object.assign(localEnvironment,apiCreditsEnvironment());
-  }
-  else if(provider==='claude-code'&&account) {
-    const home=runnerAccountHome('claude-code',account);
-    if(!home)throw new Error(`The selected Claude account is not available on runner ${machine.runnerName}.`);
-    localEnvironment.CLAUDE_CONFIG_DIR=home;
-  }
-  if(provider==='antigravity')assertRunnerGoogleCreditPolicy();
-  if(!manifest.inheritEnvironment)return localEnvironment;
-  const ownerScripts=localEnvironment.CONCIERGE_ROUTER_BOT_DIR?join(localEnvironment.CONCIERGE_ROUTER_BOT_DIR,'scripts'):null;
-  return {...process.env as Record<string,string>,...localEnvironment,
-    ...runnerMachineEnvironment(machine,localEnvironment.PATH??'',ownerScripts),
-    // The address this runner reaches the owner at is the one known to work from here.
-    CONCIERGE_OWNER_URL:owner!,
-    // thnkr.ing's network entrance, reached with the same run token (Thinkering's step 2).
-    ...(process.env.THINKERING_CAPABILITY_URL?{THINKERING_CAPABILITY_URL:process.env.THINKERING_CAPABILITY_URL}:{})};
-}
-
 function resolveExecutable(name:string,environment:Record<string,string>):string|null {
   if(name.includes('/'))return existsSync(name)?name:null;
   return Bun.which(name,{PATH:environment.PATH??process.env.PATH??''});
@@ -331,7 +299,7 @@ class Turn {
     const manifest=payload.manifest;
     let executable:string|null;
     try {
-      this.environment=turnEnvironment(manifest);
+      this.environment=runnerTurnEnvironment(manifest,machine,owner!);
       executable=resolveExecutable(String(manifest.executable),this.environment);
     } catch(error) {
       return this.finish({notStarted:error instanceof Error?error.message:String(error),localPrerequisiteUnavailable:true});
@@ -383,7 +351,7 @@ class Turn {
 
   /** A restarted runner takes the turn back: reattach after the host frames the owner already holds. */
   async resume(watches:Record<string,string>={}) {
-    try {this.environment=turnEnvironment(this.job.payload?.manifest??{environment:{},inheritEnvironment:true});}
+    try {this.environment=runnerTurnEnvironment(this.job.payload?.manifest??{environment:{},inheritEnvironment:true},machine,owner!);}
     catch(error){say('runner_turn_resume_environment_unavailable',{job:this.job.jobId,error:String(error)});}
     // Transcript watches the owner asked for before the restart go on; reading from the start again
     // reports pickups made meanwhile, and the owner ignores ones it already counted.
