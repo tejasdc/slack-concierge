@@ -21,6 +21,8 @@ export function plainTerminalText(output: string): string {
   return output
     .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, " ")
     .replace(/\x1b\[\d*C/g, " ")
+    // Colour changes move nothing, so they are not line breaks.
+    .replace(/\x1b\[[0-9;]*m/g, "")
     .replace(/\x1b\[[0-9;?<>=]*[ -/]*[@-~]/g, "\n")
     .replace(/\x1b[78=>]|\x1b\([A-Z0-9]|\x0f/g, "");
 }
@@ -38,9 +40,12 @@ export const claudeSetupTokenScreen: InteractiveLoginScreen = {
     write(code);
     setTimeout(() => write("\r"), 500);
   },
-  result(output) {
+  // A token is taken only from a whole success screen: followed by the line Claude prints under it,
+  // or by nothing more because the program ended successfully. Anything else could be half a token.
+  result(output, exitedCleanly) {
     const text = plainTerminalText(output);
-    const token = text.match(new RegExp(`${CLAUDE_TOKEN_PATTERN.source}(?=\\s)`))?.[0];
+    const after = exitedCleanly ? "(?![A-Za-z0-9_-])" : "(?=[ \\t\\r]*\\n\\s*Store\\s+this\\s+token\\s+securely)";
+    const token = text.match(new RegExp(`${CLAUDE_TOKEN_PATTERN.source}${after}`))?.[0];
     if (token) return { status: "completed", secret: token };
     return /OAuth\s+error/i.test(text) ? { status: "failed" } : null;
   },

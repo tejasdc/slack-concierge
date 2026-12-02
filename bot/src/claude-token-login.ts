@@ -12,6 +12,7 @@
  * never copied between homes. Deliberately imports no owner state: the runner and the agent shell's
  * `claude` launcher use it.
  */
+import { createHash } from "node:crypto";
 import { linkSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -21,13 +22,14 @@ export const CLAUDE_TOKEN_LIFETIME_MS = 365 * 24 * 60 * 60_000;
 export const CLAUDE_TOKEN_NOTICE_MS = 30 * 24 * 60 * 60_000;
 /** What the allowance reading says when neither the home's own login nor the token can read usage. */
 export const CLAUDE_TOKEN_USAGE_UNKNOWN = "Usage unknown; running on its long-lived sign-in";
-export const CLAUDE_TOKEN_PATTERN = /sk-ant-oat01-[A-Za-z0-9_-]{16,}/;
+/** A whole token: the prefix and a long body, so a cut-off one does not pass for it. */
+export const CLAUDE_TOKEN_PATTERN = /sk-ant-oat01-[A-Za-z0-9_-]{80,}/;
+/** A refusal counts against a token only when a second one follows at least this long after it... */
+export const CLAUDE_TOKEN_CONFIRM_MS = 2 * 60_000;
+/** ...and within this long; an older lone refusal is forgotten. */
+const CLAUDE_TOKEN_SUSPICION_MS = 60 * 60_000;
 
-export type ClaudeTokenRecord = Readonly<{
-  token: string; account: string; issuedAt: string; expiresAt: string;
-  /** Set when a turn that used this token was refused its sign-in; the token is not used again. */
-  refusedAt?: string;
-}>;
+export type ClaudeTokenRecord = Readonly<{ token: string; account: string; issuedAt: string; expiresAt: string }>;
 
 /** The home's token record whether or not it is still usable, or null when there is none. */
 export function claudeTokenRecord(home: string): ClaudeTokenRecord | null {
@@ -46,9 +48,20 @@ function recordedEmail(home: string): string | null {
 /** The token a launch from this home may use: unexpired, not refused, and for the home's own account. */
 export function usableClaudeToken(home: string, now = Date.now()): ClaudeTokenRecord | null {
   const record = claudeTokenRecord(home);
-  if (!record || record.refusedAt || Date.parse(record.expiresAt) <= now) return null;
+  if (!record || Date.parse(record.expiresAt) <= now || refusalOf(home, record).refusedAt) return null;
   const recorded = recordedEmail(home);
   return recorded && recorded !== record.account ? null : record;
+}
+
+/**
+ * What has been refused is kept beside the token file, under a name taken from that exact token. A
+ * refusal therefore never rewrites the token file, and cannot touch a newer token filed meanwhile.
+ */
+function refusalFile(home: string, record: ClaudeTokenRecord): string {
+  return join(home, `${CLAUDE_TOKEN_FILE}.refusal-${createHash("sha256").update(record.token).digest("hex").slice(0, 16)}`);
+}
+function refusalOf(home: string, record: ClaudeTokenRecord): { suspectedAt?: string; refusedAt?: string } {
+  try { return JSON.parse(readFileSync(refusalFile(home, record), "utf8")) ?? {}; } catch { return {}; }
 }
 
 /** The refresh token of the home's interactive login, when it holds one on disk. */
@@ -116,15 +129,9 @@ export function isClaudeSignInRefusedByProvider(message: string): boolean {
   return /failed to authenticate|authentication_error|\b401\b|invalid bearer token|oauth token.{0,40}(expired|revoked|invalid)|please run \/login/i.test(message);
 }
 
-/** Replace the token file in one step; `keepAs` keeps the replaced file under that suffix. */
-function replaceTokenFile(home: string, record: ClaudeTokenRecord, keepAs: string | null): void {
-  const target = join(home, CLAUDE_TOKEN_FILE), staged = `${target}.new-${process.pid}-${Date.now()}`;
-  writeFileSync(staged, JSON.stringify(record), { mode: 0o600, flag: "wx" });
-  if (keepAs) {
-    // A second name for the old file first, so there is no instant without a token file.
-    try { linkSync(target, `${target}.${keepAs}`); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-  }
+function writeReplacing(target: string, content: unknown): void {
+  const staged = `${target}.new-${process.pid}-${Date.now()}`;
+  writeFileSync(staged, JSON.stringify(content), { mode: 0o600, flag: "wx" });
   renameSync(staged, target);
 }
 
@@ -133,19 +140,32 @@ export function fileClaudeToken(home: string, account: string, token: string, no
   const recorded = recordedEmail(home);
   if (recorded && recorded !== account) throw new Error("That Claude folder belongs to a different account.");
   const record = { token, account, issuedAt: new Date(now).toISOString(), expiresAt: new Date(now + CLAUDE_TOKEN_LIFETIME_MS).toISOString() };
-  replaceTokenFile(home, record, `superseded-${now}`);
+  const target = join(home, CLAUDE_TOKEN_FILE);
+  // A second name for the old file first, so there is no instant without a token file.
+  try { linkSync(target, `${target}.superseded-${now}`); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  writeReplacing(target, record);
   if (!recorded) writeFileSync(join(home, ".account-email"), account, { mode: 0o600 });
   return record;
 }
 
 /**
- * A turn that started at `usedSinceMs` was refused its sign-in while using this home's token. Stop
- * using it, so the home falls back to its interactive login and a new long-lived sign-in is asked
- * for. A token issued after the turn started is not the one it used and is left alone.
+ * A turn that started at `usedSinceMs` was refused its sign-in while using this home's token. One
+ * refusal can be Anthropic's passing fault, and giving up a one-year sign-in needs a person to
+ * replace it, so the first only records suspicion: that turn waits like any sign-in refusal and is
+ * tried again. A second refusal at least two minutes later stops the token being used; the home
+ * falls back to its interactive login and a new sign-in is asked for. A token issued after the turn
+ * started is not the one it used and is left alone.
  */
-export function markClaudeTokenRefused(home: string, usedSinceMs: number, now = Date.now()): boolean {
+export function markClaudeTokenRefused(home: string, usedSinceMs: number, now = Date.now()): "refused" | "suspected" | "ignored" {
   const record = usableClaudeToken(home, now);
-  if (!record || Date.parse(record.issuedAt) >= usedSinceMs) return false;
-  replaceTokenFile(home, { ...record, refusedAt: new Date(now).toISOString() }, null);
-  return true;
+  if (!record || Date.parse(record.issuedAt) >= usedSinceMs) return "ignored";
+  const since = Date.parse(refusalOf(home, record).suspectedAt ?? "");
+  if (!(now - since <= CLAUDE_TOKEN_SUSPICION_MS)) {
+    writeReplacing(refusalFile(home, record), { suspectedAt: new Date(now).toISOString() });
+    return "suspected";
+  }
+  if (now - since < CLAUDE_TOKEN_CONFIRM_MS) return "suspected";
+  writeReplacing(refusalFile(home, record), { suspectedAt: new Date(since).toISOString(), refusedAt: new Date(now).toISOString() });
+  return "refused";
 }

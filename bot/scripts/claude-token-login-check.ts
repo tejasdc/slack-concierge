@@ -11,7 +11,7 @@ import {join,resolve} from 'node:path';
 
 const scripts=import.meta.dir;
 const OLD='sk-ant-oat01-OLD-token-for-this-check-only';
-const NEW='sk-ant-oat01-NEW-token-issued-by-the-stand-in';
+const NEW=`sk-ant-oat01-NEW-token-issued-by-the-stand-in-${'x'.repeat(60)}`;
 
 if(!process.env.CLAUDE_TOKEN_CHECK_ROOT){
   const root=mkdtempSync(join(tmpdir(),'claude-token-check-'));
@@ -48,7 +48,8 @@ if(args[0]==='auth'&&args[1]==='status'){
   process.stdout.write('\\x1b]8;id=a1;https://claude.ai/oauth/authorize?code=true&state=abc\\x07https://claude.ai/oauth/auth...\\x1b]8;;\\x07\\r\\n\\x1b[2CPaste\\x1b[1Ccode\\x1b[1Chere\\x1b[1Cif\\x1b[1Cprompted\\r\\n');
   let typed='';
   process.stdin.on('data',chunk=>{typed+=chunk.toString();if(!typed.includes('\\r'))return;
-    if(typed.startsWith('good-code'))process.stdout.write('\\r\\nYour\\x1b[1Ctoken:\\r\\n\\r\\n\\x1b[33m${NEW}\\x1b[39m\\r\\n\\r\\nStore it securely.\\r\\n');
+    if(typed.startsWith('good-code'))process.stdout.write('\\r\\nYour\\x1b[1Ctoken:\\r\\n\\r\\n\\x1b[33m${NEW}\\x1b[39m\\r\\n\\r\\nStore\\x1b[1Cthis\\x1b[1Ctoken\\x1b[1Csecurely.\\r\\n');
+    else if(typed.startsWith('cut-code')){process.stdout.write('\\r\\n${NEW.slice(0,100)}');process.exit(1);}
     else process.stdout.write('\\r\\nOAuth\\x1b[1Cerror:\\x1b[1Cnot accepted. Press Enter to retry\\r\\n');
   });
   setInterval(()=>{},1000);
@@ -157,6 +158,15 @@ assert.ok(!signInWorkerText('claude-code','only@example.test').includes('long-li
 assert.ok(!signInWorkerText('claude-code','both@example.test',true).includes('long-lived-signin'));
 passed('renewal asks for a one-year sign-in only for a server account without a usable one');
 
+const {claudeSetupTokenScreen}=await import('../src/claude-setup-token');
+const screen=claudeSetupTokenScreen;
+assert.equal(screen.result(`\r\n${NEW}`,false),null);
+assert.equal(screen.result(`\r\n${NEW}\r\n`,false),null);
+assert.equal(screen.result(`\r\n${NEW.slice(0,40)}\r\n`,true),null);
+assert.equal(screen.result(`\r\n${NEW}\r\n`,true)?.status,'completed');
+assert.equal(screen.result(`\r\n\x1b[33m${NEW}\x1b[39m\r\r\n\r\r\nStore\x1b[1Cthis\x1b[1Ctoken\x1b[1Csecurely.`,false)?.status,'completed');
+passed('a token is taken only from a whole success screen or a successful exit, never a cut-off one');
+
 const start=(operationId:string,account:string)=>serveRunnerAccountCall('accounts.signin.start',{operationId,provider:'claude-code',kind:'long-lived',account}) as Promise<any>;
 assert.equal((await start('check:signin-0','nobody@example.test')).status,'failed');
 let waiting=await start('check:signin-1','both@example.test');
@@ -164,6 +174,9 @@ assert.equal(waiting.status,'awaiting_code',JSON.stringify(waiting));
 assert.equal(waiting.url,'https://claude.ai/oauth/authorize?code=true&state=abc');
 const refused=await serveRunnerAccountCall('accounts.signin.complete',{operationId:'check:signin-1',code:'bad-code'}) as any;
 assert.equal(refused.status,'failed');assert.ok(!existsSync(join(both,'.oauth-token.json')));
+assert.equal((await start('check:signin-cut','both@example.test')).status,'awaiting_code');
+assert.equal((await serveRunnerAccountCall('accounts.signin.complete',{operationId:'check:signin-cut',code:'cut-code'}) as any).status,'failed');
+assert.ok(!existsSync(join(both,'.oauth-token.json')));
 const credentials=readFileSync(join(both,'.credentials.json'),'utf8');
 for(const operationId of ['check:signin-2','check:signin-3']){
   waiting=await start(operationId,'both@example.test');assert.equal(waiting.status,'awaiting_code');
@@ -183,10 +196,20 @@ const {isClaudeSignInRefusedByProvider}=await import('../src/claude-token-login'
 assert.ok(isClaudeSignInRefusedByProvider('Failed to authenticate. API Error: 401 {"error":{"type":"authentication_error","message":"Invalid bearer token"}}'));
 assert.ok(!isClaudeSignInRefusedByProvider('The selected Claude account does not match this runner’s effective login. No request was sent.'));
 assert.ok(!isClaudeSignInRefusedByProvider('Claude could not start this turn: Claude authenticated with a different account than Concierge selected.'));
-assert.deepEqual(await serveRunnerAccountCall('accounts.claude.tokenRefused',{account:'only@example.test',usedSinceMs:0}),{marked:false});
-assert.deepEqual(await serveRunnerAccountCall('accounts.claude.tokenRefused',{account:'only@example.test',usedSinceMs:Date.now()}),{marked:true});
+const {markClaudeTokenRefused,usableClaudeToken,fileClaudeToken}=await import('../src/claude-token-login');
+const refuse=async(usedSinceMs:number)=>(await serveRunnerAccountCall('accounts.claude.tokenRefused',{account:'only@example.test',usedSinceMs}) as any).outcome;
+assert.equal(await refuse(0),'ignored');
+const tokenBytes=readFileSync(join(only,'.oauth-token.json'),'utf8');
+assert.equal(await refuse(Date.now()),'suspected');assert.equal(await refuse(Date.now()),'suspected');
+assert.equal(usableClaudeToken(only)?.token,OLD);
+passed('one refusal, or two close together, leave the token in use');
+assert.equal(markClaudeTokenRefused(only,Date.now(),Date.now()+3*60_000),'refused');
+assert.equal(usableClaudeToken(only),null);assert.equal(readFileSync(join(only,'.oauth-token.json'),'utf8'),tokenBytes);
 assert.equal(resolver.resolveAccountHome('claude-code','only@example.test').kind,'none');
 const after=(await readRunnerProviderAccountReadings())['claude-code'];
 assert.equal(after.accounts.find(account=>account.label==='only@example.test')?.signedOut,true);
-passed('a refused token stops being used and a token-only account then reads as signed out');
+passed('a second refusal two minutes later stops the token without rewriting its file; the account reads signed out');
+fileClaudeToken(only,'only@example.test',NEW);
+assert.equal(usableClaudeToken(only)?.token,NEW);
+passed('a newer token is untouched by the refusal of the old one');
 process.exit(0);

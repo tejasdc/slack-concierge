@@ -993,9 +993,10 @@ export async function serveRunnerAccountCall(method: string, params: Record<stri
     const account = params.account, usedSinceMs = params.usedSinceMs;
     if (typeof account !== 'string' || !account.trim() || typeof usedSinceMs !== 'number' || !Number.isFinite(usedSinceMs))
       throw new Error('An exact Claude account and the refused turn start are required.');
-    const marked = claudeAccountFolders(account).filter(home => markClaudeTokenRefused(home, usedSinceMs)).length;
-    if (marked) log('warn', 'claude_long_lived_signin_refused', { account });
-    return { marked: marked > 0 };
+    const outcomes = claudeAccountFolders(account).map(home => markClaudeTokenRefused(home, usedSinceMs));
+    const outcome = outcomes.includes('refused') ? 'refused' : outcomes.includes('suspected') ? 'suspected' : 'ignored';
+    if (outcome !== 'ignored') log('warn', 'claude_long_lived_signin_refusal', { account, outcome });
+    return { outcome };
   }
   if(method==='accounts.codex.runtimeMaintenance.observe')return runnerRuntimeMaintenance({...params,observeOnly:true},context.botDir);
   if(method==='accounts.codex.runtimeMaintenance.publish')return runnerRuntimeMaintenance({...params,persistOnly:true},context.botDir);

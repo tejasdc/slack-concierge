@@ -147,7 +147,8 @@ export type AuthLoginFlow = "paste-code" | "device";
 export type InteractiveLoginScreen = {
   url(output: string): string | null;
   submit(write: (text: string) => void, code: string): void;
-  result(output: string): { status: "completed"; secret: string } | { status: "failed" } | null;
+  /** `exitedCleanly` says the program has ended with success, so nothing more of its screen is coming. */
+  result(output: string, exitedCleanly: boolean): { status: "completed"; secret: string } | { status: "failed" } | null;
 };
 
 export type AuthLoginCompleteResult =
@@ -380,7 +381,7 @@ export class ProviderLoginManager {
       this.pending.delete(provider);
       if (login.expiry) clearTimeout(login.expiry);
       this.announce(provider, null);
-      const end = login.screen?.result(login.output);
+      const end = login.screen?.result(login.output, code === 0);
       if (code === 0) this.options.onUnattendedCompletion?.(provider, end?.status === "completed" ? end.secret : undefined);
     });
     return this.record(provider, flow, flow === "device"
@@ -455,17 +456,17 @@ export class ProviderLoginManager {
   private async completeOnScreen(provider: string, login: PendingLogin, screen: InteractiveLoginScreen,
     code: string): Promise<AuthLoginCompleteResult> {
     const from = login.output.length;
-    let exited = false;
-    void login.exited.then(() => { exited = true; });
+    let exited = false, exitCode: number | null = null;
+    void login.exited.then((value) => { exited = true; exitCode = value; });
     screen.submit(text => { try { login.process.stdin.write(text); } catch { /* seen as no result */ } }, code);
     const deadline = Date.now() + (this.options.completionWaitMs ?? 60_000);
-    let end = screen.result(login.output.slice(from));
+    let end = screen.result(login.output.slice(from), false);
     while (!end && !exited && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 100));
-      end = screen.result(login.output.slice(from));
+      end = screen.result(login.output.slice(from), false);
     }
-    // A last read: the exit can be seen in the same turn the final text arrived.
-    end ??= screen.result(`${login.output.slice(from)}\n`);
+    // A screen cut off by a failed exit or the deadline is read no more generously than a live one.
+    end ??= screen.result(login.output.slice(from), exited && exitCode === 0);
     await this.killChild(login);
     const reason = end?.status === "completed" ? null : end ? "cli_rejected_code" : exited ? "cli_exited" : "cli_never_settled";
     log(reason ? "warn" : "info", "provider_signin_completed", { provider, outcome: reason ? "failed" : "completed", reason });

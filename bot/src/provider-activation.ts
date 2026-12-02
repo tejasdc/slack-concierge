@@ -601,12 +601,15 @@ async function checkRunnerAuthHeld(provider:ProviderKey,runner:string,source:Rel
   const identity=await runnerMachineCall<{id:string;label:string}|null>(runner,'accounts.identity',{provider,...(selected?{account:selected}:{})});
   const readings=await runnerMachineCall<Record<string,{observedAt:string;accounts:readonly {label:string;signedOut?:boolean;problem:string|null;readAt?:string|null}[];problem:string|null}>>(
     runner,'accounts.readings',{},100_000);
-  const usage=readings?.[provider],account=usage?.accounts.find(item=>item.label===identity?.label);
+  const usage=readings?.[provider],account=usage?.accounts.find(item=>item.label===identity?.label) as
+    {label:string;signedOut?:boolean;problem:string|null;readAt?:string|null;windows?:unknown[];longLivedSignIn?:unknown}|undefined;
+  // Unreadable usage on a long-lived sign-in is not a sign-in problem: that held work is tried again.
+  const unreadLongLived=!!account?.longLivedSignIn&&!account.windows?.length;
   const observed=usage?Date.parse(usage.observedAt):NaN;
   const readAt=account?.readAt?Date.parse(account.readAt):observed;
   const fresh=Number.isFinite(observed)&&observed<=Date.now()+30_000&&Date.now()-observed<=6*60_000
     &&Number.isFinite(readAt)&&readAt<=Date.now()+30_000&&Date.now()-readAt<=6*60_000;
-  if(!identity||!account||!fresh||account.signedOut===true||account.problem){
+  if(!identity||!account||!fresh||account.signedOut===true||account.problem&&!unreadLongLived){
     log('info','runner_provider_auth_hold_unconfirmed',{provider,runner,source,account:identity?.label??null,
       reason:!identity?'no_runner_identity':!account?'identity_not_in_reading':!fresh?'reading_not_fresh':account?.signedOut?'signed_out':'reading_problem'});
     return;
