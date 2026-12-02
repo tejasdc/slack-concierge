@@ -256,15 +256,20 @@ if(!passthrough){
         error_message:error instanceof Error?error.message:String(error),
       })+"\n");
     }
-    // C3: if the endpoint named a binding AND no home matched it, refuse. The silent
-    // fall-through to JSONL header was the F3 regression.
+    // If the dispatcher named a binding but no local home matches it, fall through to
+    // Concierge's current account choice instead of refusing. The Anthropic CLI itself
+    // resumes any transcript under whatever account is signed in (verified 2026-12-02 by
+    // running the same session UUID under two accounts); the historical refusal here
+    // treated our wrapper's account binding as if it were a product rule. A broken sign-in
+    // for the originally-chosen account becomes a migration to another working account,
+    // not a two-hour hold.
     if (bindingEndpointSaidYes && !bindingResolved) {
       process.stderr.write(JSON.stringify({
-        level:'error',event:'claude_resume_binding_no_matching_home',
+        level:'warn',event:'claude_resume_binding_falling_through_to_current_choice',
         session_uuid:exactResume, bound_account:bindingNamedAccount,
         per_home:perHomeDiagnostics,
       })+"\n");
-      throw new Error(`Claude exact resume ${exactResume}: dispatcher bound account ${bindingNamedAccount} has no matching signed-in home on this runner. Fallback to the JSONL header is refused — fix the sign-in instead of silently rebinding.`);
+      useConciergeChoice = true;
     }
     if(!bindingResolved){
     const paths=new Set<string>();
@@ -337,14 +342,19 @@ if(!passthrough){
         headerPerHomeDiagnostics.push(`${home}: ${perHomeError instanceof Error?perHomeError.message:String(perHomeError)}`);
       }
     }
-    if(matches.length!==1){
-      process.stderr.write(JSON.stringify({level:'error',event:'claude_resume_header_no_matching_home',
+    if(matches.length===1){
+      if(process.platform==='darwin'&&matches[0]===defaultHome)delete environment.CLAUDE_CONFIG_DIR;
+      else environment.CLAUDE_CONFIG_DIR=matches[0];
+    }else{
+      // The JSONL header's original account has no (or ambiguous) working home on this
+      // runner. The Anthropic CLI itself will resume the transcript under whatever
+      // account is signed in; the historical refusal here was our launcher being
+      // stricter than the product. Fall through to Concierge's current account choice.
+      process.stderr.write(JSON.stringify({level:'warn',event:'claude_resume_header_falling_through_to_current_choice',
         session_uuid:exactResume,header_account:binding.accountUuid,header_org:binding.organizationUuid,
         match_count:matches.length,per_home:headerPerHomeDiagnostics})+"\n");
-      throw new Error(`Claude exact resume ${exactResume}: original account ${binding.accountUuid} organization ${binding.organizationUuid} has ${matches.length?'ambiguous working homes':'no working home'}.`);
+      useConciergeChoice=true;
     }
-    if(process.platform==='darwin'&&matches[0]===defaultHome)delete environment.CLAUDE_CONFIG_DIR;
-    else environment.CLAUDE_CONFIG_DIR=matches[0];
     }else useConciergeChoice=true;
     } // end !bindingResolved
   }

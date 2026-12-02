@@ -739,7 +739,7 @@ export async function executeAgentTurn(input: TurnExecutionInput): Promise<TurnE
     if(conversationRetry&&!alternative)throw new ProviderDispatchError({
       message:CLAUDE_CONVERSATION_REFUSAL,failureClass:'parked_terminal',terminalConfirmed:true,threadScoped:true,
     });
-    const claudeChoice=alternative??(input.providerId==='claude-code'
+    let claudeChoice=alternative??(input.providerId==='claude-code'
       ?input.adopted?(adoptedClaudeAccount?{account:adoptedClaudeAccount,home:input.boundAccount?.home??null,because:'spending-this-window' as const,expected:adoptedClaudeAccount,
           selectionRevision:sessionMetadata(input.session).claudeSelectionRevision??0}:null)
       :input.boundAccount?{...input.boundAccount,because:'spending-this-window' as const,expected:input.boundAccount.account,selectionRevision:sessionMetadata(input.session).claudeSelectionRevision??0}
@@ -756,13 +756,30 @@ export async function executeAgentTurn(input: TurnExecutionInput): Promise<TurnE
     if(remoteClaudeRunner&&!input.adopted&&!claudeApiRoute){
       if(!claudeChoice)throw new ProviderDispatchError({failureClass:'retryable',terminalConfirmed:false,
         message:`No cached Claude account choice is available for runner ${remoteClaudeRunner}; the turn remains held until owner account readings are available.`});
-      let validation:{available:boolean;resolution:string}|null=null;
-      try{validation=await runnerMachineCall(remoteClaudeRunner,'accounts.validate',
-        {provider:'claude-code',account:claudeChoice.account});}
-      catch(error){throw new ProviderDispatchError({failureClass:'retryable',terminalConfirmed:false,
-        message:`Runner ${remoteClaudeRunner} could not validate Claude account ${claudeChoice.account}: ${error instanceof Error?error.message:String(error)}`});}
-      if(!validation?.available)throw new ProviderDispatchError({failureClass:'retryable',terminalConfirmed:false,
-        message:`Runner ${remoteClaudeRunner} cannot resolve selected Claude account ${claudeChoice.account} (${validation?.resolution??'unknown'}); the turn remains held.`});
+      // Validate the chosen account's home on this runner. If the home can't resolve
+      // (e.g. a stale per-account credential file lost its refresh token), migrate the
+      // turn to another working account rather than refusing. The Anthropic CLI itself
+      // does not require session-to-account binding (verified 2026-12-02 by resuming the
+      // same session UUID under two accounts), so an unresolvable home is a sign-in
+      // problem for that one account, not a reason to block the conversation.
+      const triedAccounts: string[] = [];
+      for (let attempt = 0; attempt < 4; attempt++) {
+        let validation:{available:boolean;resolution:string}|null=null;
+        try{validation=await runnerMachineCall(remoteClaudeRunner,'accounts.validate',
+          {provider:'claude-code',account:claudeChoice.account});}
+        catch(error){throw new ProviderDispatchError({failureClass:'retryable',terminalConfirmed:false,
+          message:`Runner ${remoteClaudeRunner} could not validate Claude account ${claudeChoice.account}: ${error instanceof Error?error.message:String(error)}`});}
+        if (validation?.available) break;
+        const refused = claudeChoice.account;
+        triedAccounts.push(refused);
+        // Mark this home as needing sign-in so the chooser excludes it on the re-pick
+        // and on subsequent turns. The ledger record is cleared when a sign-in is filed.
+        if (claudeChoice.home) markClaudeHomeRefused(claudeChoice.home, true);
+        const alt = claudeDispatchWithRoomBesides(refused, claudeLaunchModel, remoteClaudeRunner);
+        if (!alt) throw new ProviderDispatchError({failureClass:'retryable',terminalConfirmed:false,
+          message:`Runner ${remoteClaudeRunner} cannot resolve Claude account ${refused} (${validation?.resolution??'unknown'}) and no other signed-in Claude account with room is available; the turn remains held until a sign-in is restored. Tried: ${triedAccounts.join(', ')}.`});
+        claudeChoice = alt;
+      }
     }
     runningClaudeAccount=input.providerId==='claude-code'
       ?claudeApiRoute?API_CREDITS_ACCOUNT:(remoteClaudeRunner?claudeChoice?.account??null
