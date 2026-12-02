@@ -767,12 +767,12 @@ export async function executeAgentTurn(input: TurnExecutionInput): Promise<TurnE
         message:`No cached Claude account choice is available for runner ${remoteClaudeRunner}; the turn remains held until owner account readings are available.`});
       // Validate the chosen account's home on this runner. If the home can't resolve
       // (e.g. a stale per-account credential file lost its refresh token), migrate the
-      // turn to another working account rather than refusing. The Anthropic CLI itself
-      // does not require session-to-account binding (verified 2026-12-02 by resuming the
-      // same session UUID under two accounts), so an unresolvable home is a sign-in
-      // problem for that one account, not a reason to block the conversation.
+      // turn to another working account — EXCEPT when the turn is bound to a specific
+      // account (banked work, adopted work). Migrating a banked turn would spend the
+      // wrong allowance window; hold instead and let the sign-in be restored.
       const triedAccounts: string[] = [];
-      for (let attempt = 0; attempt < 4; attempt++) {
+      const boundLabel = input.boundAccount?.account ?? null;
+      for (let attempt = 0; attempt < 5; attempt++) {
         let validation:{available:boolean;resolution:string}|null=null;
         try{validation=await runnerMachineCall(remoteClaudeRunner,'accounts.validate',
           {provider:'claude-code',account:claudeChoice.account});}
@@ -781,16 +781,32 @@ export async function executeAgentTurn(input: TurnExecutionInput): Promise<TurnE
         if (validation?.available) break;
         const refused = claudeChoice.account;
         triedAccounts.push(refused);
-        // Mark this home as needing sign-in so the chooser excludes it on the re-pick
-        // and on subsequent turns. The ledger record is cleared when a sign-in is filed.
         if (claudeChoice.home) markClaudeHomeRefused(claudeChoice.home, true);
-        const alt = claudeDispatchWithRoomBesides(refused, claudeLaunchModel, remoteClaudeRunner);
-        if (!alt) throw new ProviderDispatchError({failureClass:'retryable',terminalConfirmed:false,
-          // No login the runner can find, and nowhere to move: that waits for a sign-in, not a retry budget.
-          ...(validation?.resolution==='missing'?{signInRequired:{account:refused}}:{}),
-          message:`Runner ${remoteClaudeRunner} cannot resolve Claude account ${refused} (${validation?.resolution??'unknown'}) and no other signed-in Claude account with room is available; the turn remains held until a sign-in is restored. Tried: ${triedAccounts.join(', ')}.`});
+        // Bound-turn exception (Sol review finding 4): a banked turn stays on its account
+        // or waits. Migration would spend the wrong allowance window — the opposite of the
+        // thing banking was for.
+        if (boundLabel && refused === boundLabel) {
+          throw new ProviderDispatchError({failureClass:'retryable',terminalConfirmed:false,
+            ...(validation?.resolution==='missing'?{signInRequired:{account:refused}}:{}),
+            message:`Runner ${remoteClaudeRunner} cannot resolve banked Claude account ${refused} (${validation?.resolution??'unknown'}); the turn is held for its own window until its sign-in is restored.`});
+        }
+        // Finding 2: pass the full excluded set to the helper, not just the most-recent
+        // refusal. Without this the helper could cycle A→B→A→B and leave the loop on an
+        // unvalidated choice after 4 iterations. The excluded set also includes the bound
+        // account (if any), so a bound-but-broken account doesn't get reselected.
+        const excludedForRepick = boundLabel ? [...triedAccounts, boundLabel] : triedAccounts;
+        const alt = claudeDispatchWithRoomBesides(excludedForRepick, claudeLaunchModel, remoteClaudeRunner);
+        if (!alt || triedAccounts.includes(alt.account)) {
+          throw new ProviderDispatchError({failureClass:'retryable',terminalConfirmed:false,
+            ...(validation?.resolution==='missing'?{signInRequired:{account:refused}}:{}),
+            message:`Runner ${remoteClaudeRunner} cannot resolve Claude account ${refused} (${validation?.resolution??'unknown'}) and no other signed-in Claude account with room is available; the turn remains held until a sign-in is restored. Tried: ${triedAccounts.join(', ')}.`});
+        }
         claudeChoice = alt;
       }
+      // If we exited the loop without a `break`, the last iteration's claudeChoice was
+      // never confirmed available. Refuse rather than launch into an unvalidated account.
+      if (triedAccounts.length === 5) throw new ProviderDispatchError({failureClass:'retryable',terminalConfirmed:false,
+        message:`Runner ${remoteClaudeRunner} exhausted 5 distinct Claude accounts without finding a resolvable home; the turn is held until a sign-in is restored. Tried: ${triedAccounts.join(', ')}.`});
     }
     runningClaudeAccount=input.providerId==='claude-code'
       ?claudeApiRoute?API_CREDITS_ACCOUNT:(remoteClaudeRunner?claudeChoice?.account??null

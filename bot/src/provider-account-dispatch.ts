@@ -229,6 +229,13 @@ function launchableClaudeHome(account:string,selected:string|null,prepare:boolea
   return complete&&(account===selected||provenOrProve(account,complete))?complete:null;
 }
 
+/** The primary weekly window used to rank accounts by lapse-soonest-first. */
+function weeklyWindow(account:AccountUsage):{usedPercent:number|null;resetsAtMs:number|null}{
+  const w=account.windows?.find(window=>window.name==='Weekly');
+  const resetsAtMs=typeof w?.resetsAt==='string'?Date.parse(w.resetsAt):NaN;
+  return {usedPercent:typeof w?.usedPercent==='number'?w.usedPercent:null,
+    resetsAtMs:Number.isFinite(resetsAtMs)?resetsAtMs:null};
+}
 export function savedWorkAccountRooms(provider:AccountIdentityProvider,usage:ProviderUsage,now=Date.now(),model?:string|null,runnerTarget:string|null|undefined=undefined):AccountRoom[] {
   // Codex turns all use the shared daemon. Other homes are read for usage and kept for
   // switching, but a banked turn cannot launch against one without changing that daemon.
@@ -237,16 +244,23 @@ export function savedWorkAccountRooms(provider:AccountIdentityProvider,usage:Pro
     const account=usage.accounts.find(item=>item.label===active);
     if(!account)return [];
     const fresh=accountReadingFresh(provider,usage,account,now,undefined,model);
+    const weekly=weeklyWindow(account);
     return [{account:account.label,home:null,isDefault:true,
       tightestUsedPercent:fresh?accountUsedPercent(provider,account,model):null,
+      weeklyUsedPercent:weekly.usedPercent,weeklyResetsAtMs:weekly.resetsAtMs,
       problem:!fresh?'Usage reading is stale.':account.problem}];
   }
   const ownHomes=provider==='claude-code'&&claudeRunsFromOwnHomes();
   const claudeRunner=runnerTarget===undefined?providerRunnerTarget('claude-code'):runnerTarget;
   if(provider==='claude-code'&&claudeRunner){
-    return usage.accounts.map(account=>({account:account.label,home:`runner-account:${account.label}`,isDefault:false,
-      tightestUsedPercent:accountReadingFresh(provider,usage,account,now,undefined,model)?accountUsedPercent(provider,account,model):null,
-      problem:accountReadingFresh(provider,usage,account,now,undefined,model)?account.problem:'Usage reading is stale.'}));
+    return usage.accounts.map(account=>{
+      const fresh=accountReadingFresh(provider,usage,account,now,undefined,model);
+      const weekly=weeklyWindow(account);
+      return {account:account.label,home:`runner-account:${account.label}`,isDefault:false,
+        tightestUsedPercent:fresh?accountUsedPercent(provider,account,model):null,
+        weeklyUsedPercent:weekly.usedPercent,weeklyResetsAtMs:weekly.resetsAtMs,
+        problem:fresh?account.problem:'Usage reading is stale.'};
+    });
   }
   const defaultLabel=ownHomes?null:currentAccount(provider)?.label;
   const selected=provider==='claude-code'?selectedClaudeHome(runnerTarget)?.label??null:null;
@@ -257,8 +271,10 @@ export function savedWorkAccountRooms(provider:AccountIdentityProvider,usage:Pro
     const home=isDefault?null:profile?accountHome(provider,profile.id):null;
     const ready=home&&launchableClaudeHome(account.label,selected,false,home,runnerTarget)===home;
     const fresh=accountReadingFresh(provider,usage,account,now,undefined,model);
+    const weekly=weeklyWindow(account);
     return {account:account.label,home:ready?home:null,isDefault,
       tightestUsedPercent:fresh?accountUsedPercent(provider,account,model):null,
+      weeklyUsedPercent:weekly.usedPercent,weeklyResetsAtMs:weekly.resetsAtMs,
       problem:!fresh?'Usage reading is stale.':account.problem};
   });
 }
@@ -271,18 +287,39 @@ export function claudeAccountWithRoomBesides(refused:string|null,model?:string|n
   return claudeDispatchWithRoomBesides(refused,model)!==null;
 }
 
-export function claudeDispatchWithRoomBesides(refused:string|null,model?:string|null,
+/**
+ * Pick a Claude account for a retry besides `refused`. `refused` may be a single label (old
+ * callers) or an array of labels already tried this attempt (Sol review finding 2: a migration
+ * loop without the full exclusion set cycled A→B→A→B). The helper ranks candidates by the
+ * `canTakeWork` authority, which admits accounts whose last reading showed room even if the
+ * reading has since gone stale — that matches the dispatcher's own willingness to try such
+ * accounts, instead of the stricter `accountAvailability` view that would hold a turn while a
+ * working account's reading went stale (Sol finding 3). The returned account is ranked using
+ * the same earliest-reset-first rule as `chooseAccountForTurn`.
+ */
+export function claudeDispatchWithRoomBesides(refused:string|string[]|null,model?:string|null,
   runnerTarget:string|null|undefined=undefined):{account:string;home:string|null;because:AccountReason;expected:string|null;selectionRevision:number}|null{
   const usage=providerAccountUsage('claude-code');
   const runner=runnerTarget===undefined?providerRunnerTarget('claude-code'):runnerTarget;
   if(!usage||(usage.sourceRunner??null)!==runner)return null;
-  const available=new Set(accountAvailability('claude-code',model)
-    .filter(account=>account.hasRoom&&account.account!==refused).map(account=>account.account));
-  if(!available.size)return null;
-  const room=savedWorkAccountRooms('claude-code',usage,Date.now(),model,runner)
-    .find(room=>available.has(room.account)&&(room.isDefault||!!room.home));
-  return room?{account:room.account,home:room.home,because:'moved-for-room',expected:refused,
-    selectionRevision:claudeAccountSelection()?.revision??0}:null;
+  const excluded=new Set(refused===null?[]:Array.isArray(refused)?refused:[refused]);
+  const resolvedModel=model??DISPATCH_DEFAULT_CLAUDE_MODEL;
+  const now=Date.now();
+  // Rank among launchable rooms whose authority admits them (same filter as chooseClaudeDispatch
+  // uses). This prefers a soonest-reset account with room, exactly like the ordinary chooser.
+  const rooms=savedWorkAccountRooms('claude-code',usage,now,model,runner)
+    .filter(room=>!excluded.has(room.account)&&(room.isDefault||!!room.home));
+  if(!rooms.length)return null;
+  const eligible=rooms.filter(room=>{
+    const verdict=canTakeWork('claude-code',{provider:'claude-code',label:room.account},resolvedModel,now);
+    return verdict.ok;
+  });
+  const pool=eligible.length?eligible:rooms;
+  const choice=chooseAccountForTurn({accounts:pool,bound:null,prefer:null,newlySelected:false,nowMs:now});
+  if(choice.account===null)return null;
+  return {account:choice.account,home:choice.home,because:'moved-for-room',
+    expected:typeof refused==='string'?refused:(Array.isArray(refused)&&refused.length?refused[refused.length-1]!:null),
+    selectionRevision:claudeAccountSelection()?.revision??0};
 }
 
 /**
