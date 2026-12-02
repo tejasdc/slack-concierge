@@ -154,7 +154,9 @@ Shutdown closes the listener and the history client.
 
 The route classification is the executable manifest. Its `source` identifies prepared,
 canonical, provider, filesystem, account, archive, or control reads. Archive attribution may
-occupy only one reader and cannot consume the interactive queue; `domain` identifies the read
+occupy only one reader and cannot consume the interactive queue. A conversation history read that
+carries a cursor (paging back through older messages) takes the same archive lane, so a bulk walk
+of many conversations cannot hold both readers while his opens wait (2026-12-02); `domain` identifies the read
 executor, live owner, or stream owner. `assertNativeReadRouteCoverage` fails when a registered
 GET exception or prepared route lacks a classification. His device's Inbox topic list never takes
 the direct ledger fallback: under this budget that full-ledger scan could only return
