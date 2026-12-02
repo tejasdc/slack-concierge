@@ -856,6 +856,12 @@ their independent Slack surface adapter. Capture custody is unchanged.
 
 The deployment runner initially installs the wrapper from trusted control/LKG. After health proof and promotion, it refreshes the wrapper from the promoted artifact before recording success. Omitting that refresh leaves the previous release's dispatch table installed even though `--help` reads the newer backing script. Wrapper changes therefore require both shell execution coverage and promotion-install coverage; checking the backing function alone cannot establish entrypoint reachability.
 
+## Claude accounts
+
+`router-actions.sh accounts status|verdict|usage-clear|refusals` inspect accounts and clear cached refusals.
+
+`router-actions.sh accounts long-lived-signin --account <email>` starts the one-year sign-in for that server Claude account. It prints the status only; the link and code box appear in thnkr.ing **Provider Accounts** under the account, where the Mac browser agent or Tejas finishes it within ten minutes. It never changes the account in use. See [sign-in approval](CLAUDE-SIGNIN-APPROVAL.md#one-year-sign-in).
+
 ## Legacy delivery evidence
 
 No new agent request publishes through a Slack user credential. Historical Slack

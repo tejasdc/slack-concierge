@@ -1,13 +1,16 @@
 /** Read-only provider usage collection for runner-owned homes; deliberately imports no owner state. */
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { runnerAccountHomes } from "./runner-provider-accounts";
+import { claudeAccountFolders } from "./account-home-resolver";
+import { CLAUDE_TOKEN_USAGE_UNKNOWN, claudeHomeHasFileSignIn, claudeHomeRecordedAccount, claudeTokenRecord, usableClaudeToken,
+  type ClaudeTokenRecord } from "./claude-token-login";
 
 type UsageWindow = { name: string; usedPercent: number; durationMinutes?: number | null; resetsAt: string | null;
   willLastToReset: boolean | null; runsOutAt: string | null };
 type AccountUsage = { label: string; plan: string | null; current: boolean; windows: UsageWindow[];
-  problem: string | null; signedOut?: boolean; readAt?: string | null };
+  problem: string | null; signedOut?: boolean; readAt?: string | null; longLivedSignIn?: { expiresAt: string } };
 type ProviderUsage = { observedAt: string; accounts: AccountUsage[]; problem: string | null };
 const LOCAL_BIN = join(homedir(), ".local", "bin");
 const codexBar = findTool(process.env.CONCIERGE_CODEXBAR, ["/root/tools/codexbar-cli/codexbar", "/opt/homebrew/bin/codexbar",
@@ -132,7 +135,9 @@ async function renewClaudeHomeForUsage(home: string, rejected = false): Promise<
   });
 
   const renewal = (async () => {
-    const env = { ...process.env, CLAUDE_CONFIG_DIR: home };
+    // Renewing the home's own interactive login: no token may stand in for it.
+    const env: NodeJS.ProcessEnv = { ...process.env, CLAUDE_CONFIG_DIR: home };
+    delete env.CLAUDE_CODE_OAUTH_TOKEN;
     if (process.platform === "darwin" && home === join(homedir(), ".claude")) {
       delete env.CLAUDE_CONFIG_DIR;
     }
@@ -159,6 +164,46 @@ async function renewClaudeHomeForUsage(home: string, rejected = false): Promise<
   return renewal;
 }
 
+/** One account's windows from the usage endpoint, or null when it refuses this token. */
+async function usageWindows(accessToken: string): Promise<UsageWindow[] | null> {
+  const response = await fetch("https://api.anthropic.com/api/oauth/usage", {
+    headers: { authorization: `Bearer ${accessToken}`, "anthropic-beta": "oauth-2025-04-20",
+      "user-agent": "Concierge/1.0" },
+    signal: AbortSignal.timeout(12_000),
+  });
+  if (!response.ok) return null;
+  const usage: any = await response.json();
+  const windows: UsageWindow[] = [];
+  const add = (name: string, block: any) => {
+    const usedPercent = percent(block?.utilization);
+    if (usedPercent === null) return;
+    windows.push({ name, usedPercent, resetsAt: iso(block?.resets_at), willLastToReset: null, runsOutAt: null });
+  };
+  add("5-hour", usage?.five_hour);
+  add("Weekly", usage?.seven_day);
+  for (const limit of Array.isArray(usage?.limits) ? usage.limits : [])
+    if (limit?.kind === "weekly_scoped" && typeof limit?.scope?.model?.display_name === "string")
+      add(`Weekly · ${limit.scope.model.display_name} only`, { utilization: limit.percent, resets_at: limit.resets_at });
+  return windows;
+}
+
+const tokenReads = new Map<string, { issuedAt: string; nextAt: number; windows: UsageWindow[] | null; readAt: string | null }>();
+/**
+ * Usage asked with the long-lived sign-in itself, which may be limited to inference and refused here.
+ * A refusal says nothing about whether work can run, so it never marks the account signed out.
+ */
+async function longLivedWindows(home: string, token: ClaudeTokenRecord): Promise<{ windows: UsageWindow[]; readAt: string } | null> {
+  let prior = tokenReads.get(home);
+  if (!prior || prior.issuedAt !== token.issuedAt || Date.now() >= prior.nextAt) {
+    let windows: UsageWindow[] | null = null;
+    try { windows = await usageWindows(token.token); } catch { /* unknown */ }
+    prior = { issuedAt: token.issuedAt, nextAt: Date.now() + 5 * 60_000, windows: windows?.length ? windows : null,
+      readAt: windows?.length ? new Date().toISOString() : null };
+    tokenReads.set(home, prior);
+  }
+  return prior.windows && prior.readAt ? { windows: prior.windows, readAt: prior.readAt } : null;
+}
+
 /** The runner launches from this home. claude-swap's separate copy can report an old refusal after
  * Accounts has filed a working login here, so a fresh own-home answer takes precedence. */
 async function ownClaudeWindows(home: string): Promise<{ windows: UsageWindow[]; readAt: string } | null> {
@@ -181,29 +226,11 @@ async function ownClaudeWindows(home: string): Promise<{ windows: UsageWindow[];
   let readAt: string | null = null;
 
   const fetchUsage = async (accessToken: string): Promise<boolean> => {
-    const response = await fetch("https://api.anthropic.com/api/oauth/usage", {
-      headers: { authorization: `Bearer ${accessToken}`, "anthropic-beta": "oauth-2025-04-20",
-        "user-agent": "Concierge/1.0 (https://thnkr.ing)" },
-      signal: AbortSignal.timeout(12_000),
-    });
-    if (response.status === 401) return false;
-    if (response.ok) {
-      const usage: any = await response.json();
-      windows = [];
-      const add = (name: string, block: any) => {
-        const usedPercent = percent(block?.utilization);
-        if (usedPercent === null) return;
-        windows!.push({ name, usedPercent, resetsAt: iso(block?.resets_at), willLastToReset: null, runsOutAt: null });
-      };
-      add("5-hour", usage?.five_hour);
-      add("Weekly", usage?.seven_day);
-      for (const limit of Array.isArray(usage?.limits) ? usage.limits : [])
-        if (limit?.kind === "weekly_scoped" && typeof limit?.scope?.model?.display_name === "string")
-          add(`Weekly · ${limit.scope.model.display_name} only`, { utilization: limit.percent, resets_at: limit.resets_at });
-      readAt = new Date().toISOString();
-      return true;
-    }
-    return false;
+    const read = await usageWindows(accessToken);
+    if (!read) return false;
+    windows = read;
+    readAt = new Date().toISOString();
+    return true;
   };
 
   try {
@@ -231,6 +258,15 @@ function ownLoginRefreshable(home: string): boolean {
     return !Number.isFinite(until) || until > Date.now();
   } catch { return false; }
 }
+function lapsedLongLivedAccounts(): string[] {
+  let names: string[] = [];
+  try { names = readdirSync(join(homedir(), ".claude-accounts")).filter(name => !name.startsWith(".")); } catch { return []; }
+  return names.flatMap(name => {
+    const home = join(homedir(), ".claude-accounts", name);
+    const label = claudeTokenRecord(home) && !claudeHomeHasFileSignIn(home) ? claudeHomeRecordedAccount(home) : null;
+    return label && !claudeAccountFolders(label).some(other => claudeHomeHasFileSignIn(other)) ? [label] : [];
+  });
+}
 async function readClaude(): Promise<ProviderUsage> {
   const observedAt = new Date().toISOString();
   const homes = new Map(runnerAccountHomes("claude-code").map(account => [account.account, account.home]));
@@ -242,9 +278,17 @@ async function readClaude(): Promise<ProviderUsage> {
   // done since 2026-11-03: hey@tejas.nyc was missing from the runner's reading after usage moved here.
   for (const [label, home] of homes) {
     if (accounts.some(account => account.label === label)) continue;
-    const own = await ownClaudeWindows(home);
+    const token = usableClaudeToken(home);
+    const own = await ownClaudeWindows(home) ?? (token ? await longLivedWindows(home, token) : null);
     accounts.push({ label, plan: null, current: home === join(homedir(), ".claude"), windows: own?.windows ?? [],
-      problem: own ? null : "Usage could not be read.", readAt: own?.readAt ?? null });
+      problem: own ? null : token ? CLAUDE_TOKEN_USAGE_UNKNOWN : "Usage could not be read.", readAt: own?.readAt ?? null,
+      ...(token ? { longLivedSignIn: { expiresAt: token.expiresAt } } : {}) });
+  }
+  // A home whose only sign-in was a long-lived one that expired or was refused no longer lists as
+  // signed in. It is reported as signed out, so it is renewed instead of quietly disappearing.
+  for (const label of lapsedLongLivedAccounts()) {
+    if (homes.has(label) || accounts.some(account => account.label === label)) continue;
+    accounts.push({ label, plan: null, current: false, windows: [], signedOut: true, problem: "This account needs signing in again." });
   }
   return { observedAt, accounts, problem: accounts.length ? null : listed.problem };
 }
@@ -262,18 +306,26 @@ async function readClaudeSwapAccounts(homes: Map<string, string>): Promise<{ acc
       // Do not report another machine's saved login as a runner-owned account.
       const home = homes.get(label);
       if (!home) continue;
-      const own = status === "ok" ? null : await ownClaudeWindows(home);
+      const token = usableClaudeToken(home);
+      const own = status === "ok" ? null : await ownClaudeWindows(home) ?? (token ? await longLivedWindows(home, token) : null);
       // claude-swap's status describes its own copy of the login, which goes stale when the real one
       // renews; token_expired only means a deferred refresh. The runner launches from its own home, so
       // that home's refresh token decides: on 2026-11-13 a routine access-token expiry made the own
       // read fail, claude-swap's stale copy said relogin_required, and the Mac's browser agent was sent
       // to renew a login whose refresh token was valid for three more weeks. A refresh token the
       // provider revoked early is caught by the refused turn that uses it.
+      const longLived = token ? { longLivedSignIn: { expiresAt: token.expiresAt } } : {};
+      if (token && !own && status !== "ok") {
+        accounts.push({ label, plan: null, current: home === join(homedir(), ".claude"), windows: [],
+          problem: CLAUDE_TOKEN_USAGE_UNKNOWN, readAt: null, ...longLived });
+        continue;
+      }
       const signedOut = !own && status === "relogin_required" && !ownLoginRefreshable(home);
       accounts.push({ label, plan: null, current: homes.get(label) === join(homedir(), ".claude"),
         windows: own?.windows ?? claudeWindows(usage), problem: own || status === "ok" ? null : signedOut
           ? "This account needs signing in again." : usage ? "Showing the last reading; the latest could not be taken." : "Usage could not be read.",
-        ...(signedOut ? { signedOut: true } : {}), readAt: own?.readAt ?? iso(hasUsage ? account?.usageFetchedAt : account?.lastGoodFetchedAt) });
+        ...(signedOut ? { signedOut: true } : {}), ...longLived,
+        readAt: own?.readAt ?? iso(hasUsage ? account?.usageFetchedAt : account?.lastGoodFetchedAt) });
     }
     return { accounts, problem: null };
   } catch { return { accounts: [], problem: "Claude usage could not be read." }; }

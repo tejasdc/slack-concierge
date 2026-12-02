@@ -25,6 +25,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { claudeHomeKeychainMayHoldLogin } from "./claude-keychain";
+import { claudeHomeRecordedAccount, claudeRefreshToken, usableClaudeToken } from "./claude-token-login";
 
 export type ResolverProvider = "claude-code" | "codex";
 
@@ -113,6 +114,18 @@ export function resolveAccountHome(provider: ResolverProvider, label: string): R
   return { kind: "none" };
 }
 
+/**
+ * Every per-account Claude folder recorded as `label`, signed in or not. Filing a new sign-in into
+ * an account's existing home must find it even after its login lapsed.
+ */
+export function claudeAccountFolders(label: string): string[] {
+  let names: string[] = [];
+  try { names = readdirSync(accountFolderRoot("claude-code")); } catch { return []; }
+  return names.filter(name => !name.startsWith("."))
+    .map(name => join(accountFolderRoot("claude-code"), name))
+    .filter(home => claudeHomeRecordedAccount(home) === label);
+}
+
 type Enumerated = { resolved: HomeRecord[]; liveRootOrphans: LiveRootNewAccount[]; ambiguousCounts: Map<string, number> };
 
 function resolveAll(provider: ResolverProvider): Enumerated {
@@ -179,21 +192,23 @@ function readCodexHome(home: string): RawHomeInfo | null {
   }
 }
 
-function readClaudeHome(home: string): RawHomeInfo | null {
+/** Who a signed-in Claude home is, or null when it holds no sign-in. Runners ask the same question. */
+export function readClaudeHome(home: string): RawHomeInfo | null {
   const credentials = readJsonFile(join(home, ".credentials.json"));
-  const fileRefresh = credentials?.claudeAiOauth?.refreshToken;
-  const refresh = typeof fileRefresh === "string" && fileRefresh ? fileRefresh : null;
+  const refresh = claudeRefreshToken(home);
+  const longLived = usableClaudeToken(home);
   // On a Mac, Claude Code keeps the login in the Keychain and writes no file. Reading only the
   // file found no Claude home on the Mac and failed every Mac Claude turn (2026-11-20).
-  if (!refresh && !claudeHomeKeychainMayHoldLogin(home)) return null;
+  if (!refresh && !longLived && !claudeHomeKeychainMayHoldLogin(home)) return null;
   const recorded = readTextFile(join(home, ".account-email"));
   const live = readJsonFile(join(homeRoot(), ".claude.json"))?.oauthAccount?.emailAddress;
   const subscription = credentials?.claudeAiOauth?.subscriptionType;
   const plan = typeof subscription === "string" && subscription
     ? `Claude ${subscription.charAt(0).toUpperCase()}${subscription.slice(1)}` : "Claude subscription";
   const liveRoot = liveRootFor("claude-code");
-  const label = recorded ?? (home === liveRoot && typeof live === "string" && live ? live : plan);
-  const accountId = refresh ? createHash("sha256").update(refresh).digest("hex").slice(0, 16) : null;
+  const label = recorded ?? longLived?.account ?? (home === liveRoot && typeof live === "string" && live ? live : plan);
+  const accountId = refresh ? createHash("sha256").update(refresh).digest("hex").slice(0, 16)
+    : longLived ? `long-lived:${longLived.issuedAt}` : null;
   return { label, accountId };
 }
 

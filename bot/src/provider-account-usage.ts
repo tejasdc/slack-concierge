@@ -10,7 +10,7 @@ import { CLAUDE_USAGE_FALLBACK_CHAIN } from "./aliases";
 import { ACCOUNT_READING_MAX_AGE_MS, currentAccount, listProfiles, setAntigravityAccountInUse, type AccountIdentityProvider, type ProviderKey } from "./provider-accounts";
 import {accountReadingAt,accountReadingFresh,chooseAccountObservation,includedAllowanceWindows,accountCanTakeWork} from './account-allowance-observation';
 import { claudeEveryAccountClearsAt, claudeHeldWorkCanRun, proveClaudeHomesAhead, requestMissingClaudeHomes, selectedClaudeHome } from "./provider-account-dispatch";
-import { needSignInRenewal } from "./signin-renewal";
+import { needSignInRenewal,noticeExpiringClaudeSignIns } from "./signin-renewal";
 import { accountUsageTable } from "./provider-usage-tables";
 import { antigravityExecutable } from "./antigravity";
 import { claudeAccountFacts, claudeCredentialVersion, claudeWindowsFromOwnLogin, macClaudeSignIn, renewClaudeOwnLoginForUsage, type ApiCreditsFacts, type UsageCreditsFacts } from "./claude-account-facts";
@@ -75,6 +75,8 @@ export type AccountUsage = Readonly<{
   problem: string | null;
   /** True when the provider refused this account's sign-in (expired, reused or revoked). */
   signedOut?: boolean;
+  /** Claude only: the account has a usable long-lived sign-in (claude-token-login.ts) until then. */
+  longLivedSignIn?: Readonly<{ expiresAt: string }>;
   /** Absent where the provider grants no such thing, which is everywhere but Codex. */
   resetCredits?: ResetCredits | null;
   /** Read by the other machine for this same account, because this one cannot read it. */
@@ -715,6 +717,7 @@ export async function refreshProviderAccountUsage(force = false): Promise<void> 
       const agentUsage=withAgentsAccountCurrent(provider,usage);
       releaseIfAccountChanged(provider, agentUsage);
       if (provider === "claude-code") proveClaudeHomesAhead(usage.accounts.map(account => account.label));
+      if (provider === "claude-code") noticeExpiringClaudeSignIns(usage.accounts);
       // A sign-in the provider refused is renewed through the Mac's browser, once per episode.
       for (const account of usage.accounts) if (account.signedOut) needSignInRenewal(provider, account.label,
         `its sign-in on ${runner?`runner ${runner}`:'this machine'} stopped working`);

@@ -1,6 +1,8 @@
 import { db } from "./state-database";
 import { log } from "./log";
 import { ensureTable, recordRepairNotice } from "./repair-notices";
+import { claudeAccountFolders } from "./account-home-resolver";
+import { CLAUDE_TOKEN_NOTICE_MS, usableClaudeToken } from "./claude-token-login";
 
 /**
  * An account whose sign-in on this server has expired, Claude or Codex, is renewed by the Mac's
@@ -238,6 +240,40 @@ export function needClaudeSignInRenewal(account: string | null, why: string): bo
   return needSignInRenewal("claude-code", account, why);
 }
 
+/** The command an agent runs to issue a one-year sign-in for a server Claude account. */
+export function longLivedSignInCommand(account: string): string {
+  return `ssh remote-box /root/.local/bin/router-actions.sh accounts long-lived-signin --account ${account}`;
+}
+
+/** A server Claude account with a home here and no usable one-year sign-in in it. */
+function needsLongLivedSignIn(provider: RenewableProvider, account: string, local: boolean): boolean {
+  if (provider !== "claude-code" || local || process.platform === "darwin") return false;
+  const homes = claudeAccountFolders(account);
+  return homes.length === 1 && !usableClaudeToken(homes[0]!);
+}
+
+/**
+ * Asks, once per account and expiry, for a new one-year sign-in a month before the current one ends.
+ */
+export function noticeExpiringClaudeSignIns(accounts: readonly { label: string; viaPeer?: boolean;
+  longLivedSignIn?: { expiresAt: string } }[], now = Date.now()): void {
+  for (const account of accounts) {
+    const expiresAt = account.longLivedSignIn?.expiresAt;
+    if (!expiresAt || account.viaPeer || !(Date.parse(expiresAt) - now <= CLAUDE_TOKEN_NOTICE_MS)) continue;
+    try {
+      ensureTable(db);
+      const recorded = recordRepairNotice(db, { key: `claude-long-lived-expiry:${account.label}:${expiresAt}`,
+        kind: "claude_signin_expiring",
+        text: `The one-year Claude sign-in for ${account.label} on the server ends ${expiresAt.slice(0, 10)}. A new one is needed before then. `
+          + `Start it with: router-actions.sh accounts long-lived-signin --account ${account.label} . Then have the Mac's browser agent `
+          + `(mac/${SIGNIN_WORKER.address}) approve it in thnkr.ing Accounts under that account; see docs/runbooks/CLAUDE-SIGNIN-APPROVAL.md.` });
+      if (recorded) log("warn", "claude_long_lived_signin_expiring", { account: account.label, expires_at: expiresAt });
+    } catch (error) {
+      log("error", "claude_long_lived_expiry_notice_failed", { account: account.label, error: error instanceof Error ? error.message : String(error) });
+    }
+  }
+}
+
 /**
  * What the Mac's browser agent is asked to do. No link or code is in it, and none may come back. `local` means the refused login is this Mac's own: the request then
  * names the Mac, never the server. It said "the server's" for both until 2026-11-02, so the agent renewed
@@ -249,8 +285,12 @@ export function signInWorkerText(provider: RenewableProvider, account: string, l
   const approve = provider === "codex"
     ? `Accounts shows a code and a link: open the link in Chrome, sign in to OpenAI as ${account} (switch account first if another one is showing), and enter the code there`
     : `approve it on claude.ai as ${account} (switch claude.ai's account first if another one is showing), and enter the one-time code into the waiting Accounts form`;
-  return `Make ${machine}'s ${name} account ${account} ready for agent work. In Chrome on this Mac, open thnkr.ing `
-    + `Accounts, start ${account}'s ${name} sign-in for ${machine}${local ? " (the Mac's row in Accounts, not the server's)" : ""}, ${approve}. Keep the link and the code out of every message, `
+  const begin = needsLongLivedSignIn(provider, account, local)
+    ? `Issue its one-year sign-in: run \`${longLivedSignInCommand(account)}\` (do not start the ordinary sign-in from the row), then, `
+      + `in Chrome on this Mac, open thnkr.ing Accounts, where ${account}'s row on the server now shows the waiting sign-in; ${approve}, within ten minutes of running the command. `
+    : `In Chrome on this Mac, open thnkr.ing `
+      + `Accounts, start ${account}'s ${name} sign-in for ${machine}${local ? " (the Mac's row in Accounts, not the server's)" : ""}, ${approve}. `;
+  return `Make ${machine}'s ${name} account ${account} ready for agent work. ${begin}Keep the link and the code out of every message, `
     + `file and reply. Before you switch ${site}'s account, note which account Chrome was signed in to there; when you finish or give up, `
     + `switch ${site} back to that account, because it is his own browser. If ${site} says it couldn't verify your browser, do not approve again: `
     + `switch back and reply failed with its exact words, and Concierge waits hours before asking again. `

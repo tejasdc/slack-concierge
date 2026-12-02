@@ -1,4 +1,5 @@
 import {CodexAppServerClient} from './codex-app-server-client';
+import {applyClaudeHomeSignIn} from './claude-token-login';
 import {releaseWorkerPath} from './release-worker';
 
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -25,8 +26,10 @@ function projectLocation(value:unknown):Location{
 }
 async function defaultClaudeFork(input:{home:string;cwd:string;sessionUUID:string;boundary:string}):Promise<string>{
   const worker=releaseWorkerPath('provider-fork-worker');
+  const env:Record<string,string|undefined>={...process.env,CLAUDE_CONFIG_DIR:input.home};
+  applyClaudeHomeSignIn(env,input.home);
   const child=Bun.spawn([process.execPath,'run',worker,input.sessionUUID,input.boundary],{
-    cwd:input.cwd,env:{...process.env,CLAUDE_CONFIG_DIR:input.home},stdout:'pipe',stderr:'ignore',stdin:'ignore'});
+    cwd:input.cwd,env,stdout:'pipe',stderr:'ignore',stdin:'ignore'});
   const timer=setTimeout(()=>child.kill(),120_000);
   try{
     const [stdout,code]=await Promise.all([new Response(child.stdout).text(),child.exited]);

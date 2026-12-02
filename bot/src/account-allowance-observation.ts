@@ -8,6 +8,11 @@ export function withLocalCurrentAccount(usage:ProviderUsage,selected:string|null
   return {...usage,accounts:usage.accounts.map(account=>({...account,current:account.label===selected}))};
 }
 
+/** A Claude account on its long-lived sign-in whose usage cannot be read: signed in, room unknown. */
+export function runningOnLongLivedSignInUnread(account:AccountUsage):boolean {
+  return !!account.longLivedSignIn&&!account.signedOut&&!account.windows.length;
+}
+
 /** A window that refills within hours (Claude's and Codex's five-hour, Gemini's five-hour).
  * It can stop a turn now, but says nothing about how much a long-lived session can do. */
 export function refillsWithinHours(window:AccountUsage['windows'][number]):boolean {

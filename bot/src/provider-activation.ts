@@ -1,3 +1,4 @@
+import {applyClaudeHomeSignIn,claudeStatusAccount} from './claude-token-login';
 import { spawn } from "node:child_process";
 import { codexDaemonImageCommand } from './agent-ledger-image-boundary';
 import { homedir } from "node:os";
@@ -368,6 +369,7 @@ export async function claudeAccountWorks(home:string|null=null,expectedAccount:s
   const environment=providerOwnerEnvironment({...process.env});
   if(home)environment.CLAUDE_CONFIG_DIR=home;
   else delete environment.CLAUDE_CONFIG_DIR;
+  applyClaudeHomeSignIn(environment,home);
   const secret=randomUUID(),folder=join(homedir(),'.local','state','concierge-probe');
   const written=join(folder,`${secret}.write`),commanded=join(folder,`${secret}.bash`);
   mkdirSync(folder,{recursive:true,mode:0o700});
@@ -406,8 +408,8 @@ export async function claudeAccountWorks(home:string|null=null,expectedAccount:s
   else reason='failed';
   if(reason==='works'&&expectedAccount){
     const status=await run(process.env.CONCIERGE_CLAUDE_CODE_EXECUTABLE||'claude',['auth','status','--json'],15_000,environment);
-    try {const value=JSON.parse(status.output) as {loggedIn?:boolean;email?:string};
-      if(!(status.code===0&&value.loggedIn===true&&value.email===expectedAccount))reason='wrong_account';
+    try {
+      if(!(status.code===0&&claudeStatusAccount(JSON.parse(status.output),home??join(homedir(),'.claude'))===expectedAccount))reason='wrong_account';
     } catch {reason='wrong_account';}
   }
   log('info','provider_activation_probed',{provider:'claude-code',ok:reason==='works',reason,wrote,ran,
@@ -599,12 +601,15 @@ async function checkRunnerAuthHeld(provider:ProviderKey,runner:string,source:Rel
   const identity=await runnerMachineCall<{id:string;label:string}|null>(runner,'accounts.identity',{provider,...(selected?{account:selected}:{})});
   const readings=await runnerMachineCall<Record<string,{observedAt:string;accounts:readonly {label:string;signedOut?:boolean;problem:string|null;readAt?:string|null}[];problem:string|null}>>(
     runner,'accounts.readings',{},100_000);
-  const usage=readings?.[provider],account=usage?.accounts.find(item=>item.label===identity?.label);
+  const usage=readings?.[provider],account=usage?.accounts.find(item=>item.label===identity?.label) as
+    {label:string;signedOut?:boolean;problem:string|null;readAt?:string|null;windows?:unknown[];longLivedSignIn?:unknown}|undefined;
+  // Unreadable usage on a long-lived sign-in is not a sign-in problem: that held work is tried again.
+  const unreadLongLived=!!account?.longLivedSignIn&&!account.windows?.length;
   const observed=usage?Date.parse(usage.observedAt):NaN;
   const readAt=account?.readAt?Date.parse(account.readAt):observed;
   const fresh=Number.isFinite(observed)&&observed<=Date.now()+30_000&&Date.now()-observed<=6*60_000
     &&Number.isFinite(readAt)&&readAt<=Date.now()+30_000&&Date.now()-readAt<=6*60_000;
-  if(!identity||!account||!fresh||account.signedOut===true||account.problem){
+  if(!identity||!account||!fresh||account.signedOut===true||account.problem&&!unreadLongLived){
     log('info','runner_provider_auth_hold_unconfirmed',{provider,runner,source,account:identity?.label??null,
       reason:!identity?'no_runner_identity':!account?'identity_not_in_reading':!fresh?'reading_not_fresh':account?.signedOut?'signed_out':'reading_problem'});
     return;
