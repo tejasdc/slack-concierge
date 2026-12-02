@@ -314,9 +314,30 @@ export function claudeDispatchWithRoomBesides(refused:string|string[]|null,model
     const verdict=canTakeWork('claude-code',{provider:'claude-code',label:room.account},resolvedModel,now);
     return verdict.ok;
   });
-  const pool=eligible.length?eligible:rooms;
+  // Prefer freshly-eligible accounts; fall back to hold-worthy ones (last-showed-room,
+  // proven-attempt, unknown) just like chooseClaudeDispatch's attemptRoom path. Without this
+  // fallback a migration helper could hold a turn when the only alternatives have stale
+  // readings, even though those accounts' logins may still work — exactly the hole
+  // Sol flagged in the second-pass review as "conditional PR risk."
+  const attemptRoomCandidates = rooms.filter(room => {
+    const verdict = canTakeWork('claude-code', {provider:'claude-code', label:room.account}, resolvedModel, now);
+    if (verdict.reason === 'cached-refusal') return false;
+    return verdict.ok || verdict.reason === 'unknown' || verdict.reason === 'last-showed-room' || verdict.reason === 'proven-attempt';
+  });
+  const pool = eligible.length ? eligible : attemptRoomCandidates;
+  if (!pool.length) return null;
   const choice=chooseAccountForTurn({accounts:pool,bound:null,prefer:null,newlySelected:false,nowMs:now});
-  if(choice.account===null)return null;
+  if(choice.account===null){
+    // chooseAccountForTurn's launchable filter drops a row whose `problem` is set
+    // (e.g. "Usage reading is stale."). Give the migration one extra chance: return any
+    // pool row that has a launch home, which the ordinary dispatcher would also admit via
+    // its own attemptRoom branch.
+    const fallback = pool.find(room => room.home || room.isDefault);
+    if (!fallback) return null;
+    return {account:fallback.account,home:fallback.home,because:'moved-for-room',
+      expected:typeof refused==='string'?refused:(Array.isArray(refused)&&refused.length?refused[refused.length-1]!:null),
+      selectionRevision:claudeAccountSelection()?.revision??0};
+  }
   return {account:choice.account,home:choice.home,because:'moved-for-room',
     expected:typeof refused==='string'?refused:(Array.isArray(refused)&&refused.length?refused[refused.length-1]!:null),
     selectionRevision:claudeAccountSelection()?.revision??0};

@@ -27,7 +27,6 @@ import { createHash, randomBytes } from "node:crypto";
 import { claudeHomeKeychainMayHoldLogin } from "./claude-keychain";
 import { log } from "./log";
 import { claudeHomeRecordedAccount, claudeRefreshToken, usableClaudeToken } from "./claude-token-login";
-import { recordClaudeHomeSignedOut } from "./provider-account-selection";
 
 export type ResolverProvider = "claude-code" | "codex";
 
@@ -345,18 +344,14 @@ export function readClaudeHome(home: string): RawHomeInfo | null {
           });
           credentials = liveCredentials;
           refresh = liveRefresh;
-          // Sol review finding 7: heal must also clear the persistent `claude_home_signed_out`
-          // row, or the authority still refuses this home. The row is a durable "last seen
-          // signed out" marker; a successful heal is proof that this specific folder now holds
-          // a working refresh token. The signed-out verdict gets re-established on the next
-          // actual sign-in failure if one occurs.
-          try { recordClaudeHomeSignedOut(home, false); }
-          catch (markError) {
-            log("warn", "claude_account_home_signed_out_clear_failed", {
-              home, label: claimed,
-              error: markError instanceof Error ? markError.message : String(markError),
-            });
-          }
+          // NOTE: do NOT clear `claude_home_signed_out` here. Sol second-pass review flagged
+          // this as premature — copying a refresh token into a folder proves the file was
+          // repaired, not that Anthropic accepts the token. The signed-out row is cleared
+          // through the normal `markClaudeHomeVerified` pipeline after a successful
+          // `claudeCredentialsAnswer` check, which does a real auth probe. The heal is still
+          // valuable: the account-home resolver now returns `resolved` for the account on the
+          // next call, which lets the activation loop run the verification check that owns
+          // the signed-out clear.
         } catch (error) {
           try { unlinkSync(tmp); } catch { /* temp absent or already removed */ }
           const err = error as NodeJS.ErrnoException;
