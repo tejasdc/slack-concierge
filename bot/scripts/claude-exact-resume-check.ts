@@ -53,24 +53,38 @@ try{
     writeFileSync(transcript,header);
     result=await run([`-r${id}`,'-p','blocked']); assert.equal(result.code,78); assert.match(result.error,/CONCIERGE_CLAUDE_LAUNCH_REFUSED: /); assert.match(result.error,/header/); assert.equal(count(),7);
   }
+  // Header-binding mismatch (transcript says a different account than any local home holds)
+  // used to refuse. As of 2026-12-02 it falls through to Concierge's current account
+  // choice — the Anthropic CLI itself resumes any transcript under whatever account is
+  // signed in (verified empirically), so our launcher no longer blocks on that.
   writeFileSync(transcript,JSON.stringify({type:'session-owner',sessionId:id,accountUuid:'other',organizationUuid:'org'})+'\n');
-  result=await run(['--resume',id,'-p','blocked']); assert.equal(result.code,78); assert.match(result.error,/CONCIERGE_CLAUDE_LAUNCH_REFUSED: /); assert.match(result.error,/no working home/); assert.equal(count(),7);
+  result=await run(['--resume',id,'-p','fall-through-header-mismatch']); assert.equal(result.code,0,result.error);
+  assert.equal(JSON.parse(readFileSync(log,'utf8').trim().split('\n').at(-1)!).home,accountHome);
+  assert.match(result.error,/claude_resume_header_falling_through_to_current_choice/);
   writeFileSync(transcript,JSON.stringify({type:'session-owner',sessionId:id,accountUuid:'original',organizationUuid:'org'})+'\n');
+  // Header matches 'original' but no per-account home is signed in to 'original' — the fall-through
+  // still goes to Concierge's current choice. Here the Concierge choice points at accountHome
+  // whose sign-in status is governed by FIXTURE_ACCOUNT: with FIXTURE_ACCOUNT=home, accountHome
+  // reads as signed out so Concierge's final auth confirmation refuses.
   env.FIXTURE_ACCOUNT=home;
-  result=await run(['--resume',id,'-p','blocked']); assert.equal(result.code,78); assert.match(result.error,/CONCIERGE_CLAUDE_LAUNCH_REFUSED: /); assert.match(result.error,/no working home/); assert.equal(count(),7);
+  result=await run(['--resume',id,'-p','blocked']); assert.equal(result.code,78); assert.match(result.error,/CONCIERGE_CLAUDE_LAUNCH_REFUSED: /); assert.match(result.error,/Claude authenticated with a different account than Concierge selected/);
   env.FIXTURE_ACCOUNT=accountHome;
+  // Two per-account folders carry the same account label: previously refused as ambiguous,
+  // now falls through to Concierge's choice (which deterministically names one home).
   const duplicate=join(root,'.claude-accounts','duplicate'); mkdirSync(duplicate);
   symlinkSync(join(home,'projects'),join(duplicate,'projects'));
   writeFileSync(join(duplicate,'.claude.json'),readFileSync(join(accountHome,'.claude.json')));
   env.FIXTURE_ACCOUNT=`${accountHome}:${duplicate}`;
-  result=await run(['--resume',id,'-p','blocked']); assert.equal(result.code,78); assert.match(result.error,/CONCIERGE_CLAUDE_LAUNCH_REFUSED: /); assert.match(result.error,/ambiguous working homes/); assert.equal(count(),7);
+  result=await run(['--resume',id,'-p','fall-through-ambiguous']); assert.equal(result.code,0,result.error);
   env.FIXTURE_ACCOUNT=accountHome;
-  result=await run(['--resume',id,`-r${id}`,'-p','blocked']); assert.equal(result.code,78); assert.match(result.error,/CONCIERGE_CLAUDE_LAUNCH_REFUSED: /); assert.match(result.error,/multiple resume arguments/); assert.equal(count(),7);
+  // Two more fake-claude calls were recorded above (the header-mismatch and ambiguous
+  // fall-throughs that now succeed) so the count baseline here is 9, not the pre-change 7.
+  result=await run(['--resume',id,`-r${id}`,'-p','blocked']); assert.equal(result.code,78); assert.match(result.error,/CONCIERGE_CLAUDE_LAUNCH_REFUSED: /); assert.match(result.error,/multiple resume arguments/); assert.equal(count(),9);
   env.CONCIERGE_CLAUDE_ACCOUNT_PIN='1';
   result=await run(['--resume',id,'-p','pinned']); assert.equal(result.code,0,result.error);
   const pinned=JSON.parse(readFileSync(log,'utf8').trim().split('\n').at(-1)!); assert.equal(pinned.home,home);
   delete env.CONCIERGE_CLAUDE_ACCOUNT_PIN;
   result=await run(['--continue','-p','continued']); assert.equal(result.code,0,result.error);
   const continued=JSON.parse(readFileSync(log,'utf8').trim().split('\n').at(-1)!); assert.equal(continued.home,home);
-  console.log('Exact resume spellings use the original verified home; pre-header transcripts use Concierge verified choice; malformed headers and unavailable or ambiguous homes refuse before a prompt with the launch-refused marker. Large transcript tails are ignored.');
+  console.log('Exact resume spellings use the original verified home when it is signed in; header mismatches and ambiguous working homes fall through to Concierge\'s current account choice instead of refusing (2026-12-02 unbind); pre-header transcripts use Concierge verified choice; malformed headers, unavailable transcripts and multiple resume arguments refuse before a prompt with the launch-refused marker. Large transcript tails are ignored.');
 }finally{server.stop(true);rmSync(root,{recursive:true,force:true});}
