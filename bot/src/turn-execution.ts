@@ -7,7 +7,7 @@ import {AUTOMATIC_PROVIDER_ALIASES,resolveProviderAlias} from './aliases';
 import {budgetBriefWithProviderRoom,chooseProviderForNewWork,newWorkCapacity,capacityCanStart} from './provider-start-choice';
 import {clearModelCapacityRefusal,modelCapacityRefused,rememberModelCapacityRefusal} from './provider-model-capacity';
 import {needClaudeSignInRenewal,needSignInRenewal} from './signin-renewal';
-import {settleSignInSuccess,signInDrillFor} from './signin-hold';
+import {attemptDidNoWork,settleSignInSuccess,signInDrillFor} from './signin-hold';
 import {chooseClaudeDispatch,claudeAccountWithRoomBesides,claudeDispatchWithRoomBesides,claudeEveryAccountClearsAt,markClaudeHomeRefused,markClaudeHomeVerified} from './provider-account-dispatch';
 import {providerAccountUsage,type ProviderUsage} from './provider-account-usage';
 import {warmClaudeAccount} from './prompt-cache-lifetime';
@@ -1706,7 +1706,12 @@ export async function executeAgentTurn(input: TurnExecutionInput): Promise<TurnE
       if (authWait && (input.providerId === 'codex' || input.providerId === 'claude-code' || input.providerId === 'antigravity')) noticeAuthHold({provider: input.providerId,
         model: input.model ?? null, turnId: input.turnId,
         account: refusedSignInAccount, drill: signInRequired?.drill,
-        definitive: !!signInRequired || isDefinitiveSignInFailure(message), zeroWork: true}, recordSessionEvent);
+        // A runner that misses one account may find it again, so only the provider's own words (or a drill) are definitive.
+        definitive: !!signInRequired?.drill || isDefinitiveSignInFailure(message),
+        zeroWork: attemptDidNoWork({toolsUsed:structuredFailure?.toolsUsed.length??0,observedTools:observedToolCount,
+          assistantOutput:observedAssistantOutput||!!structuredFailure?.assistantOutput,
+          artifacts:artifactActivity||dispatchBoundary.durableArtifactActivity,unsafeSteering:dispatchBoundary.unsafeSteering,
+          admissionIntended:dispatchBoundary.admissionIntended,terminalConfirmed:structuredFailure?.terminalConfirmed===true})}, recordSessionEvent);
       log(retryable ? "warn" : "error", retryable ? "provider_turn_retry_queued" : "provider_turn_parked", {
         ...errorFields(error),
         turn_id: input.turnId,

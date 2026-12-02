@@ -9,9 +9,9 @@ import {observedDatabase,observeStorageOperation,withStorageReadBudget,type Stor
 import {PRESENTATION_READERS} from '../src/presentation-reader-contracts';
 import {standingAgentView} from '../src/standing-agent-view';
 
-function source(count:number){
+function source(count:number,migrated=true){
  const db=observedDatabase(new Database(':memory:'));
- db.exec(SIGNIN_HOLD_SCHEMA);
+ if(migrated)db.exec(SIGNIN_HOLD_SCHEMA);
  db.exec(`CREATE TABLE session_saved_messages(session_id INTEGER,message_id TEXT,excerpt TEXT,created_at TEXT,PRIMARY KEY(session_id,message_id));
   CREATE TABLE session_followed_messages(session_id INTEGER,message_id TEXT,excerpt TEXT,created_at TEXT,PRIMARY KEY(session_id,message_id));
   CREATE TABLE sessions(id INTEGER PRIMARY KEY,binding_generation INTEGER,provider_id TEXT,native_metadata_json TEXT,
@@ -91,7 +91,8 @@ async function savedWorkGrowth(){
 }
 async function inboxQueueGrowth(){
  for(const count of [100,1000,10_000]){
-  const db=source(count);
+  // The smallest size runs on a ledger without the sign-in tables: a reader can meet it before the owner migrates it.
+  const db=source(count,count!==100);
   try{
    const plan=db.query(`EXPLAIN QUERY PLAN SELECT turn.id FROM turns turn JOIN session_inputs input ON input.id=turn.accepted_input_id
      WHERE turn.session_id=1 AND turn.status='queued' ORDER BY turn.queue_priority DESC,turn.id LIMIT 51`).all() as {detail:string}[];
