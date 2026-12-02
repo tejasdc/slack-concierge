@@ -3,6 +3,7 @@
 import {toolCommand} from '../src/history-rewrite-policy';
 import {liveStoreCopyRefusal} from '../src/live-store-copy-policy';
 import {wholeMachineCrawlRefusal} from '../src/whole-machine-crawl-policy';
+import {liveCredentialRefusal} from '../src/live-credential-policy';
 import {thinkeringRetentionCommandRefusal} from '../src/thinkering-retention-command-policy';
 import {homedir} from 'node:os';
 import {realpathSync} from 'node:fs';
@@ -70,7 +71,11 @@ const unsealedLaunch=!!command&&inheritedLiveState()&&codeLaunch(command)&&!seal
 // An unsealed launch is refused regardless of its source. Inspect its typed command first
 // so an explicit raw copy still receives the copy refusal; do not report fixture test data
 // inside a mutable worktree as an operation the command would perform.
-const reason=liveStoreCopyRefusal(command,cwd,undefined,{inspectScripts:!sealed&&!unsealedLaunch})??crawl
+// A live provider sign-in moved by an agent's test really signed the server out on 2026-12-02;
+// it is checked here too so agents already running on an older release are refused at once.
+let credential:string|null=null;
+try{credential=liveCredentialRefusal(command,String(hook.tool_name??''),input,cwd);}catch{credential=null;}
+const reason=credential??liveStoreCopyRefusal(command,cwd,undefined,{inspectScripts:!sealed&&!unsealedLaunch})??crawl
   ??(command?thinkeringRetentionCommandRefusal(command,cwd):null);
 if(reason)process.stdout.write(JSON.stringify({hookSpecificOutput:{hookEventName:'PreToolUse',permissionDecision:'deny',permissionDecisionReason:reason}})+'\n');
 else if(unsealedLaunch){
