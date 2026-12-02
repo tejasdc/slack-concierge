@@ -13,7 +13,7 @@
  * `.claude/` folders, then exercise `resolveAccountHome` and `listAccounts`.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { listAccounts, resolveAccountHome, liveRootOrphans, setHomeRootForTesting } from "../src/account-home-resolver";
@@ -218,7 +218,7 @@ describe("resolveAccountHome — credential self-heal from live root", () => {
     if (result.kind !== "resolved") return;
     expect(result.record.canonicalHome).toBe(perAccount);
     // The per-account credentials file now contains the live root's refresh token.
-    const healed = JSON.parse(require("node:fs").readFileSync(join(perAccount, ".credentials.json"), "utf8"));
+    const healed = JSON.parse(readFileSync(join(perAccount, ".credentials.json"), "utf8"));
     expect(healed.claudeAiOauth.refreshToken).toBe("live-refresh-token");
   });
 
@@ -231,7 +231,7 @@ describe("resolveAccountHome — credential self-heal from live root", () => {
     }));
     const result = resolveAccountHome("claude-code", "hey@tejas.nyc");
     expect(result.kind).toBe("none");
-    const stillCleared = JSON.parse(require("node:fs").readFileSync(join(perAccount, ".credentials.json"), "utf8"));
+    const stillCleared = JSON.parse(readFileSync(join(perAccount, ".credentials.json"), "utf8"));
     expect(stillCleared.claudeAiOauth.refreshToken).toBe("");
   });
 
@@ -254,13 +254,34 @@ describe("resolveAccountHome — credential self-heal from live root", () => {
     // The "cleared" folder must NOT heal, because "working" already serves hey.
     // If it healed, both would resolve to hey → ambiguous → held turns.
     resolveAccountHome("claude-code", "hey@tejas.nyc"); // trigger the resolver
-    const clearedFile = JSON.parse(require("node:fs").readFileSync(join(cleared, ".credentials.json"), "utf8"));
+    const clearedFile = JSON.parse(readFileSync(join(cleared, ".credentials.json"), "utf8"));
     expect(clearedFile.claudeAiOauth.refreshToken).toBe("");
     // And hey@tejas.nyc still resolves cleanly through the working folder.
     const result = resolveAccountHome("claude-code", "hey@tejas.nyc");
     expect(result.kind).toBe("resolved");
     if (result.kind !== "resolved") return;
     expect(result.record.canonicalHome).toBe(working);
+  });
+
+  test("Claude: two folders claim the same label with cleared credentials → neither heals (concurrent-process guard)", () => {
+    // The sibling scan now counts CLAIMS, not just active-serves, so the cross-process
+    // race where two processes see two cleared same-label folders and both heal cannot
+    // happen. With two claims present, the heal is skipped in BOTH folders.
+    const folderA = join(scratchHome, ".claude-accounts", "hey-a");
+    const folderB = join(scratchHome, ".claude-accounts", "hey-b");
+    writeClaudeFolderWithoutCredentials(folderA, "hey@tejas.nyc");
+    writeClaudeFolderWithoutCredentials(folderB, "hey@tejas.nyc");
+    writeClaudeHome(join(scratchHome, ".claude"), "hey@tejas.nyc", "live-refresh-token");
+    writeFileSync(join(scratchHome, ".claude.json"), JSON.stringify({
+      oauthAccount: { emailAddress: "hey@tejas.nyc" },
+    }));
+    resolveAccountHome("claude-code", "hey@tejas.nyc");
+    const a = JSON.parse(readFileSync(join(folderA, ".credentials.json"), "utf8"));
+    const b = JSON.parse(readFileSync(join(folderB, ".credentials.json"), "utf8"));
+    expect(a.claudeAiOauth.refreshToken).toBe("");
+    expect(b.claudeAiOauth.refreshToken).toBe("");
+    // The account stays "ambiguous" by claim; the operator must adopt one explicitly.
+    expect(resolveAccountHome("claude-code", "hey@tejas.nyc").kind).toBe("none");
   });
 
   test("Claude: Mac parity — Keychain present + file cleared + live root matches → heals and resolves", () => {
@@ -276,14 +297,16 @@ describe("resolveAccountHome — credential self-heal from live root", () => {
     setClaudeKeychainProbeForTesting(service => service === claudeKeychainService(perAccount) ? 0 : 44);
     const result = resolveAccountHome("claude-code", "hey@tejas.nyc");
     expect(result.kind).toBe("resolved");
-    const healed = JSON.parse(require("node:fs").readFileSync(join(perAccount, ".credentials.json"), "utf8"));
+    const healed = JSON.parse(readFileSync(join(perAccount, ".credentials.json"), "utf8"));
     expect(healed.claudeAiOauth.refreshToken).toBe("live-refresh-token");
   });
 
-  test("Codex: per-account folder has no auth.json, live root matches folder name → heals", () => {
+  test("Codex: folder has prior auth history (superseded file) + name matches live email → heals", () => {
     const folderName = "tejas-chann-app";
     const perAccount = join(scratchHome, ".codex-accounts", folderName);
     mkdirSync(perAccount, { recursive: true });
+    // Prior-use evidence: a superseded auth file left behind by a previous sign-in.
+    writeFileSync(join(perAccount, "auth.json.superseded-1796000000"), JSON.stringify({ tokens: { account_id: "old" } }));
     const header = Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url");
     const claims = Buffer.from(JSON.stringify({ email: "tejas@chann.app" })).toString("base64url");
     const id_token = `${header}.${claims}.sig`;
@@ -295,9 +318,47 @@ describe("resolveAccountHome — credential self-heal from live root", () => {
     expect(result.kind).toBe("resolved");
     if (result.kind !== "resolved") return;
     expect(result.record.canonicalHome).toBe(perAccount);
-    const healed = JSON.parse(require("node:fs").readFileSync(join(perAccount, "auth.json"), "utf8"));
+    const healed = JSON.parse(readFileSync(join(perAccount, "auth.json"), "utf8"));
     expect(healed.tokens.account_id).toBe("live-acct-id");
     expect(healed.tokens.refresh_token).toBe("live-codex-refresh");
+  });
+
+  test("Codex: folder has incomplete auth.json whose account_id matches live root → heals", () => {
+    // A current `auth.json` with matching `account_id` (but missing refresh_token)
+    // qualifies as prior evidence — this is the exact refresh-drop recovery case.
+    const perAccount = join(scratchHome, ".codex-accounts", "tejas-chann-app");
+    mkdirSync(perAccount, { recursive: true });
+    writeFileSync(join(perAccount, "auth.json"), JSON.stringify({
+      tokens: { account_id: "live-acct-id" }, // account_id matches live root, no id_token/refresh
+    }));
+    const header = Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url");
+    const claims = Buffer.from(JSON.stringify({ email: "tejas@chann.app" })).toString("base64url");
+    const id_token = `${header}.${claims}.sig`;
+    mkdirSync(join(scratchHome, ".codex"), { recursive: true });
+    writeFileSync(join(scratchHome, ".codex", "auth.json"), JSON.stringify({
+      tokens: { account_id: "live-acct-id", id_token, refresh_token: "live-r" },
+    }));
+    expect(resolveAccountHome("codex", "tejas@chann.app").kind).toBe("resolved");
+    const healed = JSON.parse(readFileSync(join(perAccount, "auth.json"), "utf8"));
+    expect(healed.tokens.refresh_token).toBe("live-r");
+  });
+
+  test("Codex: bare empty folder with matching name but NO prior auth evidence → does NOT heal", () => {
+    // A folder with the right name but no evidence it was ever used by Codex for
+    // this account must NOT be auto-filled with live-root credentials — a user who
+    // mkdir-ed `.codex-accounts/tejas-chann-app` for an unrelated reason would be
+    // silently handed their own live sign-in.
+    const perAccount = join(scratchHome, ".codex-accounts", "tejas-chann-app");
+    mkdirSync(perAccount, { recursive: true });
+    const header = Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url");
+    const claims = Buffer.from(JSON.stringify({ email: "tejas@chann.app" })).toString("base64url");
+    const id_token = `${header}.${claims}.sig`;
+    mkdirSync(join(scratchHome, ".codex"), { recursive: true });
+    writeFileSync(join(scratchHome, ".codex", "auth.json"), JSON.stringify({
+      tokens: { account_id: "live-acct-id", id_token, refresh_token: "r" },
+    }));
+    const result = resolveAccountHome("codex", "tejas@chann.app");
+    expect(result.kind).not.toBe("resolved");
   });
 
   test("Codex: a hashed-disambiguator folder is NOT healed (would otherwise create ambiguity)", () => {
