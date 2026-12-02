@@ -91,6 +91,8 @@ import {withdrawChatGptTasksForStoppedTurnByTejas} from './chatgpt-obligations';
 import {noticeTime} from './provider-free-notice';
 import {movedToCodex} from './provider-exhaustion-recovery';
 import {SIGNIN_WORKER,signInRenewalOf,signInWorkerActionId,signInWorkerText} from './signin-renewal';
+import {kickSignInHold} from './signin-hold';
+import {signInHoldView} from './signin-hold-view';
 import {markRepairNoticesDelivered,pendingRepairNotices,repairNoticeText,REPAIR_AGENT_PROVIDER,REPAIR_AGENT_TITLE} from './repair-notices';
 import {standingAgent,standingAgentForSession,standingAgentSession,assertStandingAgentPlacement,bindStandingAgentSession,unboundJournalKeeperSession,unboundRepairAgentSession,canOwnStandingWork,STANDING_WORK_REFUSAL,type StandingAgentRole} from './standing-agents';
 import {currentInboxHolder,holdsInbox,INBOX_PIN_REFUSAL} from './inbox-session-pin';
@@ -227,6 +229,7 @@ const ownerStatusContext={
     return !(inputKind!=='fork'&&survivable.providers.includes(providerId));
   },
   codexAdmissionHold:(outside:boolean)=>codexAdmissionHoldFact(db,outside),
+  signInHold:(sessionId:number)=>signInHoldView(db,sessionId,getSessionById(sessionId)?.provider_id??null,Date.now()),
   focusHold:(sessionId:number)=>{
     const state=focusHoldState();
     if(!state.held)return null;
@@ -1547,6 +1550,7 @@ export class SessionOwner {
       needsAttention:meta.inbox?preparedAttention!.needsAttention??true:needsAttention(meta),turnOutcome:meta.turnOutcome??null,
       withdrawnNeeds:meta.withdrawnNeeds??[],unread:generation>(meta.readGeneration??0),execution,backgroundWait:active?turnBackgroundWait(active.id):null,pendingCount:queued,
       heldRequests:heldRequests(db,session.id),
+      hold:signInHoldView(db,session.id,session.provider_id,Date.now()),
       ...keepWorkingView(db,session.id),
       // The agent-facing signal. capabilities.send stays "he can send here": thnkr.ing's composer goes read-only on false.
       messageableForAgents:!inputRefused&&home.known,
@@ -1904,7 +1908,9 @@ export class SessionOwner {
         action_id:signInWorkerActionId(notice.key),text:signInWorkerText(provider,account),requestedEffect:'work',
         machineNeed:{kind:'provider-renewal',why:'Renew the provider account through the saved Mac browser sign-in'}})
         .then(receipt=>log('info','signin_renewal_sent',{provider,account,status:(receipt as {status?:string})?.status??null}))
-        .catch(error=>log('error','signin_renewal_not_sent',{provider,account,error:String((error as Error)?.message??error).slice(0,300)}));
+        .catch(error=>log('error','signin_renewal_not_sent',{provider,account,error:String((error as Error)?.message??error).slice(0,300)}))
+        // Whether the Mac is asleep decides what held sessions say and whether he is told now.
+        .finally(kickSignInHold);
     }
   }
   savedWorkList(cursor:string|null=null){return savedWorkListPage(db,cursor);}

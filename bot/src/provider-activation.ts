@@ -8,7 +8,6 @@ import { forgetAccountFiles } from "./account-files-memo";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, watch, type FSWatcher } from "node:fs";
 import { authHeldInputCount, codexAdmissionRecoveryHolds, db, expireCodexRunnerHolds, holdCodexAdmission, observeExecutionChanges, releaseAuthHeldWork } from "./state";
 import { log } from "./log";
-import { recordSessionEvent } from "./session-inputs";
 import { SMALLEST_CLAUDE_MODEL } from "./aliases";
 import { releaseUsageHeldWork } from "./provider-usage";
 import { releaseUsageContinuationHolds } from "./state";
@@ -22,6 +21,7 @@ import { RETRY_POLICIES } from "./retry-policies";
 import { withRetry } from "./retry-core";
 import { CLAUDE_AGENT_HOOK_SETTINGS } from "./claude-code";
 import { claudeRunsFromOwnHomes, selectedClaudeHome } from "./provider-account-dispatch";
+import { clearSignInRefusals, kickSignInHold } from "./signin-hold";
 import { providerOwnerEnvironment } from "./provider-owner-environment";
 import { isClaudeUsageExhaustion } from "./provider-failures";
 import {providerRunnerTarget} from './provider-runner-target';
@@ -44,24 +44,17 @@ type ReleaseSource = "owner_signin" | "file_event" | "keychain_event" | "turn_fi
 let pendingCodexActivation = false;
 const activationFlights = new Map<ProviderKey, Promise<ActivationReport>>();
 
-export function releaseAuthHold(provider: AccountIdentityProvider, releasedBy: ReleaseSource): number {
-  const head = db.query(`SELECT min(turns.id) AS id FROM turns JOIN sessions ON sessions.id=turns.session_id
-    WHERE turns.status='queued' AND turns.dispatch_failure_class='auth_wait' AND sessions.provider_id=?`)
-    .get(provider) as { id: number | null };
-  const episode = head.id === null ? null : `provider-auth-hold:${provider}:${head.id}`;
-  const notice = episode ? db.query(`SELECT session_id,input_id,turn_id FROM session_owner_events WHERE event_id=?`)
-    .get(episode) as {session_id:number;input_id:string|null;turn_id:number|null}|null : null;
+/**
+ * Lets sign-in held turns try again. This is not "restored": only a real authenticated turn says
+ * that (`settleSignInSuccess`), because on Dec 2 2026 a release proved nothing about the account
+ * that would run the work.
+ */
+export function releaseAuthHold(provider: AccountIdentityProvider, releasedBy: ReleaseSource, account?: string | null): number {
+  if (provider === "claude-code") clearSignInRefusals(account);
   const released = releaseAuthHeldWork(provider);
   if (!released) return 0;
   log("info", "provider_auth_hold_released", { provider, released_inputs: released, released_by: releasedBy });
-  if (notice && episode) {
-    try {
-      recordSessionEvent({ eventId: `${episode}:resolved`,
-        sessionId: notice.session_id, inputId: notice.input_id, turnId: notice.turn_id,
-        kind: "provider_outage_resolved", payload: { provider, auth: { released_by: releasedBy, released_inputs: released } } });
-    } catch(error) { log("error", "provider_auth_hold_resolution_failed", { provider, released_by: releasedBy,
-      error: error instanceof Error ? error.message : String(error) }); }
-  }
+  kickSignInHold();
   return released;
 }
 
@@ -614,6 +607,6 @@ async function checkRunnerAuthHeld(provider:ProviderKey,runner:string,source:Rel
       reason:!identity?'no_runner_identity':!account?'identity_not_in_reading':!fresh?'reading_not_fresh':account?.signedOut?'signed_out':'reading_problem'});
     return;
   }
-  const released=releaseAuthHold(provider,source);
+  const released=releaseAuthHold(provider,source,identity.label);
   if(released)log('info','runner_provider_auth_hold_released',{provider,runner,account:identity.label,source,released});
 }

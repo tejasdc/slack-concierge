@@ -103,6 +103,8 @@ Returns the current actor plus handoff-fence decision and attributed identity on
 Provider changes use handoff between sessions on the same machine. Choose a coding provider alias: ChatGPT cannot acknowledge a handoff. The successor reads the predecessor's context and acknowledges the exact inventory digest before the owner moves obligations. A proposed handoff can be withdrawn while the predecessor keeps working. cancel --reason provider-change is refused with the handoff command.
 router-actions.sh sessions keep-working on|off [<session-address>] --reason "<what queue and why | why it may now rest>" <source-flags> --action-id A
 router-actions.sh sessions snooze --until <ISO time, at most 6 hours ahead> --reason "<why this can wait>" <source-flags> --action-id A
+router-actions.sh sessions drill claude-signin-outage --minutes <1-30> [--session <session-address> ...] <source-flags> --action-id A  (every Claude account looks signed out to the repair role and the named sessions only; no credential is touched; never the Inbox router)
+router-actions.sh sessions drill end <source-flags> --action-id A
 router-actions.sh sessions saved list <source-flags> [--cursor <nextCursor>]
 router-actions.sh sessions saved start|cancel <turn-id> <source-flags> --action-id A
 router-actions.sh sessions saved daily <turn-id> --time HH:MM --time-zone <IANA zone> <source-flags> --action-id A
@@ -251,6 +253,7 @@ export type SessionCommunicationRequest =
   | { operation: "watch"; body: { source: Source; verb: 'file'|'command'|'list'|'cancel'|'inspect-pair'|'reconcile-pair'; action_id?: string; until?: string; renew?: boolean; requiredCommit?: string; path?: string; argv?: string[]; cwd?: string; watch_id?: string; runner?: string; old_watch_id?:string; new_watch_id?:string; inspection?:string } }
   | { operation: "keep-working"; body: { source: Source; action_id: string; state: 'on'|'off'; reason: string; address?: string } }
   | { operation: "snooze"; body: { source: Source; action_id: string; until_ms: number; reason: string } }
+  | { operation: "drill"; body: { source: Source; action_id: string; verb: 'start'|'end'; minutes?: number; addresses?: string[] } }
   | { operation: "saved"; body: { source: Source; verb:'list'|'start'|'cancel'|'daily'; turn_id?:number; action_id?:string;cursor?:string;time?:string;timeZone?:string } }
   | { operation: "pause"; body: { source: Source; verb:'status'|'all'|'resume'; action_id?:string; session_ids?:string[] } }
   | { operation: "control"; body: { source: Source; verb:'pause'|'continue'; address:string; action_id:string } }
@@ -774,6 +777,22 @@ export function parseRouterSessionsArgs(argv: string[], environment: NodeJS.Proc
     if(!Number.isFinite(untilMs))invalid('Snooze needs --until as an ISO time.');
     if(!flags.get('--reason'))invalid('Snooze needs --reason: why this work can wait.');
     return {operation:'snooze',body:{source,action_id:actionId!,until_ms:untilMs,reason:flags.get('--reason')!}};
+  }
+  if(first==='drill') {
+    // sessions drill claude-signin-outage --minutes N [--session <address> ...] <source-flags> --action-id A | sessions drill end ...
+    const kind=args.shift();
+    if(kind!=='claude-signin-outage'&&kind!=='end')invalid('drill takes claude-signin-outage or end.');
+    const flags=new Map<string,string>(),addresses:string[]=[];
+    while(args.length){const flag=args.shift()!,value=args.shift();
+      if(!['--source-channel','--source-ts','--source-input','--source-run','--action-id','--minutes','--session'].includes(flag)||!value?.trim()||flag!=='--session'&&flags.has(flag))invalid('Invalid drill option.');
+      if(flag==='--session')addresses.push(value!);else flags.set(flag,value!);
+    }
+    const source=sourceFrom(flags),actionId=flags.get('--action-id');
+    if(!actionId)invalid('drill needs --action-id.');
+    if(kind==='end')return {operation:'drill',body:{source,action_id:actionId!,verb:'end'}};
+    const minutes=Number(flags.get('--minutes'));
+    if(!Number.isInteger(minutes)||minutes<1||minutes>30)invalid('A sign-in drill needs --minutes from 1 to 30.');
+    return {operation:'drill',body:{source,action_id:actionId!,verb:'start',minutes,addresses}};
   }
   if(first==='saved') {
     const sub=args.shift();

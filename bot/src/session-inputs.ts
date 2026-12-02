@@ -70,6 +70,8 @@ export type NativeSessionMetadata = {
   heldFailoverSkipUntil?:number;
   /** Retired 2026-09-29: nothing is said to him about accounts. Written null so old ones clear. */
   claudeAccountNotice?:null;
+  /** The sign-in hold last shown on this session's card; changing it rewrites the card (signin-hold-watch.ts). */
+  signInHoldMark?:string|null;
   /** Every turn runs as the Codex command line in its own unit, started and watched, never driven (outside-codex.ts). */
   outside?:boolean;
   project?:string|null; /** Stable runner identity; the absolute `cwd` remains local presentation metadata. */

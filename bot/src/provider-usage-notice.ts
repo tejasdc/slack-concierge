@@ -1,5 +1,6 @@
 import { providerDisplayName } from "./aliases";
 import { authHeldInputCount, db, getSessionById } from "./state";
+import { episodeWaiting, kickSignInHold, noteSignInHeld } from "./signin-hold";
 import { log } from "./log";
 import { currentAccount } from "./provider-accounts";
 import { claudeAccountAwaitingSignIn, claudeAccountLaunchableHere, claudeRunsFromOwnHomes, selectedClaudeHome } from "./provider-account-dispatch";
@@ -16,6 +17,9 @@ import { clearCodexAccountUsage, type UsageProvider } from "./provider-usage";
 import type {TurnContinuationReason} from './session-inputs';
 import { hostname } from "node:os";
 import { createHash } from "node:crypto";
+
+/** What a drill notice names instead of an account. */
+export const DRILL_ACCOUNT = 'a sign-in drill (nothing is really signed out)';
 
 /** A day, in the milliseconds the expiry arithmetic below counts in. */
 const DAY_MS = 24 * 60 * 60_000;
@@ -154,44 +158,52 @@ export function noticeUsageHold(input: UsageHoldNotice, record: RecordEvent): vo
   }
 }
 
-/** The provider never worked on this input; tell Tejas through the same provider-free courier. */
-export function noticeAuthHold(input: {provider: UsageProvider; model:string|null; turnId:number; account:string|null}, record:RecordEvent):void {
+/**
+ * The provider never worked on this input. The first refusal of an outage is recorded once for the
+ * episode; whether and when he is told is the sign-in watch's decision (`signin-hold-watch.ts`).
+ */
+export function noticeAuthHold(input: {provider: UsageProvider; model:string|null; turnId:number; account:string|null;
+  definitive?:boolean; drill?:string; zeroWork?:boolean}, record:RecordEvent):void {
   const turn = db.query('SELECT session_id, accepted_input_id FROM turns WHERE id=?')
     .get(input.turnId) as {session_id:number; accepted_input_id:string|null}|null;
   if(!turn?.accepted_input_id || !getSessionById(turn.session_id))return;
   // Agents' account, never the terminal's login in the main folder when accounts have homes.
-  const account=input.account??(input.provider==='claude-code'&&claudeRunsFromOwnHomes()?selectedClaudeHome()?.label:null)
-    ??currentAccount(input.provider)?.label??'the signed-in account';
+  const signedInHere=()=>(input.provider==='claude-code'&&claudeRunsFromOwnHomes()?selectedClaudeHome()?.label:undefined)
+    ??currentAccount(input.provider)?.label??null;
+  const account=input.drill?null:input.account??signedInHere();
   const machine=machineName();
-  const head=db.query(`SELECT min(turns.id) AS id FROM turns JOIN sessions ON sessions.id=turns.session_id
-    WHERE turns.status='queued' AND turns.dispatch_failure_class='auth_wait' AND sessions.provider_id=?`)
-    .get(input.provider) as {id:number|null};
-  const episode=`provider-auth-hold:${input.provider}:${head.id??input.turnId}`;
-  // The oldest held turn names the episode. Once authentication works, the queue
-  // releases it and a later refusal has a new oldest turn and a new notice.
-  const previous=db.query(`SELECT 1 FROM session_owner_events WHERE event_id=?`).get(episode);
-  if(previous)return;
-  const waiting=db.query(`SELECT count(*) AS held FROM turns JOIN sessions ON sessions.id=turns.session_id
-    WHERE turns.status='queued' AND sessions.provider_id=?`).get(input.provider) as {held:number};
-  const heldInputs=Math.max(authHeldInputCount(input.provider),waiting.held);
-  // Claude homes and Codex have a browser repair agent. Antigravity, and a
-  // single-home Claude installation, still need a guarded human sign-in notice.
-  const hasRepairRoute=input.provider==='codex'||input.provider==='claude-code'&&claudeRunsFromOwnHomes();
   try {
-    record({eventId:episode,sessionId:turn.session_id,inputId:turn.accepted_input_id,turnId:input.turnId,
-      kind:hasRepairRoute?'provider_hold_observed':'provider_outage',payload:{inputId:turn.accepted_input_id,provider:input.provider,
-        model:input.model,modelLabel:modelLabel(input.model),status:null,incident:null,alternatives:[],
-        auth:{account,machine,heldInputs}}});
-    log('info','provider_auth_hold_observed',{provider:input.provider,machine,held_inputs:heldInputs});
+    const {episode,opened}=noteSignInHeld({provider:input.provider,turnId:input.turnId,account,
+      definitive:input.definitive,zeroWork:input.zeroWork,drill:input.drill});
+    if(opened){
+      const head=`provider-auth-hold:${input.provider}:${input.turnId}`;
+      const eventId=db.query('SELECT 1 FROM session_owner_events WHERE event_id=?').get(head)?`${head}:${episode.id}`:head;
+      const waiting=db.query(`SELECT count(*) AS held FROM turns JOIN sessions ON sessions.id=turns.session_id
+        WHERE turns.status='queued' AND sessions.provider_id=?`).get(input.provider) as {held:number};
+      const heldInputs=input.drill?episodeWaiting(episode).length:Math.max(authHeldInputCount(input.provider),waiting.held);
+      // Claude homes and Codex have a browser repair agent. Antigravity, and a single-home Claude
+      // installation, still need a guarded human sign-in notice at once. A drill is told by the watch.
+      const hasRepairRoute=!!input.drill||input.provider==='codex'||input.provider==='claude-code'&&claudeRunsFromOwnHomes();
+      db.transaction(()=>{
+        record({eventId,sessionId:turn.session_id,inputId:turn.accepted_input_id!,turnId:input.turnId,
+          kind:hasRepairRoute?'provider_hold_observed':'provider_outage',payload:{inputId:turn.accepted_input_id,provider:input.provider,
+            model:input.model,modelLabel:modelLabel(input.model),status:null,incident:null,alternatives:[],
+            auth:{account:account??(input.drill?DRILL_ACCOUNT:'the signed-in account'),machine,heldInputs}}});
+        db.query('UPDATE signin_episodes SET notice_event_id=?,outage_event_id=?,outage_account=? WHERE id=?')
+          .run(eventId,hasRepairRoute?null:eventId,hasRepairRoute?null:account,episode.id);
+      }).immediate();
+      log('info','provider_auth_hold_observed',{provider:input.provider,machine,held_inputs:heldInputs,episode:episode.id,drill:!!input.drill});
+    }
   } catch(error) {
     log('error','provider_auth_hold_notice_failed',{provider:input.provider,turn_id:input.turnId,
       error:error instanceof Error?error.message:String(error)});
   }
+  kickSignInHold();
 }
 
 /** A continuation uses the same provider-free event and episode deduplication as a hold. */
 /** The machine as he names it: his notice read "Codex sign-in expired on cortex-docker-users" (2026-10-04). */
-function machineName():string { return process.platform==='darwin'?'your Mac':'the server'; }
+export function machineName():string { return process.platform==='darwin'?'your Mac':'the server'; }
 
 export function noticeTurnContinuation(input:{provider:UsageProvider;model:string|null;turnId:number;
   reason:TurnContinuationReason;account?:string|null},record:RecordEvent):void {
