@@ -5775,11 +5775,13 @@ export function moveUsageHoldsEarlier(providerId: ProviderId, atMs: number): num
 }
 
 /** Release only the provider inputs that were refused before any work for lack of sign-in. */
-export function releaseAuthHeldWork(providerId: ProviderId): number {
+export function releaseAuthHeldWork(providerId: ProviderId, scope: {only?: number[]} = {}): number {
   const released = db.transaction(() => {
     const count = db.query(`UPDATE turns SET dispatch_failure_class='backoff', dispatch_next_attempt_ms=0, dispatch_hold='${RELEASE_PACE_HOLD}'
       WHERE status='queued' AND dispatch_failure_class='auth_wait'
-        AND session_id IN (SELECT id FROM sessions WHERE provider_id=?)`).run(providerId).changes;
+        AND session_id IN (SELECT id FROM sessions WHERE provider_id=?)
+        AND (? IS NULL OR id IN (SELECT value FROM json_each(?)))`).run(providerId, scope.only ? 1 : null,
+        JSON.stringify(scope.only ?? [])).changes;
     if (count) paceReleasedWork(providerId);
     return count;
   })();

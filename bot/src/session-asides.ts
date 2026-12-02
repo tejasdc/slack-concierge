@@ -1,3 +1,4 @@
+import {applyClaudeHomeSignIn} from './claude-token-login';
 import {spawn} from 'node:child_process';
 import {unlink} from 'node:fs/promises';
 import {claudeConfigDir,locateClaudeTranscript} from './claude-transcript-watch';
@@ -95,7 +96,9 @@ async function claudeAside(input:AsideInput,prompt:string):Promise<AsideAnswer> 
       mkdirSync(directory,{recursive:true,mode:0o700});copied=join(directory,`${fork}.jsonl`);
       if(!samePhysicalFile(source,copied))copyFileSync(source,copied,constants.COPYFILE_EXCL);
     }
-    return await claudeAnswer({...input,sessionUuid:fork},prompt,{...process.env,CLAUDE_CONFIG_DIR:spendHome},started);
+    const environment:NodeJS.ProcessEnv={...process.env,CLAUDE_CONFIG_DIR:spendHome};
+    applyClaudeHomeSignIn(environment,spendHome);
+    return await claudeAnswer({...input,sessionUuid:fork},prompt,environment,started);
   } finally {
     if(copied)await unlink(copied).catch(()=>{});
   }

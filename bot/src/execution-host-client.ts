@@ -3,6 +3,7 @@
  * the machine's own supervisor, and the connection that attaches to it, replays its record and
  * sends it commands. Protocol and states: docs/architecture/EXECUTION-HOST.md.
  */
+import { dropCredentialsOutrankingClaudeToken } from "./claude-token-login";
 import { AGENT_WORK_SLICE } from "./agent-work-slice";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -428,9 +429,11 @@ export class LocalHostAccess implements HostAccess {
   launch(manifest: HostManifest): Promise<HostLaunch> {
     if (!this.routerBotDir) throw new HostNotStartedError("the run names no release helper folder to start its host from");
     const { inheritEnvironment, ...rest } = manifest;
+    // A local host starts from the coordinator's own environment, as a child process would.
+    const environment = { ...(inheritEnvironment ? process.env as Record<string, string> : {}), ...manifest.environment };
+    dropCredentialsOutrankingClaudeToken(environment, manifest.environment);
     return startHost({ stateDir: this.stateDir, executionId: this.executionId, routerBotDir: this.routerBotDir, priority: this.priority,
-      // A local host starts from the coordinator's own environment, as a child process would.
-      manifest: { ...rest, environment: { ...(inheritEnvironment ? process.env as Record<string, string> : {}), ...manifest.environment } } });
+      manifest: { ...rest, environment } });
   }
   connectWhenReady() { return connectWhenReady(hostSocketPath(this.directory)); }
   connect(timeoutMs?: number) { return HostConnection.connect(hostSocketPath(this.directory), timeoutMs); }

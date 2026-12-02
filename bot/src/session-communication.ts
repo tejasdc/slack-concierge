@@ -58,6 +58,7 @@ import {boundSearchResponse,conceptQuery} from './search-response-boundary';
 import {saveQueuedTurn,savedTurn,savedWorkSettings} from './saved-work';
 import {crowdingConfig} from './crowding';
 import {checkSnooze,continuationText,recordSnooze} from './snooze';
+import {endSignInDrills,startSignInDrill} from './signin-hold';
 import {cancelWatch,listWatches,registerWatch} from './watches';
 import {inspectWatchPair,reconcileWatchPair} from './watch-custody';
 import {boardCommand,type BoardActor,type BoardInput} from './commons-board-service';
@@ -2114,6 +2115,25 @@ export class SessionCommunicationCoordinator {
             return {status:'snoozed',turn_id:queued.turn_id,until:new Date(input.until_ms).toISOString(),reason:reason.trim(),
                 message:'Snoozed. End your turn now; you wake then with your open requests still open.'};
         })();
+    }
+    /**
+     * A time-limited rehearsal of a Claude sign-in outage on real code paths, for the repair role's
+     * session and the named sessions only (signin-hold.ts). It reads and writes no credential.
+     */
+    signInDrill(input:{source:CommunicationSource;action_id:string;verb:'start'|'end';minutes?:number;addresses?:string[]}) {
+        const actor=this.actor(input.source);
+        action(input.action_id);
+        if(input.verb==='end'){
+            const ended=endSignInDrills('requested',this.now());
+            return {status:ended.length?'ended':'no_drill_running',drills:ended,
+                message:ended.length?'The drill is over; its held work starts again, and the hold counts as restored after the first real Claude turn that follows.':'No sign-in drill is running.'};
+        }
+        if(input.verb!=='start')throw new Error('A drill is started or ended.');
+        const sessionIds=(input.addresses??[]).map(address=>resolveSessionAddress(address).id);
+        const drill=startSignInDrill({actionKey:`${actor.session}:${input.action_id}`,sessionIds,minutes:Number(input.minutes),nowMs:this.now()});
+        this.wake();
+        return {status:'drill_running',drill:drill.id,until:new Date(drill.until_ms).toISOString(),sessions:sessionIds.map(id=>`concierge:${id}`),
+            message:'Claude work of the repair role and the named sessions is now refused as signed out. It ends by itself; end it early with sessions drill end. The repair role, once moved to another provider, stays there.'};
     }
     control(input:{source:CommunicationSource;action_id:string;address:string;verb:'pause'|'continue'}) {
         if(this.stopped)throw new Error('Session communication is not accepting requests.');

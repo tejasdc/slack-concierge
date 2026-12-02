@@ -6,6 +6,7 @@ import {requestApiResponse} from './router-request-client';
 import {LAUNCH_REFUSED_EXIT,LAUNCH_REFUSED_MARKER} from '../src/claude-launch-refusal';
 import {agentLedgerImageCommand} from '../src/agent-ledger-image-boundary';
 import {API_CREDITS_ACCOUNT,apiCreditsConfigDir,apiCreditsEnvironment} from '../src/claude-api-route';
+import {applyClaudeHomeSignIn,claudeHomeHasFileSignIn,claudeHomeRecordedAccount,claudeStatusAccount,usableClaudeToken} from '../src/claude-token-login';
 
 // When the owner places a launch on a runner, it names the account, not a path: the path is the
 // runner's own (runner-provider-accounts.ts). Passed through unresolved, Claude found no sign-in at
@@ -17,13 +18,8 @@ function runnerClaudeHome(account:string):string{
   const root=join(process.env.HOME??'','.claude-accounts');
   let names:string[]=[];
   try{names=readdirSync(root).filter(name=>!name.startsWith('.'));}catch{}
-  const matches=names.map(name=>join(root,name)).filter(home=>{
-    try{
-      const recorded=readFileSync(join(home,'.account-email'),'utf8').trim();
-      const refresh=JSON.parse(readFileSync(join(home,'.credentials.json'),'utf8'))?.claudeAiOauth?.refreshToken;
-      return recorded===account&&typeof refresh==='string'&&refresh.length>0;
-    }catch{return false;}
-  });
+  const matches=names.map(name=>join(root,name))
+    .filter(home=>claudeHomeRecordedAccount(home)===account&&claudeHomeHasFileSignIn(home));
   if(matches.length!==1)throw new Error(`This runner has ${matches.length?'more than one':'no'} signed-in Claude folder for ${account}.`);
   return matches[0]!;
 }
@@ -134,7 +130,7 @@ const exactResume=(()=>{
   return values[0]!;
 })();
 const managedApiCreditsLaunch=process.env.CONCIERGE_CLAUDE_ROUTE===API_CREDITS_ACCOUNT&&!process.env.CONCIERGE_CLAUDE_LAUNCH_PARENT_PID;
-const passthrough=['auth','config','doctor','update','mcp','plugin','agents'].includes(firstCommandArg??'')
+const passthrough=['auth','config','doctor','update','mcp','plugin','agents','setup-token'].includes(firstCommandArg??'')
   || args.some(arg=>['--version','-v','--help','-h'].includes(arg))
   || (!exactResume&&args.some(arg=>arg==='--resume'||arg==='-r'||arg.startsWith('--resume=')||arg.startsWith('-r')||arg==='--continue'||arg==='-c'||arg==='--fork-session'))
   || args.some(arg=>arg==='--agent-id'||arg.startsWith('--agent-id='))
@@ -162,8 +158,13 @@ else if(environment.CONCIERGE_CLAUDE_ROUTE===API_CREDITS_ACCOUNT){
   delete environment.ANTHROPIC_API_KEY;delete environment.CLAUDE_CODE_ENTRYPOINT;delete environment.CONCIERGE_CLAUDE_ROUTE;
   if(environment.CLAUDE_CONFIG_DIR===apiCreditsConfigDir())delete environment.CLAUDE_CONFIG_DIR;
 }
+// A long-lived sign-in in this environment belongs to the turn that started this shell, for its own
+// account. It is never inherited: the home chosen below supplies its own (or none). An explicitly
+// pinned route keeps whatever its caller set.
+const pinned=process.env.CONCIERGE_CLAUDE_ACCOUNT_PIN==='1';
+if(!pinned)delete environment.CLAUDE_CODE_OAUTH_TOKEN;
 if(!passthrough){
-  for(const name of ['ANTHROPIC_API_KEY','ANTHROPIC_AUTH_TOKEN','CLAUDE_CODE_OAUTH_TOKEN','CLAUDE_CODE_USE_BEDROCK','CLAUDE_CODE_USE_VERTEX','CLAUDE_CODE_USE_FOUNDRY']){
+  for(const name of ['ANTHROPIC_API_KEY','ANTHROPIC_AUTH_TOKEN','CLAUDE_CODE_USE_BEDROCK','CLAUDE_CODE_USE_VERTEX','CLAUDE_CODE_USE_FOUNDRY']){
     if(environment[name])throw new Error(`Claude account selection refused a competing ${name} credential or provider setting. Explicitly pin an intentional route.`);
   }
   let useConciergeChoice=!exactResume;
@@ -213,24 +214,30 @@ if(!passthrough){
         bindingNamedAccount = binding.accountLabel;
         for(const home of homes){
           try{
-            const configFile=home===defaultHome?join(root,'.claude.json'):join(home,'.claude.json');
-            const config=JSON.parse(readFileSync(configFile,'utf8'))?.oauthAccount;
-            if(typeof config?.emailAddress!=='string'||config.emailAddress!==binding.accountLabel){
-              perHomeDiagnostics.push(`${home}: config email missing or does not match`);
-              continue;
+            // A home on its long-lived sign-in is named by what was recorded when that was issued.
+            let email:string;
+            if(usableClaudeToken(home))email=claudeHomeRecordedAccount(home)??'';
+            else{
+              const configFile=home===defaultHome?join(root,'.claude.json'):join(home,'.claude.json');
+              const config=JSON.parse(readFileSync(configFile,'utf8'))?.oauthAccount;
+              email=typeof config?.emailAddress==='string'?config.emailAddress:'';
+              const label=join(home,'.account-email');
+              if(email&&existsSync(label)&&readFileSync(label,'utf8').trim()!==email){
+                perHomeDiagnostics.push(`${home}: .account-email disagrees with config`);
+                continue;
+              }
             }
-            const label=join(home,'.account-email');
-            if(existsSync(label)&&readFileSync(label,'utf8').trim()!==config.emailAddress){
-              perHomeDiagnostics.push(`${home}: .account-email disagrees with config`);
+            if(email!==binding.accountLabel){
+              perHomeDiagnostics.push(`${home}: config email missing or does not match`);
               continue;
             }
             const env={...environment};
             if(process.platform==='darwin'&&home===defaultHome)delete env.CLAUDE_CONFIG_DIR;
             else env.CLAUDE_CONFIG_DIR=home;
+            applyClaudeHomeSignIn(env,home);
             const status=spawnSync(executable,['auth','status'],{env,encoding:'utf8',timeout:15_000});
-            const identity=JSON.parse(status.stdout??'{}');
-            if(status.status!==0||identity.loggedIn!==true||identity.email!==config.emailAddress){
-              perHomeDiagnostics.push(`${home}: auth status did not confirm login as ${config.emailAddress}`);
+            if(status.status!==0||claudeStatusAccount(JSON.parse(status.stdout??'{}'),home)!==email){
+              perHomeDiagnostics.push(`${home}: auth status did not confirm login as ${email}`);
               continue;
             }
             if(process.platform==='darwin'&&home===defaultHome)delete environment.CLAUDE_CONFIG_DIR;
@@ -330,10 +337,11 @@ if(!passthrough){
         const env={...environment};
         if(process.platform==='darwin'&&home===defaultHome)delete env.CLAUDE_CONFIG_DIR;
         else env.CLAUDE_CONFIG_DIR=home;
+        applyClaudeHomeSignIn(env,home);
         const status=spawnSync(executable,['auth','status'],{env,encoding:'utf8',timeout:15_000});
         const identity=JSON.parse(status.stdout??'{}');
-        if(status.status===0&&identity.loggedIn===true&&identity.authMethod==='claude.ai'&&identity.apiProvider==='firstParty'
-          &&identity.email===config.emailAddress&&typeof identity.configDirectory==='string'&&realpathSync(identity.configDirectory)===realpathSync(home)){
+        if(status.status===0&&identity.loggedIn===true&&['claude.ai','oauth_token'].includes(identity.authMethod)&&identity.apiProvider==='firstParty'
+          &&claudeStatusAccount(identity,home)===config.emailAddress&&typeof identity.configDirectory==='string'&&realpathSync(identity.configDirectory)===realpathSync(home)){
           matches.push(home);
         }else{
           headerPerHomeDiagnostics.push(`${home}: auth status did not confirm login (status=${status.status}, loggedIn=${identity.loggedIn}, method=${identity.authMethod})`);
@@ -375,17 +383,23 @@ if(!passthrough){
   else delete environment.CLAUDE_CONFIG_DIR;
   if(choice?.account){
     // The directory is only a proposed route. Claude itself confirms the effective login.
+    const chosenHome=home??join(process.env.HOME??'', '.claude');
+    applyClaudeHomeSignIn(environment,chosenHome);
     const status=spawnSync(executable,['auth','status'],{env:environment,encoding:'utf8',timeout:15_000});
     let identity: {loggedIn?:boolean;authMethod?:string;apiProvider?:string;email?:string;configDirectory?:string};
     try{identity=JSON.parse(status.stdout??'');}catch{throw new Error('Claude could not confirm the selected account.');}
-    if(status.status!==0||!identity.loggedIn||identity.authMethod!=='claude.ai'||identity.apiProvider!=='firstParty'
-      ||identity.email!==choice.account||!identity.configDirectory
-      ||realpathSync(identity.configDirectory)!==realpathSync(home??join(process.env.HOME??'', '.claude'))){
+    if(status.status!==0||!identity.loggedIn||!['claude.ai','oauth_token'].includes(identity.authMethod??'')||identity.apiProvider!=='firstParty'
+      ||claudeStatusAccount(identity,chosenHome)!==choice.account||!identity.configDirectory
+      ||realpathSync(identity.configDirectory)!==realpathSync(chosenHome)){
       throw new Error('Claude authenticated with a different account than Concierge selected.');
     }
   }
   }
 }
+// The final home decides the sign-in. Signing a home in or out must not run under its token.
+const signingIn=firstCommandArg==='setup-token'||firstCommandArg==='auth'&&args.some(arg=>arg==='login'||arg==='logout');
+if(!pinned&&!signingIn&&environment.CONCIERGE_CLAUDE_ROUTE!==API_CREDITS_ACCOUNT)
+  applyClaudeHomeSignIn(environment,environment.CLAUDE_CONFIG_DIR);
 claudeStarted=true;
 const [agentExecutable,...agentArgs]=agentLedgerImageCommand([executable,...args]);
 const child=spawn(agentExecutable!,agentArgs,{env:environment,stdio:'inherit'});

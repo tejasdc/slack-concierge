@@ -45,6 +45,8 @@ export class OwnerDrainBeforeProviderAdmissionError extends Error {
   }
 }
 
+export type SignInRequirement = Readonly<{ account: string | null; drill?: string }>;
+
 export class ProviderDispatchError extends Error {
   readonly failureClass: ProviderDispatchFailureClass;
   readonly terminalConfirmed: boolean;
@@ -64,6 +66,8 @@ export class ProviderDispatchError extends Error {
   readonly localPrerequisiteUnavailable: boolean;
   /** A runner account reading is missing before provider admission; a fresh reading releases the hold. */
   readonly accountReadingWait: boolean;
+  /** A refusal raised before or instead of a run that only a sign-in of this account can clear. */
+  readonly signInRequired: SignInRequirement | null;
   /**
    * The failure belongs to one provider conversation (opening or resuming its thread), not
    * to the account, so it spends that conversation's retry budget alone. On 2026-10-21 one
@@ -94,6 +98,7 @@ export class ProviderDispatchError extends Error {
     threadWriterConflict?: boolean;
     localPrerequisiteUnavailable?: boolean;
     accountReadingWait?: boolean;
+    signInRequired?: SignInRequirement;
     threadScoped?: boolean;
     clearsAtMs?: number | null;
   }) {
@@ -111,6 +116,7 @@ export class ProviderDispatchError extends Error {
     this.threadWriterConflict = input.threadWriterConflict === true || isCodexThreadWriterConflict(input.message);
     this.localPrerequisiteUnavailable = input.localPrerequisiteUnavailable === true;
     this.accountReadingWait = input.accountReadingWait === true;
+    this.signInRequired = input.signInRequired ?? null;
     this.threadScoped = input.threadScoped === true;
     const clears = input.clearsAtMs;
     this.clearsAtMs = typeof clears === "number" && Number.isSafeInteger(clears) && clears > Date.now() ? clears : null;
@@ -142,6 +148,14 @@ export function isRefreshableAuthFailure(message: string): boolean {
   const entitlement = /disabled .*subscription|subscription access|entitlement|billing|ask your admin|use an? .*api key/.test(normalized);
   if (entitlement) return false;
   return /authenticat|oauth|not logged in|\blog[ -]?in\b|unauthori[sz]ed|\b401\b|session expired|credential|token expired/.test(normalized);
+}
+
+/**
+ * A sign-in failure no retry can clear: the login reached its lifetime or was never there. Renewal
+ * starts at once and standing roles do not wait.
+ */
+export function isDefinitiveSignInFailure(message: string): boolean {
+  return /reached its time limit and cannot be renewed|not logged in/i.test(message);
 }
 
 /** Google's words when an allowance is spent ("Individual quota reached", HTTP RESOURCE_EXHAUSTED). */

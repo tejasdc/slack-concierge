@@ -15,7 +15,9 @@ import { useCodexResetCredit } from "./codex-reset-credit";
 import { readRunnerGoogleUsage } from "./runner-google-usage";
 import {createConnection} from 'node:net';
 import { CLAUDE_SCRATCH, isClaudePerLogin } from './claude-home-entries';
-import { listAccounts as listAccountsFromResolver, liveRootFor, liveRootOrphans } from './account-home-resolver';
+import { claudeAccountFolders, listAccounts as listAccountsFromResolver, liveRootFor, liveRootOrphans, readClaudeHome } from './account-home-resolver';
+import { applyClaudeHomeSignIn, claudeStatusAccount, fileClaudeToken, markClaudeTokenRefused } from './claude-token-login';
+import { claudeSetupTokenCommand, claudeSetupTokenScreen } from './claude-setup-token';
 import {observeAppliedRuntimeMaintenance,progressRuntimeMaintenance,sameRuntime,sameRuntimeMaintenanceBinding,type RuntimeMaintenanceBinding,type RuntimeMaintenanceState,type RuntimeMaintenanceObservation} from './codex-runtime-maintenance';
 import {isProcessIdentityAlive,processIdentity,type ProcessIdentity} from './runtime-identity';
 import {LEDGER_IMAGE_PATH} from './agent-ledger-image-boundary';
@@ -27,7 +29,9 @@ const providers = new Set<AccountProvider>(["codex", "claude-code"]);
 type SignInStatus = "starting" | "awaiting_code" | "awaiting_approval" | "completing" | "completed" | "failed" | "interrupted";
 type SignInOperation = { id: string; provider: AccountProvider; status: SignInStatus; stageHome: string; url?: string; userCode?: string|null; account?: string; detail?: string;
   /** The process running this sign-in, while it is running, so a later runner can end what this one leaves behind. */
-  process?: ProcessIdentity };
+  process?: ProcessIdentity;
+  /** A one-year sign-in being issued into this named account's existing home (claude-token-login.ts). */
+  longLived?: boolean };
 const signinJournal = join(process.env.CONCIERGE_RUNNER_STATE?.trim() || join(homedir(), ".local", "state", "concierge-runner"), "provider-signin-state.json");
 const activationJournal = join(process.env.CONCIERGE_RUNNER_STATE?.trim() || join(homedir(), ".local", "state", "concierge-runner"), "codex-activation-state.json");
 const signinOperations = new Map<string, SignInOperation>();
@@ -54,7 +58,7 @@ function processHasRunnerState(pid:number):boolean|null {
 }
 
 function writeSignInState(operation: SignInOperation) {
-  const rows = [...signinOperations.values()].map(({id,provider,status,account,detail,process:child}) => ({id,provider,status,account,detail,
+  const rows = [...signinOperations.values()].map(({id,provider,status,account,detail,longLived,process:child}) => ({id,provider,status,account,detail,longLived,
     ...(child&&["starting","awaiting_code","awaiting_approval","completing"].includes(status)?{process:child}:{}),
     updatedAt:Date.now()}));
   mkdirSync(join(signinJournal, ".."), { recursive: true, mode: 0o700 });
@@ -170,6 +174,7 @@ try {
       if (["interrupted","completed","failed"].includes(status)) signinOperations.set(row.id, {
         id: row.id, provider: row.provider, status, stageHome: "",
         ...(typeof row.account === "string" ? { account: row.account } : {}),
+        ...(row.longLived === true ? { longLived: true } : {}),
         ...(active ? { detail: leftover?.detail ?? "The runner restarted during sign-in. Start a new sign-in operation." }
           : typeof row.detail === "string" ? { detail: row.detail } : {}),
       });
@@ -201,10 +206,10 @@ function writeActivationState() {
   const directory=openSync(join(activationJournal,'..'),'r');try{fsyncSync(directory);}finally{closeSync(directory);}
 }
 const signinManager = new ProviderLoginManager({
-  onUnattendedCompletion: provider => {
+  onUnattendedCompletion: (provider, secret) => {
     const id = pendingSignins.get(provider as AccountProvider);
     const operation = id ? signinOperations.get(id) : null;
-    if (operation) void settleSignIn(operation);
+    if (operation) void settleSignIn(operation, secret);
   },
   // Written down the moment the sign-in command exists, so a runner that dies mid-sign-in leaves
   // its successor something exact to recognise and end rather than a process nobody owns.
@@ -241,20 +246,8 @@ function codexAccount(home: string): { id: string; label: string } | null {
 }
 
 function claudeAccount(home: string): { id: string; label: string } | null {
-  const credentials = readJson(join(home, ".credentials.json"));
-  const refresh = credentials?.claudeAiOauth?.refreshToken;
-  if (typeof refresh !== "string" || !refresh) return null;
-  const recorded = readText(join(home, ".account-email"));
-  const live = readJson(join(homedir(), ".claude.json"))?.oauthAccount?.emailAddress;
-  const subscription = credentials?.claudeAiOauth?.subscriptionType;
-  const plan = typeof subscription === "string" && subscription
-    ? `Claude ${subscription.charAt(0).toUpperCase()}${subscription.slice(1)}` : "Claude subscription";
-  return { id: createHash("sha256").update(refresh).digest("hex").slice(0, 16),
-    label: recorded ?? (home === liveRoot("claude-code") && typeof live === "string" && live ? live : plan) };
-}
-
-function readText(path: string): string | null {
-  try { const value = readFileSync(path, "utf8").trim(); return value || null; } catch { return null; }
+  const found = readClaudeHome(home);
+  return found?.accountId ? { id: found.accountId, label: found.label } : null;
 }
 
 function safeAccountFolder(label: string, id: string): string {
@@ -308,9 +301,16 @@ function fileCodexSignIn(operation: SignInOperation): string {
   return identity.label;
 }
 
+/** This machine's environment for asking Claude about, or launching it from, one account home. */
+function claudeHomeEnvironment(home: string, base: Record<string, string | undefined> = process.env): Record<string, string | undefined> {
+  const environment: Record<string, string | undefined> = { ...base, CLAUDE_CONFIG_DIR: home };
+  applyClaudeHomeSignIn(environment, home);
+  return environment;
+}
+
 export async function runnerClaudeAccountEmail(home: string,cwd?:string,environment?:Record<string,string>): Promise<string | null> {
   const executable = process.env.CONCIERGE_CLAUDE_CODE_EXECUTABLE?.trim() || "claude";
-  const child = Bun.spawn([executable, "auth", "status", "--json"], { env: { ...(environment??process.env), CLAUDE_CONFIG_DIR: home },
+  const child = Bun.spawn([executable, "auth", "status", "--json"], { env: claudeHomeEnvironment(home, environment),
     ...(cwd?{cwd}:{}),
     stdout: "pipe", stderr: "ignore", stdin: "ignore" });
   const timer = setTimeout(() => child.kill(), 15_000);
@@ -318,7 +318,7 @@ export async function runnerClaudeAccountEmail(home: string,cwd?:string,environm
     const [stdout, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
     if (code !== 0) return null;
     const answer = JSON.parse(stdout);
-    return answer?.loggedIn === true && typeof answer.email === "string" ? answer.email : null;
+    return claudeStatusAccount(answer, home);
   } catch { return null; }
   finally { clearTimeout(timer); }
 }
@@ -327,9 +327,11 @@ const claudeEmail=runnerClaudeAccountEmail;
 async function fileClaudeSignIn(operation: SignInOperation): Promise<string> {
   const email = await claudeEmail(operation.stageHome);
   if (!email || !existsSync(join(operation.stageHome, ".credentials.json"))) throw new Error("Claude did not produce a usable sign-in.");
-  const matches = runnerAccountHomes("claude-code").filter(candidate => candidate.account === email);
+  const signedIn = runnerAccountHomes("claude-code").filter(candidate => candidate.account === email).map(candidate => candidate.home);
+  // A lapsed account is repaired in its own home, which no longer lists as signed in.
+  const matches = signedIn.length ? signedIn : claudeAccountFolders(email);
   if (matches.length > 1) throw new Error("Claude has multiple saved homes for this account; no sign-in files were moved.");
-  const home = matches[0]?.home ?? join(accountRoot("claude-code"), safeAccountFolder(email, email));
+  const home = matches[0] ?? join(accountRoot("claude-code"), safeAccountFolder(email, email));
   mkdirSync(home, { recursive: true, mode: 0o700 });
   for (const name of [".credentials.json", ".claude.json"] as const) {
     const source = join(operation.stageHome, name), target = join(home, name);
@@ -343,10 +345,49 @@ async function fileClaudeSignIn(operation: SignInOperation): Promise<string> {
   return email;
 }
 
-async function settleSignIn(operation: SignInOperation): Promise<void> {
+/** The one existing home a long-lived sign-in for `account` goes into. */
+function longLivedSignInHome(account: string): string {
+  const signedIn = runnerAccountHomes("claude-code").filter(candidate => candidate.account === account && candidate.home !== liveRoot("claude-code"));
+  const matches = signedIn.length ? signedIn.map(candidate => candidate.home) : claudeAccountFolders(account);
+  if (matches.length !== 1) throw new Error(matches.length
+    ? `Claude has multiple saved homes for ${account} on this machine; no long-lived sign-in was issued.`
+    : `${account} has no saved home on this machine. Sign in to it the ordinary way first.`);
+  return matches[0]!;
+}
+
+/**
+ * The page approves whoever claude.ai is signed in as in that browser, and the command does not say
+ * who that was. Where the token may read its own profile, a different account is refused; where it
+ * may not (a token limited to inference), the account named by the caller stands.
+ */
+async function claudeTokenOwner(token: string): Promise<string | null> {
+  try {
+    const response = await fetch("https://api.anthropic.com/api/oauth/profile", {
+      headers: { authorization: `Bearer ${token}`, "anthropic-beta": "oauth-2025-04-20" }, signal: AbortSignal.timeout(12_000) });
+    if (!response.ok) return null;
+    const email = (await response.json() as any)?.account?.email;
+    return typeof email === "string" && email ? email : null;
+  } catch { return null; }
+}
+
+async function fileLongLivedSignIn(operation: SignInOperation, token: string | undefined): Promise<string> {
+  const account = operation.account;
+  if (!account || !token) throw new Error("Claude did not issue a long-lived sign-in.");
+  const home = longLivedSignInHome(account);
+  const owner = await claudeTokenOwner(token);
+  if (owner && owner !== account) throw new Error(`That approved ${owner}, not ${account}. Nothing changed.`);
+  fileClaudeToken(home, account, token);
+  prepareRunnerClaudeAccountHome(home);
+  if (operation.stageHome) try { rmSync(operation.stageHome, { recursive: true, force: true }); } catch { /* only this operation's staging home */ }
+  writeSignInState({ ...operation, status: "completed", account, stageHome: "" });
+  return account;
+}
+
+async function settleSignIn(operation: SignInOperation, secret?: string): Promise<void> {
   if (operation.status === "completed" || operation.status === "failed" || operation.status === "interrupted") return;
   try {
-    operation.account = operation.provider === "codex" ? fileCodexSignIn(operation) : await fileClaudeSignIn(operation);
+    operation.account = operation.provider === "codex" ? fileCodexSignIn(operation)
+      : operation.longLived ? await fileLongLivedSignIn(operation, secret) : await fileClaudeSignIn(operation);
     operation.status = "completed";
     operation.stageHome = "";
   } catch (error) {
@@ -365,6 +406,7 @@ function publicSignIn(operation: SignInOperation | undefined) {
     ...(operation.url ? { url: operation.url } : {}),
     ...(operation.userCode ? { userCode: operation.userCode } : {}),
     ...(operation.account ? { account: operation.account } : {}),
+    ...(operation.longLived ? { longLived: true } : {}),
     ...(operation.detail ? { detail: operation.detail } : {}) };
 }
 
@@ -377,9 +419,22 @@ async function startSignIn(params: Record<string, unknown>) {
     return publicSignIn(prior);
   }
   if (pendingSignins.has(key)) throw new Error("A sign-in operation for this provider is already active on this runner.");
+  const longLived = params.kind === "long-lived";
+  if (longLived) {
+    const account = params.account;
+    if (key !== "claude-code" || typeof account !== "string" || !account.trim())
+      throw new Error("A long-lived sign-in is for one named Claude account.");
+    try {
+      if (process.platform !== "linux") throw new Error("Long-lived sign-ins are issued on the server only.");
+      longLivedSignInHome(account);
+    } catch (error) {
+      return { operationId: id, provider: key, status: "failed", detail: error instanceof Error ? error.message : String(error) };
+    }
+  }
   const stageHome = join(accountRoot(key), `.signing-in-${randomUUID()}`);
   mkdirSync(stageHome, { recursive: true, mode: 0o700 });
-  const operation: SignInOperation = { id, provider: key, status: "starting", stageHome };
+  const operation: SignInOperation = { id, provider: key, status: "starting", stageHome,
+    ...(longLived ? { longLived, account: params.account as string } : {}) };
   signinOperations.set(id, operation);
   pendingSignins.set(key, id);
   writeSignInState(operation);
@@ -388,8 +443,10 @@ async function startSignIn(params: Record<string, unknown>) {
       : process.env.CONCIERGE_CLAUDE_CODE_EXECUTABLE?.trim() || "claude";
     const flow = key === "codex" ? "device" : "paste-code";
     const args = key === "codex" ? "login --device-auth" : "auth login";
-    const started: AuthLoginStartResult = await signinManager.start(key, `${executable} ${args}`, homedir(), flow,
-      key === "codex" ? { CODEX_HOME: stageHome } : { CLAUDE_CONFIG_DIR: stageHome });
+    const started: AuthLoginStartResult = await signinManager.start(key,
+      longLived ? claudeSetupTokenCommand(executable) : `${executable} ${args}`, homedir(), flow,
+      key === "codex" ? { CODEX_HOME: stageHome } : { CLAUDE_CONFIG_DIR: stageHome, ...(longLived ? { SHELL: "/bin/sh", TERM: "xterm-256color" } : {}) },
+      longLived ? claudeSetupTokenScreen : null);
     if (started.status === "awaiting_code" || started.status === "awaiting_approval") {
       operation.status = started.status;
       operation.url = started.url;
@@ -425,7 +482,7 @@ async function completeSignIn(params: Record<string, unknown>) {
   operation.status = "completing";
   writeSignInState(operation);
   const result = await signinManager.complete(operation.provider, code.trim());
-  if (result.status === "completed") await settleSignIn(operation);
+  if (result.status === "completed") await settleSignIn(operation, result.secret);
   else {
     operation.status = "failed";
     operation.detail = result.status === "no_pending_login" ? "The runner lost the waiting sign-in. Start a new operation."
@@ -907,13 +964,13 @@ export async function serveRunnerAccountCall(method: string, params: Record<stri
       || !/^[a-zA-Z0-9][a-zA-Z0-9._\-[\]]{0,100}$/.test(model))
       throw new Error('An exact Claude account and model are required for the allowance check.');
     const home = runnerAccountHome('claude-code', account);
-    if (!home || await claudeEmail(home,'/tmp',{...process.env,CLAUDE_CONFIG_DIR:home}) !== account)
+    if (!home || await claudeEmail(home,'/tmp') !== account)
       return {status:'unconfirmed',detail:'The selected Claude login could not confirm its account.'};
     const executable = process.env.CONCIERGE_CLAUDE_CODE_EXECUTABLE?.trim() || 'claude';
     const startedAtMs=Date.now();
     const child = Bun.spawn([executable,'-p','Reply exactly CONCIERGE_USAGE_CHECK_OK. Do not use tools.',
       '--model',model,'--tools','','--strict-mcp-config','--no-session-persistence','--output-format','json'],{
-      cwd:'/tmp',env:{...process.env,CLAUDE_CONFIG_DIR:home},
+      cwd:'/tmp',env:claudeHomeEnvironment(home),
       stdin:'ignore',stdout:'pipe',stderr:'pipe'});
     const deadline=setTimeout(()=>child.kill(),60_000);
     try {
@@ -927,10 +984,19 @@ export async function serveRunnerAccountCall(method: string, params: Record<stri
           detail:'Claude did not complete the exact account and model check.',
           terminalReason:typeof result?.terminal_reason==='string'?result.terminal_reason:null,
           error:typeof result?.result==='string'?result.result.slice(0,240):stderr.slice(0,240)};
-      if(await claudeEmail(home,'/tmp',{...process.env,CLAUDE_CONFIG_DIR:home})!==account)
+      if(await claudeEmail(home,'/tmp')!==account)
         return {status:'unconfirmed',detail:'The selected Claude login changed during the check.'};
       return {status:'available',account,model:actualModel,startedAtMs};
     }finally{clearTimeout(deadline);}
+  }
+  if (method === 'accounts.claude.tokenRefused') {
+    const account = params.account, usedSinceMs = params.usedSinceMs;
+    if (typeof account !== 'string' || !account.trim() || typeof usedSinceMs !== 'number' || !Number.isFinite(usedSinceMs))
+      throw new Error('An exact Claude account and the refused turn start are required.');
+    const outcomes = claudeAccountFolders(account).map(home => markClaudeTokenRefused(home, usedSinceMs));
+    const outcome = outcomes.includes('refused') ? 'refused' : outcomes.includes('suspected') ? 'suspected' : 'ignored';
+    if (outcome !== 'ignored') log('warn', 'claude_long_lived_signin_refusal', { account, outcome });
+    return { outcome };
   }
   if(method==='accounts.codex.runtimeMaintenance.observe')return runnerRuntimeMaintenance({...params,observeOnly:true},context.botDir);
   if(method==='accounts.codex.runtimeMaintenance.publish')return runnerRuntimeMaintenance({...params,persistOnly:true},context.botDir);

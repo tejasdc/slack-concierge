@@ -38,6 +38,15 @@ the correction before changing source. A parked run is an agent investigation,
 not proof that Tejas must intervene. If only his action can unblock it, the
 ordinary `needs_you` or `response` path supplies one plain action.
 
+## When Claude sign-in is out
+
+If sign-in keeps every Claude account from your work, Concierge hands this role to a provider
+with room within a minute of a definitive refusal, through the ordinary handoff: accept it and
+carry on. The role stays on that provider afterwards. Held sessions already say why, and
+Concierge itself sends Tejas the one notice when automatic renewal cannot fix it, so send him
+no second one about the same sign-in
+([sign-in holds](../architecture/PROVIDER-USAGE.md#sign-in-holds)).
+
 ## An expired Claude or Codex sign-in (`claude_signin_expired`, `codex_signin_expired`)
 
 When an account's own home on the server is refused for its sign-in (a turn's refusal, the

@@ -26,6 +26,7 @@ import { basename, dirname, join } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { claudeHomeKeychainMayHoldLogin } from "./claude-keychain";
 import { log } from "./log";
+import { claudeHomeRecordedAccount, claudeRefreshToken, usableClaudeToken } from "./claude-token-login";
 
 export type ResolverProvider = "claude-code" | "codex";
 
@@ -112,6 +113,18 @@ export function resolveAccountHome(provider: ResolverProvider, label: string): R
   const orphan = orphans.find(entry => entry.label === label);
   if (orphan) return { kind: "new-account-in-live-root", record: orphan };
   return { kind: "none" };
+}
+
+/**
+ * Every per-account Claude folder recorded as `label`, signed in or not. Filing a new sign-in into
+ * an account's existing home must find it even after its login lapsed.
+ */
+export function claudeAccountFolders(label: string): string[] {
+  let names: string[] = [];
+  try { names = readdirSync(accountFolderRoot("claude-code")); } catch { return []; }
+  return names.filter(name => !name.startsWith("."))
+    .map(name => join(accountFolderRoot("claude-code"), name))
+    .filter(home => claudeHomeRecordedAccount(home) === label);
 }
 
 type Enumerated = { resolved: HomeRecord[]; liveRootOrphans: LiveRootNewAccount[]; ambiguousCounts: Map<string, number> };
@@ -250,11 +263,12 @@ function readCodexHome(home: string): RawHomeInfo | null {
   }
 }
 
-function readClaudeHome(home: string): RawHomeInfo | null {
+/** Who a signed-in Claude home is, or null when it holds no sign-in. Runners ask the same question. */
+export function readClaudeHome(home: string): RawHomeInfo | null {
   const credentialsPath = join(home, ".credentials.json");
   let credentials = readJsonFile(credentialsPath);
-  let fileRefresh = credentials?.claudeAiOauth?.refreshToken;
-  let refresh = typeof fileRefresh === "string" && fileRefresh ? fileRefresh : null;
+  let refresh = claudeRefreshToken(home);
+  const longLived = usableClaudeToken(home);
   // Self-heal the credential split-brain (2026-12-02 incident): Claude Code's OAuth
   // refresh sometimes writes a refreshed credential file to the live `~/.claude` root
   // instead of to the per-account folder its subprocess was launched from. The
@@ -266,7 +280,7 @@ function readClaudeHome(home: string): RawHomeInfo | null {
   // same label — copy the live root's credentials into the per-account folder atomically.
   // The next launch finds a working home.
   const liveRoot = liveRootFor("claude-code");
-  if (!refresh && home !== liveRoot) {
+  if (!refresh && !longLived && home !== liveRoot) {
     const claimed = readTextFile(join(home, ".account-email"))
       ?? readJsonFile(join(home, ".claude.json"))?.oauthAccount?.emailAddress;
     if (typeof claimed === "string" && claimed) {
@@ -322,7 +336,6 @@ function readClaudeHome(home: string): RawHomeInfo | null {
             live_credentials_mtime_ms: existsSync(liveCredentialsPath) ? statSync(liveCredentialsPath).mtimeMs : null,
           });
           credentials = liveCredentials;
-          fileRefresh = liveRefresh;
           refresh = liveRefresh;
         } catch (error) {
           try { unlinkSync(tmp); } catch { /* temp absent or already removed */ }
@@ -339,14 +352,15 @@ function readClaudeHome(home: string): RawHomeInfo | null {
   }
   // On a Mac, Claude Code keeps the login in the Keychain and writes no file. Reading only the
   // file found no Claude home on the Mac and failed every Mac Claude turn (2026-11-20).
-  if (!refresh && !claudeHomeKeychainMayHoldLogin(home)) return null;
+  if (!refresh && !longLived && !claudeHomeKeychainMayHoldLogin(home)) return null;
   const recorded = readTextFile(join(home, ".account-email"));
   const live = readJsonFile(join(homeRoot(), ".claude.json"))?.oauthAccount?.emailAddress;
   const subscription = credentials?.claudeAiOauth?.subscriptionType;
   const plan = typeof subscription === "string" && subscription
     ? `Claude ${subscription.charAt(0).toUpperCase()}${subscription.slice(1)}` : "Claude subscription";
-  const label = recorded ?? (home === liveRoot && typeof live === "string" && live ? live : plan);
-  const accountId = refresh ? createHash("sha256").update(refresh).digest("hex").slice(0, 16) : null;
+  const label = recorded ?? longLived?.account ?? (home === liveRoot && typeof live === "string" && live ? live : plan);
+  const accountId = refresh ? createHash("sha256").update(refresh).digest("hex").slice(0, 16)
+    : longLived ? `long-lived:${longLived.issuedAt}` : null;
   return { label, accountId };
 }
 
