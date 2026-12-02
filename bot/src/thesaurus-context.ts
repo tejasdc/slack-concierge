@@ -46,11 +46,12 @@ function overSsh(body:Buffer):Promise<string>{
   });
 }
 
-/** The thesaurus paragraph for this turn's words; never throws and never holds a turn past its bound. */
-export async function thesaurusTurnContext(text:string):Promise<string>{
+/** The thesaurus paragraph for this turn's words; never throws and never holds a turn past its bound. `author` is the input's
+ * origin: only `human` lets an ordinary word (his recogniser's "run" for Ren) count as one of his names. */
+export async function thesaurusTurnContext(text:string,author:string):Promise<string>{
   const started=Date.now();
   try{
-    const body=Buffer.from(JSON.stringify({text}));
+    const body=Buffer.from(JSON.stringify({text,author}));
     const answer=JSON.parse(await (process.platform==='darwin'?overSsh(body):overSocket(body))) as {context?:unknown;mentions?:unknown[];lookup?:unknown};
     if(typeof answer.context!=='string'||!answer.context.trim())throw new Error('no context');
     if(typeof answer.lookup==='string'&&answer.lookup.trim())lastLookup=answer.lookup;
