@@ -198,10 +198,10 @@ function standingRoleOf(sessionId: number): string | null {
   return typeof role === "string" && standingAgent(role) ? role : null;
 }
 
-/** Live file watches on one path held by sessions that hold a standing role (the role's armed watches). */
+/** Live renewing file watches (a role's wake is its renewing watch; one-shot watches never race) on one path held by sessions that hold a standing role (the role's armed watches). */
 function roleArmedWatches(path: string): { watch_id: string; session_id: number; role: string }[] {
   const rows = db.query(`SELECT watch_id,session_id FROM watches WHERE kind='file' AND state IN ('accepted','observing')
-    AND json_extract(condition_json,'$.path')=?`).all(path) as { watch_id: string; session_id: number }[];
+    AND renew_ms IS NOT NULL AND json_extract(condition_json,'$.path')=?`).all(path) as { watch_id: string; session_id: number }[];
   return rows.flatMap(row => { const role = standingRoleOf(row.session_id); return role ? [{ ...row, role }] : []; });
 }
 
@@ -223,7 +223,7 @@ function cancelOtherWatchersOfRoleFile(sessionId: number, path: string, now: num
   const role = standingRoleOf(sessionId);
   if (!role || !roleOwnsPath(path)) return;
   const others = db.query(`SELECT * FROM watches WHERE kind='file' AND session_id<>? AND state IN ('accepted','observing')
-    AND json_extract(condition_json,'$.path')=?`).all(sessionId, path) as WatchRow[];
+    AND renew_ms IS NOT NULL AND json_extract(condition_json,'$.path')=?`).all(sessionId, path) as WatchRow[];
   for (const row of others) {
     settle(row.watch_id, "cancelled", { observedAt: null, now,
       detail: `Cancelled: this file is ${role}'s work, and its session concierge:${sessionId} now holds the only watch on it.` });
@@ -269,7 +269,7 @@ export async function registerWatch(input: WatchRegistration, now = Date.now()):
     if (prior.request_hash !== requestHash || prior.session_id !== input.sessionId) throw new Error("Idempotency conflict: this action id already registered a different watch.");
     return { watch: watchView(prior), duplicate: true };
   }
-  if (input.kind === "file") refuseRoleFile(input.sessionId, input.path, recoveryLineage(input.sessionId));
+  if (input.kind === "file" && input.renew) refuseRoleFile(input.sessionId, input.path, recoveryLineage(input.sessionId));
   const deadline = parseUntil(input.until, now);
   const renewMs = input.renew ? deadline - now : null;
   if (renewMs !== null) {
@@ -285,11 +285,11 @@ export async function registerWatch(input: WatchRegistration, now = Date.now()):
     if (active && active.session_id !== input.sessionId) {
       db.query("UPDATE watches SET session_id=? WHERE watch_id=? AND state IN ('accepted','observing')").run(input.sessionId, active.watch_id);
       log("info", "watch_series_taken_over", { watch_id: active.watch_id, from_session_id: active.session_id, to_session_id: input.sessionId });
-      if (input.kind === "file") cancelOtherWatchersOfRoleFile(input.sessionId, input.path, now);
+      if (input.kind === "file" && input.renew) cancelOtherWatchersOfRoleFile(input.sessionId, input.path, now);
       return { watch: watchView({ ...active, session_id: input.sessionId }), duplicate: true, takenOverFrom: `concierge:${active.session_id}` };
     }
     if (active) {
-      if (input.kind === "file") cancelOtherWatchersOfRoleFile(input.sessionId, input.path, now);
+      if (input.kind === "file" && input.renew) cancelOtherWatchersOfRoleFile(input.sessionId, input.path, now);
       return { watch: watchView(active), duplicate: true };
     }
   }
@@ -334,7 +334,7 @@ export async function registerWatch(input: WatchRegistration, now = Date.now()):
     if (winner) return { watch: watchView(winner), duplicate: true };
     throw error;
   }
-  if (input.kind === "file") cancelOtherWatchersOfRoleFile(input.sessionId, input.path, now);
+  if (input.kind === "file" && input.renew) cancelOtherWatchersOfRoleFile(input.sessionId, input.path, now);
   wakeWatchWorker();
   return { watch: watchView(db.query("SELECT * FROM watches WHERE watch_id=?").get(watchId) as WatchRow), duplicate: false };
 }
