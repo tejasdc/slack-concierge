@@ -701,11 +701,15 @@ export function runnerAccountHome(key: AccountProvider, accountLabel: string): s
   if (!accountLabel.trim()) return null;
   // The API-credit route's own folder: its transcripts are read and forked from there (claude-api-route.ts).
   if (key === "claude-code" && accountLabel === API_CREDITS_ACCOUNT) return existsSync(apiCreditsConfigDir()) ? apiCreditsConfigDir() : null;
-  if (key === "claude-code") {
-    const matches = namedRunnerAccountHomes(key, accountLabel);
-    return matches.length === 1 ? matches[0]!.home : null;
-  }
+  const named = namedRunnerAccountHomes(key, accountLabel);
+  if (key === "claude-code") return named.length === 1 ? named[0]!.home : null;
   const root = liveRoot(key);
+  // The shared App Server writes and resumes every Codex conversation in the live root, so a
+  // live root signed into this account is its home even when the account also has its own
+  // folder. Counting both as candidates refused every history lookup for tejas@chann.app's
+  // Codex sessions on 2026-12-02; that folder's transcripts had not moved since October.
+  if (codexAccount(root)?.label === accountLabel) return root;
+  if (named.length === 1) return named[0]!.home;
   const matches: string[] = [];
   if (codexAccount(root)?.label === accountLabel) matches.push(root);
   let names: string[] = [];
