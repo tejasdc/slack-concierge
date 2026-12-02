@@ -191,7 +191,14 @@ function readCodexHome(home: string): RawHomeInfo | null {
   // folder name convention is `<email-with-dots-and-ats-replaced-by-dashes>[-<hash>]`;
   // we compare against the live root's parsed email.
   const liveRoot = liveRootFor("codex");
-  if ((!id || !token) && home !== liveRoot) {
+  // Trigger the heal when ANY of account_id, id_token, or refresh_token is missing.
+  // Sol review 2026-12-02: the prior condition `!id || !token` missed the "has both but
+  // no refresh_token" case — the exact shape we see when an OAuth refresh wrote the
+  // refresh token to the live root and left the per-account folder with stale access
+  // tokens only.
+  const refreshToken = credentials?.tokens?.refresh_token;
+  const credentialsIncomplete = !id || !token || typeof refreshToken !== "string" || !refreshToken;
+  if (credentialsIncomplete && home !== liveRoot) {
     const liveAuthPath = join(liveRoot, "auth.json");
     const liveCredentials = readJsonFile(liveAuthPath);
     const liveId = liveCredentials?.tokens?.account_id;
@@ -337,6 +344,14 @@ export function readClaudeHome(home: string): RawHomeInfo | null {
           });
           credentials = liveCredentials;
           refresh = liveRefresh;
+          // NOTE: do NOT clear `claude_home_signed_out` here. Sol second-pass review flagged
+          // this as premature — copying a refresh token into a folder proves the file was
+          // repaired, not that Anthropic accepts the token. The signed-out row is cleared
+          // through the normal `markClaudeHomeVerified` pipeline after a successful
+          // `claudeCredentialsAnswer` check, which does a real auth probe. The heal is still
+          // valuable: the account-home resolver now returns `resolved` for the account on the
+          // next call, which lets the activation loop run the verification check that owns
+          // the signed-out clear.
         } catch (error) {
           try { unlinkSync(tmp); } catch { /* temp absent or already removed */ }
           const err = error as NodeJS.ErrnoException;

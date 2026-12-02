@@ -172,43 +172,68 @@ export function chooseAccountForTurn(input: {
 
   // A fresh manual choice applies to the next turn. A reusable conversation prefix then
   // stays on its account while that account has room: another subscription cannot read it.
-  // Once the prefix is cold, rank eligible accounts by allowance lapse pressure. That avoids
-  // spending the last 13% of one week while another has 83% (Inbox, 2026-10-10).
   const preferred = input.prefer && withRoom.find(account => account.account === input.prefer);
   if (input.newlySelected && preferred)
     return { account: preferred.account, home: preferred.home, because: "stayed-on-its-account" };
 
-  // Work is ranked by how fast room has to be spent before it lapses: the percent left divided by
-  // the hours until that weekly allowance ends. A full week with 15 hours to its end outranks a
-  // half week with five days (6.7 against 0.4 points an hour), and the 2026-10-10 case still
-  // holds — 13% with two days left (0.3) loses to 83% with five (0.7). An unknown end counts as
-  // a whole week away, the least urgent reading, so it never jumps the queue on a missing date.
-  const pressure = (account: AccountRoom) => lapsePressure(account, input.nowMs ?? Date.now());
-  const roomiest = withRoom.reduce((best, account) =>
-    pressure(account) > pressure(best)
-      || (pressure(account) === pressure(best) && account.account === input.prefer)
-      ? account : best);
+  // Decision rule (2026-12-02 rewrite): earliest-reset-first among accounts with room.
+  //
+  // Previous design ranked by `lapsePressure = room / hoursToReset`. The caller never populated
+  // `weeklyUsedPercent` or `weeklyResetsAtMs`, so the rank collapsed to "most room wins" and
+  // picked chann.app at 98% room over hey@tejas.nyc at 27% room / 29h-to-reset, even though
+  // hey's 27% lapses tomorrow. Tejas, 2026-12-02: "the formula is wrong … let's just take a
+  // look at the information and make a decision on the flow."
+  //
+  // The information-driven rule: among accounts with any room, pick the one whose weekly
+  // allowance resets SOONEST. Its unused room is most at risk of lapsing; the account with
+  // a later reset still has its room when we come back to it. Ties on reset time break by
+  // amount-at-risk (more room → more to waste), then by operator preference.
+  //
+  // One exception — a turn whose runtime would exceed the earliest account's remaining room
+  // SHOULD land on the next account instead, to avoid a mid-turn limit refusal. We can't know
+  // a turn's runtime up front, but we can refuse to send a turn to an account with under a
+  // small threshold of room when a clearly-roomier account exists. The threshold is low
+  // enough that normal work still spends the sliver; large or indivisible turns go next.
+  const withResetKnown = withRoom.filter(a => a.weeklyResetsAtMs != null);
+  const MIN_SLIVER_PERCENT = 2; // less than this and a long turn is likely to hit the limit
+  const SIGNIFICANTLY_ROOMIER = 50; // the other account must have at least this much room
+  const ranked = (withResetKnown.length > 0 ? withResetKnown : withRoom).slice().sort((a, b) => {
+    const aReset = a.weeklyResetsAtMs ?? Infinity;
+    const bReset = b.weeklyResetsAtMs ?? Infinity;
+    if (aReset !== bReset) return aReset - bReset;
+    const aRoom = 100 - (a.weeklyUsedPercent ?? a.tightestUsedPercent ?? 100);
+    const bRoom = 100 - (b.weeklyUsedPercent ?? b.tightestUsedPercent ?? 100);
+    if (aRoom !== bRoom) return bRoom - aRoom; // more at-risk room wins
+    if (a.account === input.prefer) return -1;
+    if (b.account === input.prefer) return 1;
+    return 0;
+  });
+  let soonest = ranked[0]!;
+  // Mid-turn-limit exception: if the earliest account has nearly no room AND a later-reset
+  // account has significantly more, prefer the roomier one. Protects long turns from refusing
+  // mid-stream; the sliver will be spent on short turns that find it on later dispatches.
+  if (ranked.length > 1) {
+    const soonestRoom = 100 - (soonest.weeklyUsedPercent ?? soonest.tightestUsedPercent ?? 100);
+    const roomier = ranked.find(a => a !== soonest
+      && (100 - (a.weeklyUsedPercent ?? a.tightestUsedPercent ?? 100)) >= SIGNIFICANTLY_ROOMIER);
+    if (soonestRoom < MIN_SLIVER_PERCENT && roomier) soonest = roomier;
+  }
 
-  // A warm prefix keeps its account only while that account is not clearly the wrong week to
-  // spend. From 2026-10-23 the warm stay came before the ranking, so a conversation active every
-  // hour never left its account: on 2026-11-13 the ledger recorded 159 warm stays against 48
-  // moves for room, and the week ending Sunday was spent while a week ending Wednesday kept its
-  // room (Tejas, 2026-11-15: "we should not be changing only when they're expiring, but actually
-  // based on what weekly windows are happening"). The band is hysteresis, not a cost model: a
-  // move pays one rewrite of the prefix and then the new account is warm, so staying is only
-  // worth it while the accounts are close; beyond twice the pressure the room that would lapse
-  // outweighs that rewrite, and two accounts cannot ping-pong unless their pressures swing fourfold.
+  // Warm-cache override. A conversation with a reusable prefix on account X pays a cache
+  // rebuild if moved; keep X ONLY when X's reset is NOT sooner than the earliest-reset account's.
+  // Otherwise moving burns about-to-lapse room — exactly what this rule is designed to catch.
   const warm = input.warmCacheAccount && withRoom.find(account => account.account === input.warmCacheAccount);
-  // Item 1 (2026-11-20): the warm-stay decision is derived per-turn via `shouldStayWarm` so
-  // it adapts to asymmetric pressure matrices. The pre-2026-11-20 fixed `WARM_STAY_BAND`
-  // heuristic is preserved as a reference; see that export's doc comment.
-  if (warm && shouldStayWarm(warm, roomiest, input.nowMs ?? Date.now()))
-    return { account: warm.account, home: warm.home, because: "stayed-for-warm-cache" };
-  if (roomiest.account === input.prefer)
-    return { account: roomiest.account, home: roomiest.home, because: "stayed-on-its-account" };
+  if (warm && warm.account !== soonest.account) {
+    const warmReset = warm.weeklyResetsAtMs ?? Infinity;
+    const soonestReset = soonest.weeklyResetsAtMs ?? Infinity;
+    if (warmReset <= soonestReset && shouldStayWarm(warm, soonest, input.nowMs ?? Date.now()))
+      return { account: warm.account, home: warm.home, because: "stayed-for-warm-cache" };
+  }
+  if (soonest.account === input.prefer)
+    return { account: soonest.account, home: soonest.home, because: "stayed-on-its-account" };
   return {
-    account: roomiest.account,
-    home: roomiest.home,
+    account: soonest.account,
+    home: soonest.home,
     because: input.prefer ? "moved-for-room" : "most-headroom",
   };
 }

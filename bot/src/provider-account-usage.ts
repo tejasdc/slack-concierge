@@ -682,9 +682,15 @@ export async function refreshProviderAccountUsage(force = false): Promise<void> 
           // H3 (2026-11-20): identity confirmation failure holds every turn under this
           // provider until the next refresh. A log breadcrumb explains why the hold is
           // not clearing instead of leaving the operator guessing.
+          //
+          // Sol review 2026-12-02 (finding 5): previously this also wrote
+          // `probeObserved(provider, null)` to the actor. After OPERATOR_PRECEDENCE_MS
+          // that null persisted as the new probe selection and `currentAccount` returned
+          // null for a runner-bound provider — even though the App Server might still
+          // be signed in and usable. An unanswered identity request is NOT evidence of
+          // sign-out; retain the last confirmed identity and record the failure separately.
           log('warn','runner_identity_confirmation_failed',{provider,runner,error:error instanceof Error?error.message:String(error)});
           runnerIdentityConfirmed=false;
-          await accountStateActor.probeObserved(provider,null);
         }
       }else usage=await read();
       // The provider's source time chooses between two observations for the same label.
