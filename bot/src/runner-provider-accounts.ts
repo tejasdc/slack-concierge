@@ -703,11 +703,13 @@ export function runnerAccountHome(key: AccountProvider, accountLabel: string): s
   if (key === "claude-code" && accountLabel === API_CREDITS_ACCOUNT) return existsSync(apiCreditsConfigDir()) ? apiCreditsConfigDir() : null;
   const named = namedRunnerAccountHomes(key, accountLabel);
   if (key === "claude-code") return named.length === 1 ? named[0]!.home : null;
-  // The resolver already settles a live root signed into the same account as a per-account
-  // folder: the folder wins (see runnerAccountHomes). Scanning both here instead found two
-  // homes for tejas@chann.app on 2026-12-02 and refused every lookup for its Codex sessions.
-  if (named.length === 1) return named[0]!.home;
   const root = liveRoot(key);
+  // The shared App Server writes and resumes every Codex conversation in the live root, so a
+  // live root signed into this account is its home even when the account also has its own
+  // folder. Counting both as candidates refused every history lookup for tejas@chann.app's
+  // Codex sessions on 2026-12-02; that folder's transcripts had not moved since October.
+  if (codexAccount(root)?.label === accountLabel) return root;
+  if (named.length === 1) return named[0]!.home;
   const matches: string[] = [];
   if (codexAccount(root)?.label === accountLabel) matches.push(root);
   let names: string[] = [];

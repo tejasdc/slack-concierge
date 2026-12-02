@@ -193,10 +193,11 @@ export function codexHistoryMessages(value: unknown, turnId: string, sessionUuid
  * history answered 503 on every open because its account's home could not be resolved for
  * this one lookup, while every message itself was readable.
  */
-async function runnerCodexTimestampsOrNone(runner:string,account:string,thread:string,identities:readonly {turnId:string;itemId:string}[]){
+async function runnerCodexTimestampsOrNone(runner:string,account:string,thread:string,identities:readonly {turnId:string;itemId:string}[],onUnavailable?:()=>void){
   try{return await readRunnerCodexTimestamps(runner,account,thread,identities);}
   catch(error){
     log("warn","codex_history_timestamps_unavailable",{runner,thread,...errorFields(error)});
+    onUnavailable?.();
     return new Map<string,string|null>();
   }
 }
@@ -386,9 +387,10 @@ export async function readCodexHistoryWindow(input:{sessionUuid:string;want?:{di
     // or the whole rollout when nothing usable is kept.
     const resumable=met>=0?loaded!.mark:null;
     const identities=pages.flatMap(page=>page.data.flatMap(entry=>typeof entry?.turnId==='string'&&typeof entry?.item?.id==='string'?[{turnId:entry.turnId,itemId:entry.item.id}]:[]));
+    let undated=false;
     const read=input.runner&&input.account?null:await codexTranscriptTimestampsAfter(thread,request,resumable);
     const timestamps=input.runner&&input.account
-      ?await runnerCodexTimestampsOrNone(input.runner,input.account,thread,identities)
+      ?await runnerCodexTimestampsOrNone(input.runner,input.account,thread,identities,()=>{undated=true;})
       :read?.timestamps??new Map<string,string|null>();
     noteDetail('timestamps_from',input.runner&&input.account?'runner':'local');
     lap('timestamps_ms');
@@ -423,7 +425,9 @@ export async function readCodexHistoryWindow(input:{sessionUuid:string;want?:{di
     // A rollout that only gained bookkeeping (token counts) leaves the kept window as it was.
     const text=JSON.stringify(window);
     lap('window_build_ms');
-    saveCodexWindow(thread,text===loaded?.text?null:text,read?.mark??null);
+    // A window built without the runner's times is served but not kept: top-ups date only newly
+    // listed items, so keeping it would leave these messages undated until a full rebuild.
+    if(!undated)saveCodexWindow(thread,text===loaded?.text?null:text,read?.mark??null);
     lap('window_save_ms');
   }
   // Answer with the newest pages that complete what was asked, not the whole kept window.
