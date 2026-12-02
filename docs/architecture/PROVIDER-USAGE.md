@@ -222,9 +222,9 @@ dispatch safety checks still exclude unsafe steering, artifact activity and ambi
 admission. The input remains queued at the head of its own session with its original
 identity; later inputs cannot pass it. A Claude hold says since when sign-in is required,
 for which account, that the message is saved, and what happens next (below). "This login
-reached its time limit and cannot be renewed" and "Not logged in" are definitive; so is a
-runner finding no login for the chosen account with no other account to move to, which
-waits for a sign-in instead of spending the retry budget.
+reached its time limit and cannot be renewed" and "Not logged in" are definitive. A runner
+finding no login for the chosen account with no other account to move to also waits for a
+sign-in instead of spending the retry budget, but is not definitive: one miss may pass.
 
 **One episode per outage, from the first refusal to the first real turn** (Dec 2 2026: both
 server logins reached their time limit at 9:00, every Claude session including the repair
@@ -247,9 +247,13 @@ delivery, which is also when pending renewals are handed over.
   and sign-in is why (account authority verdicts plus accounts refused since their last
   proof), at once for a definitive refusal and after 30 seconds otherwise. An account that is
   merely busy or unread keeps the role where it is. The role then stays there; only the
-  allowance rule moves it again. A held turn is movable when the refusal provably did no work,
-  even though Claude acknowledges a prompt before refusing an expired login. A renewal answer
-  from the Mac follows the role to its current holder.
+  allowance rule moves it again. A held turn is movable only with proof that the refused
+  attempt did no work (no tool, output, artifact or unsafe steering, and a known end), even
+  though Claude acknowledges a prompt before refusing an expired login; a missing
+  acknowledgement alone is not that proof. The watch reads only sessions with a queued sign-in
+  wait. A proposal that fails is not tried again for ten minutes, and a sign-in handoff
+  withdrawn during an episode is not proposed again in it. A renewal answer from the Mac
+  follows the role to its current holder.
 - **One notice, only when automatic sign-in cannot fix it.** A renewal queued for a sleeping
   Mac, overdue, failed or blocked, or a hold older than five minutes, records one
   `provider_outage` event with the account to sign in to and the number of held messages.

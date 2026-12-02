@@ -6,7 +6,7 @@ import {claudeRenewalState,signInHoldView,signInOnlyHe} from './signin-hold-view
 import {signInRenewalBlocked} from './signin-renewal';
 import {DRILL_ACCOUNT,machineName} from './provider-usage-notice';
 import {modelLabel} from './provider-outage';
-import {moveStandingRolesOffSpentProviders} from './standing-role-provider-failover';
+import {moveStandingRolesHeldForSignIn} from './standing-role-provider-failover';
 import {kickRepairNoticeDelivery} from './repair-notices';
 import {log,errorFields} from './log';
 
@@ -95,7 +95,7 @@ export function signInHoldPass(nowMs=Date.now()):void {
   for(const episode of openEpisodes())step('tell',()=>{tellSignInStuck(episode,nowMs);});
   step('cards',()=>markHeldSessions(nowMs));
   // A standing role other than the Inbox leaves Claude while sign-in keeps every account from it.
-  if(openEpisodes().some(episode=>episode.provider==='claude-code'))step('roles',moveStandingRolesOffSpentProviders);
+  if(openEpisodes().some(episode=>episode.provider==='claude-code'))step('roles',moveStandingRolesHeldForSignIn);
 }
 
 export function startSignInHoldWatch():()=>void {

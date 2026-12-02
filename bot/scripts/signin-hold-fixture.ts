@@ -27,11 +27,11 @@ process.env.CONCIERGE_TEST_AUTHORIZATION=SIGNIN_HOLD_TEST_AUTHORIZATION;
 process.env.CONCIERGE_PEER_NAME='mac'; // No Lab network read in disposable handoff inventory.
 process.env.THINKERING_AGENT_TEST_KEY_FILE=join(scratch,'absent-key');
 
-const [state,inputs,{SessionOwner,inputHold},hold,view,watch,notice,failures,handoff,{inboxQueuePage},{releaseAuthHold},accounts]=await Promise.all([
+const [state,inputs,{SessionOwner,inputHold},hold,view,watch,notice,failures,handoff,{inboxQueuePage},{releaseAuthHold},accounts,recovery]=await Promise.all([
   import('../src/state'),import('../src/session-inputs'),import('../src/session-owner'),import('../src/signin-hold'),
   import('../src/signin-hold-view'),import('../src/signin-hold-watch'),import('../src/provider-usage-notice'),
   import('../src/provider-failures'),import('../src/session-handoff'),import('../src/inbox-queue'),
-  import('../src/provider-activation'),import('../src/provider-accounts')]);
+  import('../src/provider-activation'),import('../src/provider-accounts'),import('../src/provider-exhaustion-recovery')]);
 const {db,getSessionById,claimNextQueuedTurn,markTurnProviderAdmissionIntended,acknowledgeTurnProviderInput,retryRunningTurnAfterProviderFailure}=state;
 
 const OWNER='signin-fixture';
@@ -82,6 +82,21 @@ const capture=queued(router.id,'human',{capture:{id:'capture-one',source:{kind:'
 refuse(capture.turnId,'one@example.test');
 assert.equal(events('provider_hold_observed').length,1,'one episode records one observation');
 assert.equal(events('provider_outage').length,0);
+
+// A refusal after a tool ran is no proof, so the held turn cannot be replayed on another provider.
+const nothing={toolsUsed:0,observedTools:0,assistantOutput:false,artifacts:false,unsafeSteering:false,admissionIntended:true,terminalConfirmed:true};
+assert.equal(hold.attemptDidNoWork(nothing),true);
+assert.equal(hold.attemptDidNoWork({...nothing,toolsUsed:['Bash'].length}),false);
+assert.equal(hold.attemptDidNoWork({...nothing,terminalConfirmed:false}),false);
+const tooled=inputs.createNativeSession('claude-code',{title:'Tool user',summary:'Ran a tool',purpose:'develop',origin:'native'});
+const tooledWork=queued(tooled.id);
+refuse(tooledWork.turnId,'one@example.test',{zeroWork:hold.attemptDidNoWork({...nothing,toolsUsed:['Bash'].length})});
+const tooledTurn=db.query('SELECT * FROM turns WHERE id=?').get(tooledWork.turnId) as any;
+assert.equal(recovery.safeTurn(tooledTurn,inputs.getAcceptedSessionInput(tooledWork.inputId)!),false);
+// Nor is a merely unacknowledged one: admission was intended and nothing proves what followed.
+db.query('UPDATE turns SET provider_input_acknowledged_at=NULL WHERE id=?').run(tooledWork.turnId);
+assert.equal(recovery.safeTurn(db.query('SELECT * FROM turns WHERE id=?').get(tooledWork.turnId) as any,inputs.getAcceptedSessionInput(tooledWork.inputId)!),false);
+db.query("UPDATE turns SET status='cancelled' WHERE id=?").run(tooledWork.turnId);
 
 // 3. Every held session says why without a model.
 const held=(owner.view(getSessionById(worker.id)!) as any).hold;
@@ -161,5 +176,25 @@ const after=claimNextQueuedTurn(OWNER)!;
 hold.settleSignInSuccess({provider:'claude-code',turnId:after.turn_id,sessionId:after.session_id,account:'one@example.test',attemptStartedAtMs:Date.now()});
 assert.equal(events('provider_outage_resolved').length,2);
 assert.equal(view.signInHoldView(db,worker.id,'claude-code',Date.now()),null);
+// 8. A passing miss waits its 30 s; a withdrawn handoff never gets a second successor in that episode.
+db.query("UPDATE turns SET status='done',owner_instance_id=NULL WHERE status IN ('running','queued')").run();
+db.query("UPDATE signin_episodes SET resolved_at_ms=? WHERE resolved_at_ms IS NULL").run(Date.now());
+hold.clearSignInRefusals();
+reading('claude-code',[{label:'one@example.test',signedOut:true},{label:'two@example.test',signedOut:true}]);
+const keeper=inputs.createNativeSession('claude-code',{title:'Journal keeper',summary:'Keeps the journal',standingRole:'journal-keeper',purpose:'develop',origin:'native'});
+const keeperWork=queued(keeper.id,'service');
+refuse(keeperWork.turnId,'one@example.test',{definitive:false});
+const proposals=()=>Number((db.query('SELECT count(*) AS n FROM session_handoffs WHERE predecessor_session_id=?').get(keeper.id) as {n:number}).n);
+assert.equal(hold.signInBlockFor(getSessionById(keeper.id)!)!.definitive,false);
+watch.signInHoldPass();
+await Bun.sleep(300);
+assert.equal(proposals(),0,'a passing miss does not move a role at once');
+db.query('UPDATE signin_episodes SET blocked_since_ms=? WHERE resolved_at_ms IS NULL').run(Date.now()-31_000);
+watch.signInHoldPass();
+await settle(()=>proposals()===1);
+db.query("UPDATE session_handoffs SET state='withdrawn',withdrawn_at=CURRENT_TIMESTAMP WHERE predecessor_session_id=?").run(keeper.id);
+watch.signInHoldPass();
+await Bun.sleep(300);
+assert.equal(proposals(),1);
 console.log('sign-in hold: repair role moves to Codex, held work says why, one notice, restored only by a real turn, drill is contained');
 process.exit(0);

@@ -13,10 +13,16 @@ type Row={turn_id:number;queue_priority:number;input_id:string;capture_id:string
  * or refused for sign-in with proof it did no work. On Dec 2 2026 captures requeued after a sign-in
  * refusal carried an admission mark and left this list while nobody had read them.
  */
-const UNREAD_SQL=`(turn.provider_input_acknowledged_at IS NULL AND turn.provider_turn_id IS NULL
+const UNACKNOWLEDGED_SQL=`turn.provider_input_acknowledged_at IS NULL AND turn.provider_turn_id IS NULL
     AND ((turn.provider_admission_intended_at IS NULL AND turn.provider_started_at IS NULL)
-      OR turn.dispatch_failure_class IN ('auth_wait','backoff','usage_wait'))
-  OR EXISTS (SELECT 1 FROM signin_held_turns held WHERE held.turn_id=turn.id AND held.dispatch_attempt=turn.dispatch_attempt AND held.zero_work=1))`;
+      OR turn.dispatch_failure_class IN ('auth_wait','backoff','usage_wait'))`;
+const PROVEN_UNREAD_SQL=`EXISTS (SELECT 1 FROM signin_held_turns held WHERE held.turn_id=turn.id AND held.dispatch_attempt=turn.dispatch_attempt AND held.zero_work=1)`;
+const migrated=new WeakSet<Database>();
+/** A reader can meet a ledger the owner has not migrated yet; it then has no sign-in proofs to add. */
+function unreadSql(source:Database):string {
+  if(!migrated.has(source)&&source.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='signin_held_turns'").get())migrated.add(source);
+  return migrated.has(source)?`(${UNACKNOWLEDGED_SQL} OR ${PROVEN_UNREAD_SQL})`:`(${UNACKNOWLEDGED_SQL})`;
+}
 
 const PLAIN_REASONS:Readonly<Record<string,string>>={usage_wait:'Waiting for provider usage to free up.',backoff:'Retrying after a provider problem.'};
 
@@ -40,7 +46,7 @@ export function inboxQueuePage(source:Database,sessionId:number,cursor:string|nu
     FROM turns turn JOIN session_inputs input ON input.id=turn.accepted_input_id
     WHERE turn.session_id=? AND turn.status='queued' AND turn.turn_kind='native'
       AND turn.saved_kind IS NULL AND turn.owner_instance_id IS NULL
-      AND ${UNREAD_SQL}
+      AND ${unreadSql(source)}
       AND input.kind='input' AND ${CAPTURES_ENTER_ROUTER_SQL}
       AND input.steering_id IS NULL AND json_extract(coalesce(input.receipt_json,'{}'),'$.state') IS NULL
       AND (? IS NULL OR turn.queue_priority<? OR (turn.queue_priority=? AND turn.id>?))

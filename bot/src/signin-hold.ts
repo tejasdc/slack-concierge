@@ -68,11 +68,20 @@ export function noteSignInHeld(input:{provider:string;turnId:number;account:stri
   }).immediate();
 }
 
+/** What one refused attempt is known to have done. Anything not shown to be nothing counts as work. */
+export type AttemptEvidence=Readonly<{toolsUsed:number;observedTools:number;assistantOutput:boolean;artifacts:boolean;
+  unsafeSteering:boolean;admissionIntended:boolean;terminalConfirmed:boolean}>;
+
+/** True only when a refused attempt ran no tool, said nothing, left no artifact and is known to have ended. */
+export function attemptDidNoWork(evidence:AttemptEvidence):boolean {
+  return evidence.toolsUsed===0&&evidence.observedTools===0&&!evidence.assistantOutput&&!evidence.artifacts&&!evidence.unsafeSteering
+    &&(!evidence.admissionIntended||evidence.terminalConfirmed);
+}
+
 /**
- * The provider's confirmed sign-in refusal of exactly this attempt did no work: the turn runner
- * writes `zero_work` only after its replay-safety checks (no unsafe steering, tool use, assistant
- * output or artifact, and a confirmed end). Claude acknowledges a prompt before refusing it for an
- * expired login, so acknowledgement alone cannot say whether anything happened.
+ * The provider's sign-in refusal of exactly this attempt did no work (`attemptDidNoWork`). Claude
+ * acknowledges a prompt before refusing it for an expired login, so acknowledgement alone cannot
+ * say whether anything happened, and its absence is no proof that nothing did.
  */
 export function signInRefusalDidNoWork(turnId:number,dispatchAttempt:number):boolean {
   return !!db.query('SELECT 1 FROM signin_held_turns WHERE turn_id=? AND dispatch_attempt=? AND zero_work=1').get(turnId,dispatchAttempt);
@@ -141,19 +150,25 @@ export function signInDrillFor(sessionId:number,nowMs=Date.now()):SignInDrill|nu
  * For one Claude session: since when sign-in has kept every account it may use from taking its
  * work, and whether the refusal was definitive. Null when Claude could still take it.
  */
-export function signInBlockFor(session:SessionRow,nowMs=Date.now()):{sinceMs:number;definitive:boolean}|null {
+export function signInBlockFor(session:SessionRow,nowMs=Date.now()):{sinceMs:number;definitive:boolean;episodeStartedAtMs:number}|null {
   if(session.provider_id!=='claude-code')return null;
   const drill=signInDrillFor(session.id,nowMs);
   if(drill){
     const episode=openEpisode('claude-code',drill.id);
-    return episode?{sinceMs:episode.started_at_ms,definitive:true}:null;
+    return episode?{sinceMs:episode.started_at_ms,definitive:true,episodeStartedAtMs:episode.started_at_ms}:null;
   }
   const episode=openEpisode('claude-code');
   if(!episode)return null;
-  if(!claudeSignInBlocked(nowMs))return null;
+  if(!claudeSignInBlocked(nowMs)){
+    // A block that cleared starts its settling time over if it returns.
+    if(episode.blocked_since_ms!==null)db.query('UPDATE signin_episodes SET blocked_since_ms=NULL WHERE id=?').run(episode.id);
+    return null;
+  }
   const since=episode.blocked_since_ms??nowMs;
   if(episode.blocked_since_ms===null)db.query('UPDATE signin_episodes SET blocked_since_ms=? WHERE id=?').run(since,episode.id);
-  return {sinceMs:since,definitive:!!episode.definitive};
+  // Definitive is what the refusals still standing say, so an old one cannot hurry a later passing miss.
+  const standing=db.query('SELECT max(definitive) AS definitive FROM signin_refusals').get() as {definitive:number|null};
+  return {sinceMs:since,definitive:!!(standing.definitive??episode.definitive),episodeStartedAtMs:episode.started_at_ms};
 }
 
 /** Held turns in this episode's scope that still wait for a sign-in. */

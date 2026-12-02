@@ -27,11 +27,10 @@ function waitingTurns(sessionId:number):WaitingTurn[] {
 export function safeTurn(turn:WaitingTurn,input:AcceptedSessionInput):boolean {
   if(turn.status!=='queued'||turn.saved_kind!==null||input.turn_id!==turn.id||input.session_id!==turn.session_id
     ||!['input','create','inbox-capture'].includes(input.kind)||input.steering_id!==null)return false;
-  // A sign-in refusal that provably did no work, or one before Claude acknowledged anything, is
-  // movable: on Dec 2 2026 a held sign-in turn kept its admission intent and could not leave Claude.
+  // A sign-in refusal that provably did no work is movable, acknowledged or not: on Dec 2 2026 a
+  // held sign-in turn kept its admission intent and could not leave Claude. Without that proof the
+  // ordinary vetoes below decide; a missing acknowledgement alone proves nothing.
   const signInProven=signInRefusalDidNoWork(turn.id,turn.dispatch_attempt);
-  const signInUnacknowledged=turn.provider_input_acknowledged_at===null&&turn.provider_turn_id===null
-    &&!!db.query("SELECT 1 FROM turns WHERE id=? AND status='queued' AND dispatch_failure_class='auth_wait'").get(turn.id);
   // The owner's terminal zero-work usage hold can supersede a retained provider acknowledgement.
   // The hold is written only after replaySafe classification; preserve the acknowledgement
   // itself and keep every other provider-effect veto below.
@@ -57,7 +56,7 @@ export function safeTurn(turn:WaitingTurn,input:AcceptedSessionInput):boolean {
   // Admission intent alone is not proof of execution; a fresh untouched queued turn has none.
   // A held refusal is replay safe by its classification. Other retries are movable
   // only when the owner has no evidence that provider admission even began.
-  if(turn.dispatch_hold!=='usage'&&!signInProven&&!signInUnacknowledged&&(turn.provider_admission_intended_at!==null
+  if(turn.dispatch_hold!=='usage'&&!signInProven&&(turn.provider_admission_intended_at!==null
     ||turn.provider_started_at!==null||turn.provider_turn_id!==null))return false;
   const payload=JSON.parse(input.payload_json);
   if(input.kind==='create'&&(!payload.firstInput||typeof payload.firstInput.text!=='string'))return false;

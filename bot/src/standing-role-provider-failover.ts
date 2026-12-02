@@ -1,4 +1,4 @@
-import {db,type SessionRow} from './state';
+import {db,getSessionById,type SessionRow} from './state';
 import {newWorkCapacity,capacityCanStart,type AutomaticProvider} from './provider-start-choice';
 import {AUTOMATIC_PROVIDER_ALIASES,aliasKeepingTier,normalizeReasoningEffort} from './aliases';
 import {anyModelRefused} from './provider-model-capacity';
@@ -11,6 +11,9 @@ import {signInBlockFor} from './signin-hold';
 const preparing=new Set<number>();
 /** A refusal that may clear by itself is given this long before a role leaves Claude over it. */
 const SIGNIN_SETTLE_MS=30_000;
+/** A proposal that threw is not tried again sooner than this; each try reads worktrees and the Lab. */
+const FAILED_PROPOSAL_GAP_MS=10*60_000;
+const failedAt=new Map<number,number>();
 
 /**
  * A standing role other than the pinned Inbox (the repair agent, the journal keeper, …)
@@ -51,6 +54,20 @@ export function moveStandingRolesOffSpentProviders():void {
   }
 }
 
+/**
+ * The sign-in watch's pass, run every few seconds on the owner's loop: only sessions with a queued
+ * sign-in wait (the `turns_queued_hold` index) are read, never the whole sessions table.
+ */
+export function moveStandingRolesHeldForSignIn():void {
+  const held=db.query(`SELECT DISTINCT session_id AS id FROM turns WHERE status='queued' AND dispatch_failure_class='auth_wait'`).all() as {id:number}[];
+  for(const {id} of held){
+    const session=getSessionById(id);
+    if(!session||session.provider_id!=='claude-code'||!roleOf(session))continue;
+    try{maybeStartStandingRoleFailover(session);}
+    catch(error){log('error','standing_role_failover_failed',{session_id:id,error:String(error)});}
+  }
+}
+
 /** A provider change is proposed once; the successor accepts the normal handoff inventory. */
 export function maybeStartStandingRoleFailover(session:SessionRow|null) {
   // Every automatic provider can hold a role, so every one can be left and every other one can take
@@ -58,7 +75,8 @@ export function maybeStartStandingRoleFailover(session:SessionRow|null) {
   // no way out when Gemini ran out while Claude still had room.
   const automatic=Object.keys(AUTOMATIC_PROVIDER_ALIASES) as AutomaticProvider[];
   if(!session||holdsInbox(session)||session.status==='archived'||!automatic.includes(session.provider_id as AutomaticProvider)
-    ||sessionMetadata(session).suspended||preparing.has(session.id))return;
+    ||sessionMetadata(session).suspended||preparing.has(session.id)
+    ||Date.now()-(failedAt.get(session.id)??-Infinity)<FAILED_PROPOSAL_GAP_MS)return;
   const role=roleOf(session);
   if(!role||role==='inbox')return;
   const sourceProvider=session.provider_id as AutomaticProvider;
@@ -95,7 +113,11 @@ export function maybeStartStandingRoleFailover(session:SessionRow|null) {
   const usageRefused=failedBeforeAdmission&&last?.dispatch_failure_class==='usage_wait';
   // Sign-in, not a passing backoff: no account it may use can take its work, definitively or for 30 s.
   const signIn=sourceProvider==='claude-code'&&waiting?signInBlockFor(session):null;
-  const signedOut=!!signIn&&(signIn.definitive||Date.now()-signIn.sinceMs>=SIGNIN_SETTLE_MS);
+  // A sign-in handoff that was withdrawn during this episode is not proposed again: that would
+  // create one more successor session each time.
+  const signedOut=!!signIn&&(signIn.definitive||Date.now()-signIn.sinceMs>=SIGNIN_SETTLE_MS)
+    &&!db.query(`SELECT 1 FROM session_handoffs WHERE predecessor_session_id=? AND state='withdrawn'
+      AND unixepoch(coalesce(withdrawn_at,created_at))>=?`).get(session.id,Math.floor(signIn.episodeStartedAtMs/1000));
   const moves=confirmedUsageWall||usageRefused||(exhausted&&waiting)||signedOut;
   if(!moves)return;
   if(db.query("SELECT 1 FROM session_handoffs WHERE predecessor_session_id=? AND state IN ('proposed','accepted') LIMIT 1").get(session.id))return;
@@ -125,7 +147,8 @@ export function maybeStartStandingRoleFailover(session:SessionRow|null) {
     actionId:`automatic-role-failover:${session.id}:${attempt}`})
     .then(result=>log('warn','standing_role_provider_handoff_proposed',{role,predecessor:session.id,successor:result.successor,
       handoff_id:result.handoffId,from:sourceProvider,to:targetProvider}))
-    .catch(error=>log('error','standing_role_provider_handoff_failed',{role,predecessor:session.id,error:String(error)}))
+    .catch(error=>{failedAt.set(session.id,Date.now());
+      log('error','standing_role_provider_handoff_failed',{role,predecessor:session.id,error:String(error)});})
     .finally(()=>preparing.delete(session.id));
 }
 
