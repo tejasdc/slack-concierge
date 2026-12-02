@@ -20,11 +20,12 @@
  * - `docs/plans/2026-11-19-provider-account-rebuild-architecture.md` §4
  */
 
-import { readFileSync, readdirSync } from "node:fs";
+import { readFileSync, readdirSync, writeFileSync, renameSync, existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
-import { createHash } from "node:crypto";
+import { dirname, join } from "node:path";
+import { createHash, randomBytes } from "node:crypto";
 import { claudeHomeKeychainMayHoldLogin } from "./claude-keychain";
+import { log } from "./log";
 
 export type ResolverProvider = "claude-code" | "codex";
 
@@ -167,9 +168,55 @@ function readHome(provider: ResolverProvider, home: string): RawHomeInfo | null 
 }
 
 function readCodexHome(home: string): RawHomeInfo | null {
-  const credentials = readJsonFile(join(home, "auth.json"));
-  const id = credentials?.tokens?.account_id;
-  const token = credentials?.tokens?.id_token;
+  const authPath = join(home, "auth.json");
+  let credentials = readJsonFile(authPath);
+  let id = credentials?.tokens?.account_id;
+  let token = credentials?.tokens?.id_token;
+  // Self-heal the Codex credential split-brain, mirroring the Claude side (2026-12-02):
+  // a per-account folder with no `auth.json` whose folder name encodes an email that
+  // matches the live `~/.codex` sign-in gets its auth copied from the live root. The
+  // folder name convention is `<email-with-dots-and-ats-replaced-by-dashes>[-<hash>]`;
+  // we compare against the live root's parsed email.
+  const liveRoot = liveRootFor("codex");
+  if ((!id || !token) && home !== liveRoot) {
+    const liveAuthPath = join(liveRoot, "auth.json");
+    const liveCredentials = readJsonFile(liveAuthPath);
+    const liveId = liveCredentials?.tokens?.account_id;
+    const liveToken = liveCredentials?.tokens?.id_token;
+    const liveRefresh = liveCredentials?.tokens?.refresh_token;
+    if (typeof liveId === "string" && liveId && typeof liveToken === "string" && typeof liveRefresh === "string") {
+      let liveEmail: string | null = null;
+      try {
+        const claims = JSON.parse(Buffer.from(liveToken.split(".")[1] ?? "", "base64url").toString("utf8"));
+        if (typeof claims?.email === "string") liveEmail = claims.email;
+      } catch { /* malformed token payload */ }
+      // Codex per-account folders are named from the label via lowercase + dots/at → dashes.
+      // We only heal the EXACT-named folder, never a hashed-disambiguator variant: healing
+      // every matching folder would make the account resolve ambiguously.
+      const folderName = home.split("/").filter(Boolean).pop() ?? "";
+      const expectedFolderBase = liveEmail ? liveEmail.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") : null;
+      const folderMatches = expectedFolderBase && folderName === expectedFolderBase;
+      if (folderMatches) {
+        try {
+          const tmp = `${authPath}.heal-${randomBytes(6).toString("hex")}`;
+          writeFileSync(tmp, JSON.stringify(liveCredentials), { mode: 0o600 });
+          renameSync(tmp, authPath);
+          log("warn", "codex_account_home_credentials_healed_from_live_root", {
+            home, label: liveEmail, live_root: liveRoot,
+            live_credentials_mtime_ms: existsSync(liveAuthPath) ? statSync(liveAuthPath).mtimeMs : null,
+          });
+          credentials = liveCredentials;
+          id = liveId;
+          token = liveToken;
+        } catch (error) {
+          log("warn", "codex_account_home_credentials_heal_failed", {
+            home, label: liveEmail ?? null,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+    }
+  }
   if (typeof id !== "string" || !id || typeof token !== "string") return null;
   try {
     const claims = JSON.parse(Buffer.from(token.split(".")[1] ?? "", "base64url").toString("utf8"));
@@ -180,9 +227,72 @@ function readCodexHome(home: string): RawHomeInfo | null {
 }
 
 function readClaudeHome(home: string): RawHomeInfo | null {
-  const credentials = readJsonFile(join(home, ".credentials.json"));
-  const fileRefresh = credentials?.claudeAiOauth?.refreshToken;
-  const refresh = typeof fileRefresh === "string" && fileRefresh ? fileRefresh : null;
+  const credentialsPath = join(home, ".credentials.json");
+  let credentials = readJsonFile(credentialsPath);
+  let fileRefresh = credentials?.claudeAiOauth?.refreshToken;
+  let refresh = typeof fileRefresh === "string" && fileRefresh ? fileRefresh : null;
+  // Self-heal the credential split-brain (2026-12-02 incident): Claude Code's OAuth
+  // refresh sometimes writes a refreshed credential file to the live `~/.claude` root
+  // instead of to the per-account folder its subprocess was launched from. The
+  // per-account folder is left with a `.credentials.json` present but with an empty
+  // refreshToken and expiresAt=0, which used to make the folder read as signed-out.
+  // Before 2026-12-02 one conversation stayed held for two hours in that state. When
+  // we see the symptom here — per-account folder claims a label via `.account-email`
+  // or `.claude.json.oauthAccount.emailAddress` AND the live root is signed in to the
+  // same label — copy the live root's credentials into the per-account folder atomically.
+  // The next launch finds a working home.
+  const liveRoot = liveRootFor("claude-code");
+  if (!refresh && home !== liveRoot) {
+    const claimed = readTextFile(join(home, ".account-email"))
+      ?? readJsonFile(join(home, ".claude.json"))?.oauthAccount?.emailAddress;
+    if (typeof claimed === "string" && claimed) {
+      const liveCredentialsPath = join(liveRoot, ".credentials.json");
+      const liveCredentials = readJsonFile(liveCredentialsPath);
+      const liveRefresh = liveCredentials?.claudeAiOauth?.refreshToken;
+      const liveEmail = readJsonFile(join(homeRoot(), ".claude.json"))?.oauthAccount?.emailAddress;
+      // Only heal if (a) live root really is signed in to this label, AND (b) no OTHER
+      // per-account folder already serves this label with a working refresh token.
+      // Healing a second folder for the same label would turn a working resolve into
+      // an ambiguous one.
+      const anotherSiblingServesLabel = (() => {
+        const siblingsRoot = dirname(home);
+        let siblings: string[] = [];
+        try { siblings = readdirSync(siblingsRoot).filter(name => !name.startsWith(".")); } catch { return false; }
+        for (const siblingName of siblings) {
+          const siblingHome = join(siblingsRoot, siblingName);
+          if (siblingHome === home) continue;
+          const siblingCreds = readJsonFile(join(siblingHome, ".credentials.json"));
+          const siblingRefresh = siblingCreds?.claudeAiOauth?.refreshToken;
+          if (typeof siblingRefresh !== "string" || !siblingRefresh) continue;
+          const siblingLabel = readTextFile(join(siblingHome, ".account-email"))
+            ?? readJsonFile(join(siblingHome, ".claude.json"))?.oauthAccount?.emailAddress;
+          if (siblingLabel === claimed) return true;
+        }
+        return false;
+      })();
+      if (typeof liveRefresh === "string" && liveRefresh
+          && typeof liveEmail === "string" && liveEmail === claimed
+          && !anotherSiblingServesLabel) {
+        try {
+          const tmp = `${credentialsPath}.heal-${randomBytes(6).toString("hex")}`;
+          writeFileSync(tmp, JSON.stringify(liveCredentials), { mode: 0o600 });
+          renameSync(tmp, credentialsPath);
+          log("warn", "claude_account_home_credentials_healed_from_live_root", {
+            home, label: claimed, live_root: liveRoot,
+            live_credentials_mtime_ms: existsSync(liveCredentialsPath) ? statSync(liveCredentialsPath).mtimeMs : null,
+          });
+          credentials = liveCredentials;
+          fileRefresh = liveRefresh;
+          refresh = liveRefresh;
+        } catch (error) {
+          log("warn", "claude_account_home_credentials_heal_failed", {
+            home, label: claimed,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+    }
+  }
   // On a Mac, Claude Code keeps the login in the Keychain and writes no file. Reading only the
   // file found no Claude home on the Mac and failed every Mac Claude turn (2026-11-20).
   if (!refresh && !claudeHomeKeychainMayHoldLogin(home)) return null;
@@ -191,7 +301,6 @@ function readClaudeHome(home: string): RawHomeInfo | null {
   const subscription = credentials?.claudeAiOauth?.subscriptionType;
   const plan = typeof subscription === "string" && subscription
     ? `Claude ${subscription.charAt(0).toUpperCase()}${subscription.slice(1)}` : "Claude subscription";
-  const liveRoot = liveRootFor("claude-code");
   const label = recorded ?? (home === liveRoot && typeof live === "string" && live ? live : plan);
   const accountId = refresh ? createHash("sha256").update(refresh).digest("hex").slice(0, 16) : null;
   return { label, accountId };

@@ -187,3 +187,149 @@ describe("resolveAccountHome — Mac Keychain logins", () => {
     expect(resolveAccountHome("claude-code", "tejastej.dc@gmail.com").kind).toBe("resolved");
   });
 });
+
+// 2026-12-02 — credential split-brain self-heal.
+// Claude Code's OAuth refresh sometimes writes the refreshed credentials to the live
+// `~/.claude` root instead of to the per-account folder its subprocess was launched
+// from. The per-account folder is left with `.credentials.json` present but with an
+// empty `refreshToken` and `expiresAt: 0`, which used to make the folder read as
+// signed-out. On 2026-12-02 one conversation was held for two hours in that state.
+// The resolver now copies the live root's credentials into the per-account folder when
+// both claim the same account label.
+describe("resolveAccountHome — credential self-heal from live root", () => {
+  function writeClaudeFolderWithoutCredentials(home: string, email: string): void {
+    mkdirSync(home, { recursive: true });
+    writeFileSync(join(home, ".account-email"), email);
+    writeFileSync(join(home, ".credentials.json"), JSON.stringify({
+      claudeAiOauth: { refreshToken: "", subscriptionType: "max", expiresAt: 0 },
+    }));
+  }
+
+  test("Claude: per-account folder has empty refreshToken, live root signed in to same label → heals", () => {
+    const perAccount = join(scratchHome, ".claude-accounts", "hey");
+    writeClaudeFolderWithoutCredentials(perAccount, "hey@tejas.nyc");
+    // Live root: a working sign-in, which the resolver uses as source.
+    writeClaudeHome(join(scratchHome, ".claude"), "hey@tejas.nyc", "live-refresh-token");
+    writeFileSync(join(scratchHome, ".claude.json"), JSON.stringify({
+      oauthAccount: { emailAddress: "hey@tejas.nyc", accountUuid: "u", organizationUuid: "o" },
+    }));
+    const result = resolveAccountHome("claude-code", "hey@tejas.nyc");
+    expect(result.kind).toBe("resolved");
+    if (result.kind !== "resolved") return;
+    expect(result.record.canonicalHome).toBe(perAccount);
+    // The per-account credentials file now contains the live root's refresh token.
+    const healed = JSON.parse(require("node:fs").readFileSync(join(perAccount, ".credentials.json"), "utf8"));
+    expect(healed.claudeAiOauth.refreshToken).toBe("live-refresh-token");
+  });
+
+  test("Claude: live root signed in to a DIFFERENT label → does NOT heal, stays unresolved", () => {
+    const perAccount = join(scratchHome, ".claude-accounts", "hey");
+    writeClaudeFolderWithoutCredentials(perAccount, "hey@tejas.nyc");
+    writeClaudeHome(join(scratchHome, ".claude"), "someone-else@tejas.nyc", "wrong-token");
+    writeFileSync(join(scratchHome, ".claude.json"), JSON.stringify({
+      oauthAccount: { emailAddress: "someone-else@tejas.nyc" },
+    }));
+    const result = resolveAccountHome("claude-code", "hey@tejas.nyc");
+    expect(result.kind).toBe("none");
+    const stillCleared = JSON.parse(require("node:fs").readFileSync(join(perAccount, ".credentials.json"), "utf8"));
+    expect(stillCleared.claudeAiOauth.refreshToken).toBe("");
+  });
+
+  test("Claude: live root unsigned → does NOT heal", () => {
+    const perAccount = join(scratchHome, ".claude-accounts", "hey");
+    writeClaudeFolderWithoutCredentials(perAccount, "hey@tejas.nyc");
+    const result = resolveAccountHome("claude-code", "hey@tejas.nyc");
+    expect(result.kind).toBe("none");
+  });
+
+  test("Claude: a sibling folder already serves the label → does NOT heal (would create ambiguity)", () => {
+    const working = join(scratchHome, ".claude-accounts", "hey-working");
+    const cleared = join(scratchHome, ".claude-accounts", "hey-cleared");
+    writeClaudeHome(working, "hey@tejas.nyc", "existing-good-token");
+    writeClaudeFolderWithoutCredentials(cleared, "hey@tejas.nyc");
+    writeClaudeHome(join(scratchHome, ".claude"), "hey@tejas.nyc", "live-refresh-token");
+    writeFileSync(join(scratchHome, ".claude.json"), JSON.stringify({
+      oauthAccount: { emailAddress: "hey@tejas.nyc" },
+    }));
+    // The "cleared" folder must NOT heal, because "working" already serves hey.
+    // If it healed, both would resolve to hey → ambiguous → held turns.
+    resolveAccountHome("claude-code", "hey@tejas.nyc"); // trigger the resolver
+    const clearedFile = JSON.parse(require("node:fs").readFileSync(join(cleared, ".credentials.json"), "utf8"));
+    expect(clearedFile.claudeAiOauth.refreshToken).toBe("");
+    // And hey@tejas.nyc still resolves cleanly through the working folder.
+    const result = resolveAccountHome("claude-code", "hey@tejas.nyc");
+    expect(result.kind).toBe("resolved");
+    if (result.kind !== "resolved") return;
+    expect(result.record.canonicalHome).toBe(working);
+  });
+
+  test("Claude: Mac parity — Keychain present + file cleared + live root matches → heals and resolves", () => {
+    const perAccount = join(scratchHome, ".claude-accounts", "hey");
+    writeClaudeFolderWithoutCredentials(perAccount, "hey@tejas.nyc");
+    writeClaudeHome(join(scratchHome, ".claude"), "hey@tejas.nyc", "live-refresh-token");
+    writeFileSync(join(scratchHome, ".claude.json"), JSON.stringify({
+      oauthAccount: { emailAddress: "hey@tejas.nyc" },
+    }));
+    // On Mac, the Keychain may hold the login too. The heal must still copy the
+    // live-root file so Linux tooling (and Mac fallbacks) see the credential, AND
+    // the Keychain gate below must not short-circuit the heal before it runs.
+    setClaudeKeychainProbeForTesting(service => service === claudeKeychainService(perAccount) ? 0 : 44);
+    const result = resolveAccountHome("claude-code", "hey@tejas.nyc");
+    expect(result.kind).toBe("resolved");
+    const healed = JSON.parse(require("node:fs").readFileSync(join(perAccount, ".credentials.json"), "utf8"));
+    expect(healed.claudeAiOauth.refreshToken).toBe("live-refresh-token");
+  });
+
+  test("Codex: per-account folder has no auth.json, live root matches folder name → heals", () => {
+    const folderName = "tejas-chann-app";
+    const perAccount = join(scratchHome, ".codex-accounts", folderName);
+    mkdirSync(perAccount, { recursive: true });
+    const header = Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url");
+    const claims = Buffer.from(JSON.stringify({ email: "tejas@chann.app" })).toString("base64url");
+    const id_token = `${header}.${claims}.sig`;
+    mkdirSync(join(scratchHome, ".codex"), { recursive: true });
+    writeFileSync(join(scratchHome, ".codex", "auth.json"), JSON.stringify({
+      tokens: { account_id: "live-acct-id", id_token, refresh_token: "live-codex-refresh" },
+    }));
+    const result = resolveAccountHome("codex", "tejas@chann.app");
+    expect(result.kind).toBe("resolved");
+    if (result.kind !== "resolved") return;
+    expect(result.record.canonicalHome).toBe(perAccount);
+    const healed = JSON.parse(require("node:fs").readFileSync(join(perAccount, "auth.json"), "utf8"));
+    expect(healed.tokens.account_id).toBe("live-acct-id");
+    expect(healed.tokens.refresh_token).toBe("live-codex-refresh");
+  });
+
+  test("Codex: a hashed-disambiguator folder is NOT healed (would otherwise create ambiguity)", () => {
+    // Real-world case from 2026-12-02 server: both `tejas-chann-app` and
+    // `tejas-chann-app-f28c15b8395f` exist. Healing both would make the account resolve
+    // as ambiguous. Only the exact-named folder heals; a hashed variant stays empty.
+    const hashedFolder = join(scratchHome, ".codex-accounts", "tejas-chann-app-f28c15b8395f");
+    mkdirSync(hashedFolder, { recursive: true });
+    const header = Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url");
+    const claims = Buffer.from(JSON.stringify({ email: "tejas@chann.app" })).toString("base64url");
+    const id_token = `${header}.${claims}.sig`;
+    mkdirSync(join(scratchHome, ".codex"), { recursive: true });
+    writeFileSync(join(scratchHome, ".codex", "auth.json"), JSON.stringify({
+      tokens: { account_id: "acct", id_token, refresh_token: "r" },
+    }));
+    // No exact-named `tejas-chann-app` folder exists → nothing to heal → orphan.
+    const result = resolveAccountHome("codex", "tejas@chann.app");
+    expect(result.kind).toBe("new-account-in-live-root");
+  });
+
+  test("Codex: folder name DOESN'T match live root's email → does NOT heal", () => {
+    const perAccount = join(scratchHome, ".codex-accounts", "personal");
+    mkdirSync(perAccount, { recursive: true });
+    const header = Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url");
+    const claims = Buffer.from(JSON.stringify({ email: "tejas@chann.app" })).toString("base64url");
+    const id_token = `${header}.${claims}.sig`;
+    mkdirSync(join(scratchHome, ".codex"), { recursive: true });
+    writeFileSync(join(scratchHome, ".codex", "auth.json"), JSON.stringify({
+      tokens: { account_id: "acct", id_token, refresh_token: "r" },
+    }));
+    // `personal` is NOT a safe match for `tejas@chann.app`'s expected folder name.
+    const result = resolveAccountHome("codex", "tejas@chann.app");
+    expect(result.kind).not.toBe("resolved");
+  });
+});
