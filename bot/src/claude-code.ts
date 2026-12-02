@@ -1,6 +1,9 @@
 import { spawn } from "node:child_process";
 import { agentLedgerImageCommand } from './agent-ledger-image-boundary';
 import { createHash, randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, sep } from "node:path";
 import { providerOwnerEnvironment } from "./provider-owner-environment";
 import { claudeConsultationEnvironment } from "./claude-consultation-environment";
 import { applyClaudeHomeSignIn, dropCredentialsOutrankingClaudeToken } from "./claude-token-login";
@@ -421,6 +424,7 @@ function acknowledgedUserText(event: JsonValue): string | null {
 
 export function claudeCodeArgs(input: {
   prompt: string;
+  cwd?: string;
   additionalDirs: string[];
   sessionUUID: string | null;
   forkSession?: boolean;
@@ -448,7 +452,7 @@ export function claudeCodeArgs(input: {
     ...(input.systemPrompt ? ["--append-system-prompt", input.systemPrompt] : []),
     // The request protocol is enforced when the agent tries to stop, not by repeating it to the
     // agent: a Stop hook sends it back if it still owes a reply (bot/scripts/owed-reply-stop-hook.ts).
-    ...(consultation ? [] : ["--settings", claudeAgentSettings()]),
+    ...(consultation ? [] : ["--settings", claudeAgentSettings(process.env, input.cwd)]),
     // One browser-automation server for this machine's sessions (see sharedPlaywrightServerUrl).
     ...(consultation || !sharedPlaywrightServerUrl() ? [] : ["--mcp-config", sharedPlaywrightMcpConfig(sharedPlaywrightServerUrl()!)]),
     // Root cannot skip permissions, so remote-box allows tools in its settings; a peer
@@ -476,10 +480,31 @@ export function sharedPlaywrightMcpConfig(url: string): string {
   return JSON.stringify({ mcpServers: { playwright: { type: "http", url } } });
 }
 export const PLAYWRIGHT_PLUGIN = "playwright@claude-plugins-official";
-/** The hook settings, plus the plugin switched off when the shared server stands in for it. */
-export function claudeAgentSettings(env: Record<string, string | undefined> = process.env): string {
-  if (!sharedPlaywrightServerUrl(env)) return CLAUDE_AGENT_HOOK_SETTINGS;
-  return JSON.stringify({ ...JSON.parse(CLAUDE_AGENT_HOOK_SETTINGS), enabledPlugins: { [PLAYWRIGHT_PLUGIN]: false } });
+/** Use a launch rule because an untrusted worktree cannot grant itself access from project settings. */
+export function claudeAgentSettings(env: Record<string, string | undefined> = process.env, cwd?: string): string {
+  const sharedBrowser = sharedPlaywrightServerUrl(env);
+  const permissions = thinkeringPictureReadPermission(env, cwd);
+  if (!sharedBrowser && !permissions) return CLAUDE_AGENT_HOOK_SETTINGS;
+  return JSON.stringify({
+    ...JSON.parse(CLAUDE_AGENT_HOOK_SETTINGS),
+    ...(sharedBrowser ? { enabledPlugins: { [PLAYWRIGHT_PLUGIN]: false } } : {}),
+    ...(permissions ? { permissions } : {}),
+  });
+}
+
+function thinkeringPictureReadPermission(env: Record<string, string | undefined>, cwd?: string) {
+  // The actual look store lives on the server. An additional working directory would also enable edits.
+  if (process.platform !== "linux" || !cwd) return;
+  const project = join(env.CONCIERGE_WORKSPACE_ROOT?.trim() || join(homedir(), "workspace"), "thinkering");
+  if (cwd !== project && !cwd.startsWith(project + sep)) return;
+  try {
+    const location = realpathSync(cwd);
+    if (realpathSync(project) === project && (location === project || location.startsWith(project + sep))) {
+      return { allow: ["Read(//root/.local/state/thinkering/seen/*/*.png)"] };
+    }
+  } catch {
+    // Missing or inaccessible working directories confer no access.
+  }
 }
 
 /**
