@@ -1,4 +1,5 @@
 import {recordCustodyNativeTerminal} from './codex-custody-terminal';
+import {isClaudeSignInRefusedByProvider,markClaudeTokenRefused} from './claude-token-login';
 import { createHash, randomUUID } from "node:crypto";
 import {nativeInputClientMessageId} from './native-result-identity';
 import { clearRetryBreaker, recordRetryFailure } from './retry-breaker';
@@ -565,6 +566,7 @@ export async function executeAgentTurn(input: TurnExecutionInput): Promise<TurnE
   let runningClaudeHome:string|null=null;
   // Whether this turn runs on the Console API credit (claude-api-route.ts); read by the failure handling too.
   let claudeApiRoute=false;
+  let claudeLaunchedAtMs:number|null=null;
   try {
     let preparedTurn: PreparedProviderTurn;
     if (input.presentation === "native") {
@@ -856,6 +858,8 @@ export async function executeAgentTurn(input: TurnExecutionInput): Promise<TurnE
       ?dispatchModelForTurn({sessionId:input.session.id,turnId:input.turnId,inputId:input.inputId,model:input.model,
         providerSessionId:input.session.agent_session_uuid??'',dispatchAttempt})
       :input.model;
+    // An adopted run was launched earlier, under whatever sign-in its home held then.
+    if(!input.adopted)claudeLaunchedAtMs=Date.now();
     const result = await input.provider.run({
       // Claude Code snapshots system instructions on the first turn. Put the changing
       // allowance reading in this turn's message so each resumed run receives it.
@@ -1531,6 +1535,15 @@ export async function executeAgentTurn(input: TurnExecutionInput): Promise<TurnE
       }
       if(!claudeConversationRefused&&isRefreshableAuthFailure(message)){
         markClaudeHomeRefused(runningClaudeHome);
+        // A long-lived sign-in this turn used stops being used before the renewal is decided, so the
+        // renewal asks for a new one and the account falls back to its interactive login meanwhile.
+        if(input.providerId==='claude-code'&&!claudeApiRoute&&runningClaudeAccount&&claudeLaunchedAtMs!==null&&isClaudeSignInRefusedByProvider(message)){
+          const runner=input.providerEnvironment?.CONCIERGE_PROVIDER_RUNNER?.trim();
+          if(runningClaudeHome)markClaudeTokenRefused(runningClaudeHome,claudeLaunchedAtMs);
+          else if(runner)await runnerMachineCall(runner,'accounts.claude.tokenRefused',
+            {account:runningClaudeAccount,usedSinceMs:claudeLaunchedAtMs})
+            .catch(error=>log('warn','claude_long_lived_refusal_unrecorded',{turn_id:input.turnId,...errorFields(error)}));
+        }
         // A runner account has no owner-local home; its exact saved label still names the
         // sign-in that the Mac browser agent must renew.
         if(runningClaudeHome||input.providerId==='claude-code'&&input.providerEnvironment?.CONCIERGE_PROVIDER_RUNNER)

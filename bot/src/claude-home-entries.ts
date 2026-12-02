@@ -14,14 +14,14 @@
  */
 export const CLAUDE_PER_LOGIN: ReadonlySet<string> = new Set(['.credentials.json', '.claude.json', '.claude.json.lock',
   '.account-email', 'backups', 'remote-settings.json', 'policy-limits.json', 'policy-limits.json.stamp.json',
-  'hfi-auth.json', '.session_ingress_token', '.storage-write']);
+  'hfi-auth.json', '.session_ingress_token', '.storage-write', '.oauth-token.json']);
 
 /**
  * `.storage-write.lock` is Claude's lock beside `.storage-write`: a terminal sign-in in the main
  * folder left one there on 2026-11-02 and every extra home read as incomplete until it went away.
  */
 export function isClaudePerLogin(name: string): boolean {
-  return CLAUDE_PER_LOGIN.has(name) || /^\.(credentials|claude)\.json\./.test(name)
+  return CLAUDE_PER_LOGIN.has(name) || /^\.(credentials|claude|oauth-token)\.json\./.test(name)
     || /^\.oauth_refresh\.lock/.test(name) || /^\.storage-write\./.test(name);
 }
 

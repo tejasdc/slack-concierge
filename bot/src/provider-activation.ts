@@ -1,3 +1,4 @@
+import {applyClaudeHomeSignIn,claudeStatusAccount} from './claude-token-login';
 import { spawn } from "node:child_process";
 import { codexDaemonImageCommand } from './agent-ledger-image-boundary';
 import { homedir } from "node:os";
@@ -368,6 +369,7 @@ export async function claudeAccountWorks(home:string|null=null,expectedAccount:s
   const environment=providerOwnerEnvironment({...process.env});
   if(home)environment.CLAUDE_CONFIG_DIR=home;
   else delete environment.CLAUDE_CONFIG_DIR;
+  applyClaudeHomeSignIn(environment,home);
   const secret=randomUUID(),folder=join(homedir(),'.local','state','concierge-probe');
   const written=join(folder,`${secret}.write`),commanded=join(folder,`${secret}.bash`);
   mkdirSync(folder,{recursive:true,mode:0o700});
@@ -406,8 +408,8 @@ export async function claudeAccountWorks(home:string|null=null,expectedAccount:s
   else reason='failed';
   if(reason==='works'&&expectedAccount){
     const status=await run(process.env.CONCIERGE_CLAUDE_CODE_EXECUTABLE||'claude',['auth','status','--json'],15_000,environment);
-    try {const value=JSON.parse(status.output) as {loggedIn?:boolean;email?:string};
-      if(!(status.code===0&&value.loggedIn===true&&value.email===expectedAccount))reason='wrong_account';
+    try {
+      if(!(status.code===0&&claudeStatusAccount(JSON.parse(status.output),home??join(homedir(),'.claude'))===expectedAccount))reason='wrong_account';
     } catch {reason='wrong_account';}
   }
   log('info','provider_activation_probed',{provider:'claude-code',ok:reason==='works',reason,wrote,ran,

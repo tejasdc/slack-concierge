@@ -139,8 +139,19 @@ export type AuthLoginStartResult =
  */
 export type AuthLoginFlow = "paste-code" | "device";
 
+/**
+ * A sign-in whose command is a terminal program that issues a secret on screen (`claude
+ * setup-token`): how to find its page, how to submit the code, and how to read the end. Its output
+ * carries the secret, so results for it never include the output.
+ */
+export type InteractiveLoginScreen = {
+  url(output: string): string | null;
+  submit(write: (text: string) => void, code: string): void;
+  result(output: string): { status: "completed"; secret: string } | { status: "failed" } | null;
+};
+
 export type AuthLoginCompleteResult =
-  | { status: "completed"; output: string }
+  | { status: "completed"; output: string; secret?: string }
   | { status: "failed"; output: string }
   | { status: "no_pending_login" };
 
@@ -161,6 +172,7 @@ interface PendingLogin {
    * provably this login's.
    */
   members: ProcessIdentity[];
+  screen: InteractiveLoginScreen | null;
 }
 
 function stripTerminalEscapes(text: string): string {
@@ -227,7 +239,7 @@ export class ProviderLoginManager {
     completionWaitMs?: number;
     pendingTtlMs?: number;
     shutdownGraceMs?: number;
-    onUnattendedCompletion?: (provider: string) => void;
+    onUnattendedCompletion?: (provider: string, secret?: string) => void;
     /**
      * A sign-in he has started is work in progress, and until 2026-09-24 it was invisible:
      * it lived only in this process's memory, so a Concierge update threw it away mid-flow
@@ -269,7 +281,7 @@ export class ProviderLoginManager {
   }
 
   async start(provider: string, command: string, cwd: string, flow: AuthLoginFlow = "paste-code",
-    env: Record<string, string> = {}): Promise<AuthLoginStartResult> {
+    env: Record<string, string> = {}, screen: InteractiveLoginScreen | null = null): Promise<AuthLoginStartResult> {
     // Reserve the provider slot before any await so a second concurrent start
     // finds and tears down this login instead of orphaning it.
     await this.abandon(provider);
@@ -295,6 +307,7 @@ export class ProviderLoginManager {
       expiry: null,
       url: null,
       members: [],
+      screen,
       exited: new Promise((resolve) => {
         child.on("error", () => resolve(null));
         child.on("close", (code) => resolve(code));
@@ -322,9 +335,10 @@ export class ProviderLoginManager {
     // A device login is only presentable once both halves are on screen: the URL
     // to open and the code to type there. Waiting for both avoids showing him a
     // page that immediately asks for a code this call has not read yet.
+    const pageUrl = () => screen ? screen.url(login.output) : extractLoginUrl(login.output);
     const presentable = () => flow === "device"
-      ? !!extractLoginUrl(login.output) && !!extractUserCode(login.output)
-      : !!extractLoginUrl(login.output);
+      ? !!pageUrl() && !!extractUserCode(login.output)
+      : !!pageUrl();
     while (Date.now() < waitDeadline) {
       if (presentable()) break;
       if (exitCode !== undefined) break;
@@ -333,13 +347,14 @@ export class ProviderLoginManager {
 
     // The login may have been superseded by a concurrent start while awaiting.
     if (this.pending.get(provider) !== login) {
-      return this.record(provider, flow, { status: "failed", output: stripTerminalEscapes(login.output).trim(), reason: "superseded" });
+      return this.record(provider, flow, { status: "failed", output: screen ? "" : stripTerminalEscapes(login.output).trim(), reason: "superseded" });
     }
 
-    const url = extractLoginUrl(login.output);
+    const url = pageUrl();
     if (exitCode !== undefined) {
       this.pending.delete(provider);
-      return this.record(provider, flow, exitCode === 0
+      // A screen sign-in cannot finish before it was given a code.
+      return this.record(provider, flow, exitCode === 0 && !screen
         ? { status: "completed", output: stripTerminalEscapes(login.output).trim() }
         : { status: "failed", output: stripTerminalEscapes(login.output).trim(), reason: "cli_exited" }, exitCode);
     }
@@ -365,7 +380,8 @@ export class ProviderLoginManager {
       this.pending.delete(provider);
       if (login.expiry) clearTimeout(login.expiry);
       this.announce(provider, null);
-      if (code === 0) this.options.onUnattendedCompletion?.(provider);
+      const end = login.screen?.result(login.output);
+      if (code === 0) this.options.onUnattendedCompletion?.(provider, end?.status === "completed" ? end.secret : undefined);
     });
     return this.record(provider, flow, flow === "device"
       ? { status: "awaiting_approval", url, userCode: extractUserCode(login.output) }
@@ -407,6 +423,7 @@ export class ProviderLoginManager {
     this.pending.delete(provider);
     if (login.expiry) clearTimeout(login.expiry);
     this.announce(provider, null);
+    if (login.screen) return this.completeOnScreen(provider, login, login.screen, code);
     try {
       login.process.stdin.write(`${code}\n`);
     } catch {
@@ -432,6 +449,27 @@ export class ProviderLoginManager {
     return exitCode === 0
       ? { status: "completed", output: stripTerminalEscapes(login.output).trim() }
       : { status: "failed", output: stripTerminalEscapes(login.output).trim() };
+  }
+
+  /** The program may keep its screen up after the end, so the end is read from the screen, then it is ended. */
+  private async completeOnScreen(provider: string, login: PendingLogin, screen: InteractiveLoginScreen,
+    code: string): Promise<AuthLoginCompleteResult> {
+    const from = login.output.length;
+    let exited = false;
+    void login.exited.then(() => { exited = true; });
+    screen.submit(text => { try { login.process.stdin.write(text); } catch { /* seen as no result */ } }, code);
+    const deadline = Date.now() + (this.options.completionWaitMs ?? 60_000);
+    let end = screen.result(login.output.slice(from));
+    while (!end && !exited && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      end = screen.result(login.output.slice(from));
+    }
+    // A last read: the exit can be seen in the same turn the final text arrived.
+    end ??= screen.result(`${login.output.slice(from)}\n`);
+    await this.killChild(login);
+    const reason = end?.status === "completed" ? null : end ? "cli_rejected_code" : exited ? "cli_exited" : "cli_never_settled";
+    log(reason ? "warn" : "info", "provider_signin_completed", { provider, outcome: reason ? "failed" : "completed", reason });
+    return end?.status === "completed" ? { status: "completed", output: "", secret: end.secret } : { status: "failed", output: "" };
   }
 
   private async abandon(provider: string): Promise<void> {

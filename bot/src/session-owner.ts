@@ -525,7 +525,8 @@ export type SessionOwnerRuntime = {
     ephemera?():ProviderAuthEphemera;
     refreshEphemera?():Promise<ProviderAuthEphemera>;
     status(fresh?:boolean):unknown|Promise<unknown>;
-    start(provider:string,profileId?:string|null):Promise<unknown>;
+    /** `longLivedAccount` asks for a one-year sign-in for that named Claude account instead. */
+    start(provider:string,profileId?:string|null,longLivedAccount?:string|null):Promise<unknown>;
     complete(provider:string,code:string):Promise<unknown>;
     saveProfile(provider:string,label:string):unknown;
     switchProfile(provider:string,profileId:string):Promise<unknown>;
@@ -1265,8 +1266,9 @@ export class SessionOwner {
   // Server with a 90s budget.
   // `profileId` names the kept account a sign-in repairs; it is sent to a peer only when
   // present, so a peer still on an older build keeps accepting a plain sign-in.
-  startAuth(provider:string,machine?:unknown,profileId?:string|null){
-    return this.authAction(machine,'refresh',{provider,...(profileId?{profileId}:{})},30_000,()=>this.localAuth().start(provider,profileId??null));
+  startAuth(provider:string,machine?:unknown,profileId?:string|null,longLivedAccount?:string|null){
+    return this.authAction(machine,'refresh',{provider,...(profileId?{profileId}:{}),...(longLivedAccount?{longLivedAccount}:{})},30_000,
+      ()=>this.localAuth().start(provider,profileId??null,longLivedAccount??null));
   }
   completeAuth(provider:string,code:string,machine?:unknown){
     return this.authAction(machine,'refresh/complete',{provider,code},75_000,()=>this.localAuth().complete(provider,code));
@@ -5929,10 +5931,12 @@ ${input.text}`;
       // `runtime.auth` guards only this instance's own controls, and is checked where they
       // are used: a call for a peer must not be refused because this machine has none.
       else if(request.method==='POST'&&parts[0]==='auth'&&parts[1]==='refresh'&&parts.length===2) {
-        const input=object(body);only(input,['provider','machine','profileId']);
+        const input=object(body);only(input,['provider','machine','profileId','longLivedAccount']);
         if(typeof input.provider!=='string')throw new SessionOwnerError('Provider authentication target is required.');
         if(input.profileId!==undefined&&(typeof input.profileId!=='string'||!input.profileId.trim()))throw new SessionOwnerError('A saved account must be named by its id.');
-        result=await this.startAuth(input.provider,input.machine,input.profileId as string|undefined);
+        if(input.longLivedAccount!==undefined&&(typeof input.longLivedAccount!=='string'||!input.longLivedAccount.trim()||input.provider!=='claude-code'))
+          throw new SessionOwnerError('A long-lived sign-in is for one named Claude account.');
+        result=await this.startAuth(input.provider,input.machine,input.profileId as string|undefined,input.longLivedAccount as string|undefined);
       }
       else if(request.method==='POST'&&parts[0]==='auth'&&parts[1]==='refresh'&&parts[2]==='complete'&&parts.length===3) {
         const input=object(body);only(input,['provider','code','machine']);

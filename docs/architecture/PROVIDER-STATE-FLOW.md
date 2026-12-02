@@ -34,6 +34,20 @@ For an unpinned exact UUID resume, the launcher reads Claude's original session-
 
 The account-choice entrance accepts every model in Concierge's Claude alias catalogue, including Claude Opus's extended-context spelling with brackets. Other model spellings remain limited to simple command-safe names.
 
+### Claude accounts on a one-year sign-in
+
+An interactive Claude login ends at a hard time limit that no renewal extends; on December 2, 2026 both server logins reached it together and Claude work stopped for five hours. Claude's documented unattended path is a one-year token from `claude setup-token`, passed as `CLAUDE_CODE_OAUTH_TOKEN`. Concierge keeps it in the account's own home as `.oauth-token.json` (0600: token, account, issue and expiry), beside the interactive login, never linked or copied between homes. Only `bot/src/claude-token-login.ts` reads or writes it.
+
+- **Signed in** means a home with an interactive login on disk or an unexpired, unrefused token. The account name comes from `.account-email` or the token record.
+- **Launch.** The machine that starts Claude reads the token and sets it beside that home's `CLAUDE_CONFIG_DIR`, so a resumed conversation keeps its history: the runner for its turns, and Concierge itself for launches on its own machine, side questions, account checks and consultations. The API credentials that would outrank it are removed. It is never in a runner job, the ledger or a log. It is in the environment of the running Claude process, and so of that turn's shell, as the API-credit key is; the execution host removes its launch record once Claude has started.
+- **Agent shells.** The `claude` launcher drops an inherited token and gives a nested Claude only the token of the home it actually chooses. An explicit account pin keeps the caller's own environment.
+- **Identity.** `claude auth status` reports `oauth_token` with no email, so the home's recorded account is the identity. Claude does not test the token to answer.
+- **Allowance.** Usage is read from the home's interactive login while it works, otherwise asked with the token, and otherwise reported as "Usage unknown; running on its long-lived sign-in" with no windows. Dispatch may choose such an account when no account with readable room is available; a real usage refusal still holds it until its stated reset. Automatic choice of a provider for new work still counts only readable allowance.
+- **Refusal.** When Claude itself refuses the sign-in of a turn that used the token, the token is marked refused and not used again (the home falls back to its interactive login, or reads as signed out) and the ordinary sign-in renewal asks for a new one.
+- **Expiry and rotation.** Thirty days before expiry one repair notice is recorded per account and expiry. A new token replaces the file in one step and the old file stays as `.oauth-token.json.superseded-<ms>`; running turns keep theirs.
+
+Check: `cd bot && bun run scripts/claude-token-login-check.ts` (throwaway home and ledger, stand-in Claude).
+
 ## What the allowance evidence means
 
 - Each account and model has its own applicable windows. The provider's current five-hour, weekly, and model-specific windows are considered together. A full weekly window on one account says nothing about another account. A reset timestamp is attached to its account and window, never treated as a universal daily reset.

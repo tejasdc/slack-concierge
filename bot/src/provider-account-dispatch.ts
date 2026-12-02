@@ -1,3 +1,5 @@
+import {usableClaudeToken} from './claude-token-login';
+import {runningOnLongLivedSignInUnread} from './account-allowance-observation';
 import {existsSync,lstatSync,mkdirSync,readdirSync,readlinkSync,realpathSync,renameSync,symlinkSync,unlinkSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {join} from 'node:path';
@@ -48,7 +50,7 @@ const SCRATCH=CLAUDE_SCRATCH;
  * §0.1). The Keychain is asked only whether that item exists; its secret is never read.
  */
 export function claudeHomeHasLogin(home:string):boolean {
-  return existsSync(join(home,'.credentials.json'))||claudeKeychainMayHoldLogin(home);
+  return existsSync(join(home,'.credentials.json'))||!!usableClaudeToken(home)||claudeKeychainMayHoldLogin(home);
 }
 
 export function sharedClaudeHome(account:string,home=accountHome('claude-code',profileId(account)),prepare=false,claim=prepare):string|null {
@@ -293,6 +295,9 @@ export function claudeHeldWorkCanRun(model?:string|null):boolean{
   try {
     const next=chooseClaudeDispatch(null,0,undefined,model);
     const reading=next?providerAccountUsage('claude-code')?.accounts.find(account=>account.label===next.account):null;
+    // A long-lived sign-in whose usage cannot be read has no room to confirm. Dispatch choosing it
+    // means no refusal is cached against it, so held work may try it.
+    if(reading&&runningOnLongLivedSignInUnread(reading))return true;
     const used=reading&&!reading.problem&&!reading.signedOut?accountUsedPercent('claude-code',reading,model):null;
     return used!==null&&used<100;
   } catch { return false; }

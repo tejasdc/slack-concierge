@@ -70,6 +70,21 @@ contain it, write it to disk, or carry it in a peer message. Clear the temporary
 clipboard value after use. Verify Accounts shows the expected signed-in account
 and no pending sign-in before replying. Close only the tabs opened for this work.
 
+## One-year sign-in
+
+For a server Claude account that has a home and no usable one-year token, the renewal request asks for the long-lived kind. Start it for the named account:
+
+```sh
+ssh remote-box /root/.local/bin/router-actions.sh accounts long-lived-signin --account <email>   # from the Mac
+router-actions.sh accounts long-lived-signin --account <email>                                   # on the server
+```
+
+The server runs `claude setup-token` under a terminal in a staging folder. **Provider Accounts → This server** then shows the waiting sign-in link and code box under that account. Approve on claude.ai as that account and paste the code, within ten minutes. The token is filed into that account's existing home; its interactive login and the account in use are unchanged. An account with no home, or with two, is refused: sign in to it the ordinary way first.
+
+The command does not report who approved it. Where the new token may read its own profile, a different account is refused; where it may not, the named account stands, so check claude.ai shows that account before approving. Link, code and token stay out of messages, files and replies.
+
+Not yet observed: a successful real approval through this path. The real command's link and refused-code screens were exercised on December 2, 2026 (Claude Code 2.1.330).
+
 ## Verified account access
 
 Chrome's **Default / Person 1** profile initially displayed `tejas@chann.app` on

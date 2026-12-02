@@ -7,6 +7,7 @@
 //   router-actions.sh accounts verdict <provider> <account> <model>
 //   router-actions.sh accounts usage-clear <provider> [--account <label>] [--model <alias>] [--all]
 //   router-actions.sh accounts refusals <provider> <account>
+//   router-actions.sh accounts long-lived-signin --account <email>
 //
 // These are the operator interventions the 2026-11-19 incident needed by hand. The
 // authority (`canTakeWork`) is the single source of truth every verb reads from.
@@ -14,8 +15,9 @@
 import { clearAll, clearScoped, cachedRefusalsForAccount, type RefusalProvider } from "../src/account-refusal-cache";
 import { canTakeWork, canTakeAnyWork, listAccounts, type ProviderId } from "../src/account-authority";
 import { listAccounts as listHomeRecords } from "../src/account-home-resolver";
+import { requestApi } from "./router-request-client";
 
-type Verb = "status" | "verdict" | "usage-clear" | "refusals";
+type Verb = "status" | "verdict" | "usage-clear" | "refusals" | "long-lived-signin";
 
 function fail(message: string, code = 2): never {
   console.error(JSON.stringify({ ok: false, error: "invalid_arguments", detail: message }));
@@ -98,13 +100,28 @@ function refusals(args: string[]): void {
   console.log(JSON.stringify({ ok: true, provider, account, records }, null, 2));
 }
 
+/**
+ * Starts the one-year sign-in for a server Claude account. The waiting link and code box appear in
+ * thnkr.ing Accounts under that account, where the browser agent or Tejas completes it. The link is
+ * not printed: it belongs on that page, never in a transcript.
+ */
+async function longLivedSignIn(args: string[]): Promise<void> {
+  if (args.length !== 2 || args[0] !== "--account" || !args[1]!.includes("@"))
+    fail("usage: router-actions.sh accounts long-lived-signin --account <email>");
+  const result = await requestApi("/sessions/v1/auth/refresh", { provider: "claude-code", longLivedAccount: args[1] }) as { status?: string; detail?: string };
+  const waiting = result.status === "awaiting_code";
+  console.log(JSON.stringify({ ok: waiting || result.status === "completed", account: args[1], status: result.status ?? null,
+    detail: waiting ? "Waiting for approval: open thnkr.ing Accounts and finish it under this account within ten minutes." : result.detail ?? null }));
+  if (!waiting && result.status !== "completed") process.exitCode = 1;
+}
+
 try {
   const [verb, ...rest] = process.argv.slice(2);
-  if (!verb) fail("usage: router-actions.sh accounts <status|verdict|usage-clear|refusals> ...");
-  const dispatch: Record<Verb, (args: string[]) => void> = { status, verdict, "usage-clear": usageClear, refusals };
+  if (!verb) fail("usage: router-actions.sh accounts <status|verdict|usage-clear|refusals|long-lived-signin> ...");
+  const dispatch: Record<Verb, (args: string[]) => void | Promise<void>> = { status, verdict, "usage-clear": usageClear, refusals, "long-lived-signin": longLivedSignIn };
   const handler = dispatch[verb as Verb];
   if (!handler) fail(`Unknown verb "${verb}". Expected one of: ${Object.keys(dispatch).join(", ")}.`);
-  handler(rest);
+  await handler(rest);
 } catch (error) {
   console.error(JSON.stringify({ ok: false, error: "failed",
     detail: error instanceof Error ? error.message : String(error) }));

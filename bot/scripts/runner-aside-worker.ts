@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 /** One private side question on the runner that holds the provider transcript. */
+import {applyClaudeHomeSignIn} from '../src/claude-token-login';
 import {spawn} from 'node:child_process';
 import {constants,copyFileSync,mkdirSync,mkdtempSync,readFileSync} from 'node:fs';
 import {rm} from 'node:fs/promises';
@@ -47,8 +48,9 @@ async function answer(input:Input){
       }
       const args=['-p','--resume',fork,'--no-session-persistence',
         '--tools','','--strict-mcp-config','--output-format','json',...(input.model?['--model',input.model]:[]),input.prompt];
-      const result=await run(process.env.CONCIERGE_CLAUDE_CODE_EXECUTABLE||'claude',args,input.cwd,
-        {...process.env,CLAUDE_CONFIG_DIR:spendHome});
+      const environment:NodeJS.ProcessEnv={...process.env,CLAUDE_CONFIG_DIR:spendHome};
+      applyClaudeHomeSignIn(environment,spendHome);
+      const result=await run(process.env.CONCIERGE_CLAUDE_CODE_EXECUTABLE||'claude',args,input.cwd,environment);
       let parsed:any=null;
       try{const json=JSON.parse(result.stdout.slice(result.stdout.search(/[\[{]/)));
         parsed=Array.isArray(json)?json.findLast((event:any)=>event?.type==='result')??null:json;}catch{}

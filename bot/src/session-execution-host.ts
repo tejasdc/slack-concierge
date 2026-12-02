@@ -1,4 +1,5 @@
 import {onCodexHistoryChanged} from './codex-session-observer';
+import {claudeAccountFolders} from './account-home-resolver';
 import {boundLabInvocation,labInvocationBindingMatches} from './lab-conversations';
 import {API_CREDITS_ACCOUNT} from './claude-api-route';
 import { codexAppServerReady, codexRelayRunner, ownerCodexAppServerClient, waitForCodexAppServerOrDrain } from "./codex-app-server-client";
@@ -359,7 +360,7 @@ export class SessionExecutionHost {
       },
       requeueProvenUnacknowledgedCodex:(session,operation,input)=>this.requeueProvenUnacknowledgedCodex(session,operation,input),
       proveRejectedChatGptAttachment:(session,operation)=>this.proveRejectedChatGptAttachment(session,operation),
-      auth:{ephemera:()=>this.authEphemera(),refreshEphemera:()=>this.refreshAuthEphemera(),status:(fresh?:boolean)=>this.providerAuthStatus(fresh===true),start:(provider,profileId)=>this.startProviderAuthRefresh(provider,profileId),complete:(provider,code)=>this.completeProviderAuthRefresh(provider,code),
+      auth:{ephemera:()=>this.authEphemera(),refreshEphemera:()=>this.refreshAuthEphemera(),status:(fresh?:boolean)=>this.providerAuthStatus(fresh===true),start:(provider,profileId,longLivedAccount)=>this.startProviderAuthRefresh(provider,profileId,longLivedAccount),complete:(provider,code)=>this.completeProviderAuthRefresh(provider,code),
         chooseClaudeLaunch:model=>chooseClaudeDispatch(null,0,undefined,model),
         saveProfile:(provider,label)=>this.saveProviderAuthProfile(provider,label),switchProfile:(provider,profileId)=>this.switchProviderAuthProfile(provider,profileId),
         useResetCredit:(provider,account)=>this.useProviderResetCredit(provider,account),
@@ -404,6 +405,16 @@ export class SessionExecutionHost {
     const operation=this.restoreRunnerSignIn(provider);
     if(!operation||answer?.status!=='completed'||typeof answer.account!=='string')return {status:'failed',detail:'The runner did not confirm a completed sign-in.'};
     const account=answer.account as string;
+    // A long-lived sign-in adds to the account's home. It is not a switch: the account in use stays.
+    if(answer.longLived===true){
+      for(const home of claudeAccountFolders(account))forgetClaudeHomeCheck(home);
+      this.lastSignIn.set(provider,{ok:true,detail:`${account} now has a one-year sign-in on runner ${operation.runner}.`});
+      this.runnerSignIns.delete(provider);clearPendingSignIn(provider);
+      releaseUsageHeldWork(provider,'owner_switch');
+      void scheduleProviderAccountUsageRefresh().catch(()=>{});
+      return {status:'completed',detail:`${account} now has a one-year sign-in on runner ${operation.runner}.`,
+        resumedTurnIds:this.resumeParkedWorkAfterAuthRefresh(provider)};
+    }
     if(provider==='codex'){
       let activation:ActivationReport;
       try{
@@ -456,7 +467,7 @@ export class SessionExecutionHost {
       }
     }catch(error){log('warn','runner_signin_status_unavailable',{provider,runner:operation.runner,error_name:(error as Error)?.name??'Error'});}
   }
-  private async startRunnerSignIn(provider:ProviderKey,profileId?:string|null):Promise<ProviderAuthRefreshResult>{
+  private async startRunnerSignIn(provider:ProviderKey,profileId?:string|null,longLivedAccount?:string|null):Promise<ProviderAuthRefreshResult>{
     const runner=this.runnerAuthTarget(provider);if(!runner)return {status:'failed',detail:'No runner is configured for this provider.'};
     if(this.restoreRunnerSignIn(provider))return {status:'failed',detail:'A sign-in is already waiting on the runner. Refresh the Accounts page to continue it.'};
     const operationId=`signin:${randomUUID()}`;
@@ -465,7 +476,8 @@ export class SessionExecutionHost {
       return {status:'failed',detail:'This machine is installing an update. No sign-in started; try again after the update finishes.'};
     this.runnerSignIns.set(provider,operation);
     try{
-      const answer=await runnerMachineCall<any>(runner,'accounts.signin.start',{operationId,provider});
+      const answer=await runnerMachineCall<any>(runner,'accounts.signin.start',{operationId,provider,
+        ...(longLivedAccount?{kind:'long-lived',account:longLivedAccount}:{})});
       if(!answer||typeof answer.status!=='string')throw new Error('The runner returned no sign-in outcome.');
       this.runnerSignIns.set(provider,{...operation,...answer});
       if(answer.status==='completed')return await this.finishRunnerSignIn(provider,answer);
@@ -902,8 +914,14 @@ export class SessionExecutionHost {
    * `profileId` is the kept account he pressed sign-in on; absent means a new account. A
    * lapsed account is repaired in place: its row starts this, and finishing it switches to it.
    */
-  private async startProviderAuthRefresh(provider:string,profileId?:string|null):Promise<ProviderAuthRefreshResult>{
+  private async startProviderAuthRefresh(provider:string,profileId?:string|null,longLivedAccount?:string|null):Promise<ProviderAuthRefreshResult>{
     const key=this.assertAuthProvider(provider);
+    if(longLivedAccount){
+      if(key!=='claude-code'||!this.runnerAuthTarget(key))
+        return {status:'failed',detail:'One-year Claude sign-ins are issued on the server only.'};
+      // Named for the account's own row, so Accounts shows the link and code box there.
+      return this.startRunnerSignIn(key,`runner-${createHash('sha256').update(longLivedAccount).digest('hex').slice(0,16)}`,longLivedAccount);
+    }
     if(this.runnerAuthTarget(key))return this.startRunnerSignIn(key,profileId);
     if(key==='codex'){
       this.lastSignIn.delete('codex');
