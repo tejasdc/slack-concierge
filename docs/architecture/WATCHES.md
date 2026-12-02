@@ -230,9 +230,30 @@ Checked on a scratch ledger: file change, command exit code with output, expiry,
 10-minute pause, racing deadline and change, directory entries, deletion, a held session then
 delivery, repeated registration. Script: `agent-scripts/watch-step9/check-watches.ts`.
 
+## A role's file
+
+A file path armed by a standing role's bound session (the same live file watches `sessions agents`
+lists as that role's armed watches) has exactly one live watch series, held by that session
+([decision: agents-are-never-handcuffed] keeps everything else open):
+
+- The bound session registering or renewing a file watch on the path cancels every other session's
+  live watch on it; the log records `watch_cancelled_for_role_file` naming both sessions and the role,
+  and the cancelled session receives the ordinary cancelled event.
+- Any other session registering a file watch on that path is refused: "This file is <role>'s work,
+  watched by concierge:N; ask that session instead." A session in the holder's provider-recovery
+  lineage still takes the series over as before.
+- `sessions agents bind` moves the former holder's live file watches to the new holder
+  (`watch_moved_with_role`), keeping one series per file.
+- The deployment `current` link is never role-owned; many sessions watch it (`--required-commit`).
+- `sessions watch cancel` accepts any session's watch and logs `watch_cancelled_by_other_session`
+  with the cancelling and owning sessions. `watch list` stays owner-only.
+
+Checked by `bot/scripts/role-file-watch-fixture.ts`. Incident:
+[2026-12-02](../incidents/2026-12-02-two-sessions-watched-one-role-file.md).
+
 ## Exact-pair recovery custody
 
-Ordinary list and cancel remain limited to the registering session. A predecessor's
+Ordinary list remains limited to the registering session; cancel is open to any session (see "A role's file"). A predecessor's
 one-shot file watch can remain after a provider recovery continuation registers a
 renewing watch. The separate owner commands inspect and reconcile only that exact pair:
 

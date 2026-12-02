@@ -14,6 +14,7 @@
  */
 import { createHash, randomBytes } from "node:crypto";
 import { db,globalPauseState,getSessionById } from "./state";
+import { standingAgent } from "./standing-agents";
 import { MAX_DIRECTORY_ENTRIES, versionChange, type PathVersion } from "./path-version";
 export { WATCH_HASH_LIMIT_BYTES, observePath, versionChange, type PathVersion } from "./path-version";
 import {sessionMetadata} from './session-inputs';
@@ -190,6 +191,65 @@ function recoveryLineage(sessionId: number): number[] {
   return [...new Set([sessionId, ...rows.map(row => row.id)])];
 }
 
+/** The standing role a session holds, or null; the one source the `sessions agents` listing also reads. */
+function standingRoleOf(sessionId: number): string | null {
+  const session = getSessionById(sessionId);
+  const role = session && session.status !== "archived" ? sessionMetadata(session).standingRole : null;
+  return typeof role === "string" && standingAgent(role) ? role : null;
+}
+
+/** Live file watches on one path held by sessions that hold a standing role (the role's armed watches). */
+function roleArmedWatches(path: string): { watch_id: string; session_id: number; role: string }[] {
+  const rows = db.query(`SELECT watch_id,session_id FROM watches WHERE kind='file' AND state IN ('accepted','observing')
+    AND json_extract(condition_json,'$.path')=?`).all(path) as { watch_id: string; session_id: number }[];
+  return rows.flatMap(row => { const role = standingRoleOf(row.session_id); return role ? [{ ...row, role }] : []; });
+}
+
+/** The release link is watched by many sessions on purpose (--required-commit), so no role owns it. */
+const roleOwnsPath = (path: string) => path !== RELEASE_LINK;
+
+/**
+ * A file a standing role arms is that role's work: the role's session is its only watcher. A
+ * second session on the thread-reader's due list (2026-12-02) raced it on the same list and files.
+ */
+function refuseRoleFile(sessionId: number, path: string, lineage: number[]) {
+  if (!roleOwnsPath(path)) return;
+  const holder = roleArmedWatches(path).find(watch => !lineage.includes(watch.session_id));
+  if (holder) throw new Error(`This file is ${holder.role}'s work, watched by concierge:${holder.session_id}; ask that session instead.`);
+}
+
+/** The role's session is registering: any other session's live watch on the path ends, naming both. */
+function cancelOtherWatchersOfRoleFile(sessionId: number, path: string, now: number) {
+  const role = standingRoleOf(sessionId);
+  if (!role || !roleOwnsPath(path)) return;
+  const others = db.query(`SELECT * FROM watches WHERE kind='file' AND session_id<>? AND state IN ('accepted','observing')
+    AND json_extract(condition_json,'$.path')=?`).all(sessionId, path) as WatchRow[];
+  for (const row of others) {
+    settle(row.watch_id, "cancelled", { observedAt: null, now,
+      detail: `Cancelled: this file is ${role}'s work, and its session concierge:${sessionId} now holds the only watch on it.` });
+    log("info", "watch_cancelled_for_role_file", { watch_id: row.watch_id, cancelled_session_id: row.session_id, holder_session_id: sessionId, role, path });
+  }
+  if (others.length) wakeWatchWorker();
+}
+
+/** A role re-bound to a new session: the former holders' live file watches go with it, one series per file. */
+export function moveRoleFileWatches(fromSessionIds: number[], toSessionId: number, role: string, now = Date.now()) {
+  if (!fromSessionIds.length) return;
+  const held = new Set((db.query(`SELECT condition_json FROM watches WHERE session_id=? AND kind='file' AND state IN ('accepted','observing')`)
+    .all(toSessionId) as { condition_json: string }[]).map(row => row.condition_json));
+  const rows = db.query(`SELECT * FROM watches WHERE session_id IN (${fromSessionIds.map(() => "?").join(",")}) AND kind='file'
+    AND state IN ('accepted','observing')`).all(...fromSessionIds) as WatchRow[];
+  for (const row of rows) {
+    if (held.has(row.condition_json)) {
+      settle(row.watch_id, "cancelled", { observedAt: null, now, detail: `Cancelled: the ${role} role moved to concierge:${toSessionId}, which already watches this.` });
+    } else {
+      db.query("UPDATE watches SET session_id=? WHERE watch_id=? AND state IN ('accepted','observing')").run(toSessionId, row.watch_id);
+      held.add(row.condition_json);
+    }
+    log("info", "watch_moved_with_role", { watch_id: row.watch_id, from_session_id: row.session_id, to_session_id: toSessionId, role });
+  }
+}
+
 /** Idempotent by (origin input, action id): a retry returns the first registration and never makes a second. */
 export async function registerWatch(input: WatchRegistration, now = Date.now()): Promise<{ watch: ReturnType<typeof watchView>; duplicate: boolean; takenOverFrom?: string }> {
   if (!input.actionId || input.actionId.length > 200) throw new Error("A stable action id is required.");
@@ -209,6 +269,7 @@ export async function registerWatch(input: WatchRegistration, now = Date.now()):
     if (prior.request_hash !== requestHash || prior.session_id !== input.sessionId) throw new Error("Idempotency conflict: this action id already registered a different watch.");
     return { watch: watchView(prior), duplicate: true };
   }
+  if (input.kind === "file") refuseRoleFile(input.sessionId, input.path, recoveryLineage(input.sessionId));
   const deadline = parseUntil(input.until, now);
   const renewMs = input.renew ? deadline - now : null;
   if (renewMs !== null) {
@@ -224,9 +285,13 @@ export async function registerWatch(input: WatchRegistration, now = Date.now()):
     if (active && active.session_id !== input.sessionId) {
       db.query("UPDATE watches SET session_id=? WHERE watch_id=? AND state IN ('accepted','observing')").run(input.sessionId, active.watch_id);
       log("info", "watch_series_taken_over", { watch_id: active.watch_id, from_session_id: active.session_id, to_session_id: input.sessionId });
+      if (input.kind === "file") cancelOtherWatchersOfRoleFile(input.sessionId, input.path, now);
       return { watch: watchView({ ...active, session_id: input.sessionId }), duplicate: true, takenOverFrom: `concierge:${active.session_id}` };
     }
-    if (active) return { watch: watchView(active), duplicate: true };
+    if (active) {
+      if (input.kind === "file") cancelOtherWatchersOfRoleFile(input.sessionId, input.path, now);
+      return { watch: watchView(active), duplicate: true };
+    }
   }
   // The scoped condition reads this owner's installed release and receipts, never the agent's
   // machine: every server agent runs on a runner, and refusing runners refused every agent.
@@ -269,6 +334,7 @@ export async function registerWatch(input: WatchRegistration, now = Date.now()):
     if (winner) return { watch: watchView(winner), duplicate: true };
     throw error;
   }
+  if (input.kind === "file") cancelOtherWatchersOfRoleFile(input.sessionId, input.path, now);
   wakeWatchWorker();
   return { watch: watchView(db.query("SELECT * FROM watches WHERE watch_id=?").get(watchId) as WatchRow), duplicate: false };
 }
@@ -278,16 +344,20 @@ export function listWatches(sessionId: number) {
   return (db.query("SELECT * FROM watches WHERE session_id=? ORDER BY created_at_ms DESC, rowid DESC LIMIT 50").all(sessionId) as WatchRow[]).map(watchView);
 }
 
-/** Only the registering session may cancel; a watch already over is returned as it ended. */
+/** Any session may cancel any watch (nothing here guards his data); a watch already over is returned as it ended. */
 export function cancelWatch(sessionId: number, watchId: string, now = Date.now()) {
   let row = db.query("SELECT * FROM watches WHERE watch_id=?").get(watchId) as WatchRow | null;
-  if (!row || row.session_id !== sessionId) throw new Error("No such watch for this session.");
+  if (!row) throw new Error("No such watch.");
   if (!isOpen(row) && (row.series_id || row.renew_ms !== null)) {
     const successor = db.query(`SELECT * FROM watches WHERE session_id=? AND series_id=? AND state IN ('accepted','observing')`)
-      .get(sessionId, row.series_id ?? row.watch_id) as WatchRow | null;
+      .get(row.session_id, row.series_id ?? row.watch_id) as WatchRow | null;
     if (successor) row = successor;
   }
-  if (isOpen(row)) settle(row.watch_id, "cancelled", { observedAt: null, now, detail: "You cancelled it." });
+  const foreign = row.session_id !== sessionId;
+  if (isOpen(row)) {
+    settle(row.watch_id, "cancelled", { observedAt: null, now, detail: foreign ? `Cancelled by session concierge:${sessionId}.` : "You cancelled it." });
+    if (foreign) log("info", "watch_cancelled_by_other_session", { watch_id: row.watch_id, cancelling_session_id: sessionId, owning_session_id: row.session_id });
+  }
   wakeWatchWorker();
   return watchView(db.query("SELECT * FROM watches WHERE watch_id=?").get(row.watch_id) as WatchRow);
 }

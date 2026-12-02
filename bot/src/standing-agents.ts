@@ -8,6 +8,7 @@ import {sessionAddress} from './session-address';
 import {REPAIR_AGENT_TITLE} from './repair-notices';
 import {assertInboxMove,currentInboxHolder,holdsInbox,INBOX_PIN_REFUSAL,inboxMoveHumanInput} from './inbox-session-pin';
 import {recordSessionEvent} from './session-inputs';
+import {moveRoleFileWatches} from './watches';
 
 /** One folder owns each continuing job. Paths are relative to this machine's workspace root. */
 export const STANDING_AGENTS = [
@@ -99,9 +100,12 @@ export function bindStandingAgentSession(workspaceRoot:string,role:string,sessio
       takeInboxRouterRole(session.id,formerSession?sessionMetadata(formerSession):null,sourceInputId);
       return {former:formerSession};
     }
+    const formerIds=(db.query(`SELECT id FROM sessions WHERE id<>? AND json_extract(native_metadata_json,'$.standingRole')=?`)
+      .all(session.id,agent.role) as {id:number}[]).map(row=>row.id);
     db.query(`UPDATE sessions SET native_metadata_json=json_remove(native_metadata_json,'$.standingRole')
       WHERE id<>? AND json_extract(native_metadata_json,'$.standingRole')=?`).run(session.id,agent.role);
     updateSessionMetadata(session.id,{standingRole:agent.role});
+    moveRoleFileWatches(formerIds,session.id,agent.role);
     return {former:null};
   })();
 }
