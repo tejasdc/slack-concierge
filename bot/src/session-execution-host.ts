@@ -1,6 +1,7 @@
 import {clearSignInRefusals} from './signin-hold';
 import {onCodexHistoryChanged} from './codex-session-observer';
 import {claudeAccountFolders} from './account-home-resolver';
+import {usableClaudeToken} from './claude-token-login';
 import {boundLabInvocation,labInvocationBindingMatches} from './lab-conversations';
 import {API_CREDITS_ACCOUNT} from './claude-api-route';
 import { codexAppServerReady, codexRelayRunner, ownerCodexAppServerClient, waitForCodexAppServerOrDrain } from "./codex-app-server-client";
@@ -922,6 +923,15 @@ export class SessionExecutionHost {
         return {status:'failed',detail:'One-year Claude sign-ins are issued on the server only.'};
       // Named for the account's own row, so Accounts shows the link and code box there.
       return this.startRunnerSignIn(key,`runner-${createHash('sha256').update(longLivedAccount).digest('hex').slice(0,16)}`,longLivedAccount);
+    }
+    // A kept server Claude account with no one-year sign-in gets one when he presses sign-in on its
+    // row: the interactive login it would otherwise renew reaches a hard limit Claude cannot renew,
+    // which held every Claude session for five hours on 2026-12-02. One approval, then a year.
+    if(key==='claude-code'&&this.runnerAuthTarget(key)&&profileId){
+      const label=this.claudeProfile(profileId)?.label??null;
+      const homes=label?claudeAccountFolders(label):[];
+      if(label&&homes.length===1&&!usableClaudeToken(homes[0]!))
+        return this.startRunnerSignIn(key,profileId,label);
     }
     if(this.runnerAuthTarget(key))return this.startRunnerSignIn(key,profileId);
     if(key==='codex'){
