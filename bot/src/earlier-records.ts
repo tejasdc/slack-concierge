@@ -42,11 +42,12 @@ async function folderRecords<T>(dir:string,cache:Cached<T>|null,parse:(body:stri
   const times=await Promise.all(names.map(name=>stat(join(dir,name)).then(info=>info.mtimeMs,()=>0)));
   const key=`${names.length}:${Math.max(...times)}`;
   if(cache?.key===key)return cache;
-  const items:T[]=[];
-  for(const name of names){
-    const item=parse(await readFile(join(dir,name),'utf8').catch(()=>''));
-    if(item)items.push(item);
-  }
+  // All files at once, like the times above. Read one per turn of the owner's loop, each of the
+  // ~1,500 files waited behind whatever else the loop was doing: the first requirements read after a
+  // restart took 13.6 s beside the Inbox thread index refill and was counted as a slow owner request
+  // (docs/incidents/2026-12-02-requirements-read-crawled-beside-index-refill.md).
+  const bodies=await Promise.all(names.map(name=>readFile(join(dir,name),'utf8').catch(()=>'')));
+  const items=bodies.flatMap(body=>{const item=parse(body);return item?[item]:[];});
   return {key,items};
 }
 
