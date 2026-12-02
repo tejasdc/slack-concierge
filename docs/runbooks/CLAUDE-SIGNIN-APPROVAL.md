@@ -72,7 +72,7 @@ and no pending sign-in before replying. Close only the tabs opened for this work
 
 ## One-year sign-in
 
-For a server Claude account that has a home and no usable one-year token, the renewal request asks for the long-lived kind. Start it for the named account:
+Pressing sign-in on a kept server Claude account's row in **Provider Accounts → This server** starts the one-year kind whenever that account has exactly one home and no usable one-year token, so Tejas needs no command. For such an account the renewal request also asks for the long-lived kind. An agent starts it for the named account with:
 
 ```sh
 ssh remote-box /root/.local/bin/router-actions.sh accounts long-lived-signin --account <email>   # from the Mac
