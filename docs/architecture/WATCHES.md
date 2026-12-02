@@ -244,6 +244,7 @@ lists as that role's armed watches) has exactly one live watch series, held by t
   lineage still takes the series over as before.
 - `sessions agents bind` moves the former holder's live file watches to the new holder
   (`watch_moved_with_role`), keeping one series per file.
+- Only renewing watches count: a role's wake is its renewing watch. One-shot watches on any path stay allowed, and a role session's one-shot watch cancels no one. Cancelling and refusal apply to renewing registrations only.
 - The deployment `current` link is never role-owned; many sessions watch it (`--required-commit`).
 - `sessions watch cancel` accepts any session's watch and logs `watch_cancelled_by_other_session`
   with the cancelling and owning sessions. `watch list` stays owner-only.

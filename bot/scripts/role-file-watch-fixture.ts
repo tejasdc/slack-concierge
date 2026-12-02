@@ -17,7 +17,7 @@ const [{db},{createNativeSession,updateSessionMetadata},{registerWatch,cancelWat
 const make=(title:string)=>createNativeSession('codex',{title,summary:undefined,purpose:'develop',origin:'native'});
 const due=join(scratch,'thread-reader-due.json');writeFileSync(due,'[]');
 let n=0;
-const file=(session:{id:number},path:string)=>registerWatch({kind:'file',sessionId:session.id,originInputId:`in-${session.id}`,originRunId:'run',actionId:`a${++n}`,until:'24h',path,renew:true});
+const file=(session:{id:number},path:string,renew=true)=>registerWatch({kind:'file',sessionId:session.id,originInputId:`in-${session.id}`,originRunId:'run',actionId:`a${++n}`,until:'24h',path,renew:renew||undefined});
 const live=(path:string)=>db.query(`SELECT session_id FROM watches WHERE kind='file' AND state IN ('accepted','observing') AND json_extract(condition_json,'$.path')=? ORDER BY session_id`).all(path).map((row:any)=>row.session_id);
 
 const old=make('Thread reader (no role)'),holder=make('Thread reader role'),outsider=make('Outsider'),next=make('New role holder');
@@ -33,13 +33,22 @@ await assert.rejects(file(outsider,due),(e:any)=>e.message===`This file is threa
 assert.deepEqual(live(due),[holder.id]);
 // The release link has no role owner: many sessions watch it.
 await file(holder,release).catch(()=>{});await file(outsider,release).catch(error=>{assert.ok(!/work, watched by/.test(error.message),'release link is never refused as a role file');});
+// One-shot watches are never role-owned: a non-role one-shot on the role's file is allowed, and a role
+// session's one-shot on a shared path cancels nobody.
+const shared=join(scratch,'shared-current');writeFileSync(shared,'x');
+await file(outsider,due,false);
+await file(outsider,shared,false);await file(old,shared,true);
+await file(holder,shared,false);
+assert.deepEqual(live(shared),[old.id,outsider.id,holder.id].sort((a,b)=>a-b),'a role one-shot watch cancels no one');
+assert.deepEqual(live(due).includes(holder.id),true);
+await assert.rejects(file(outsider,due,true),/work, watched by/);
 // Re-binding the role moves the live series, so the former holder stops waking.
 updateSessionMetadata(next.id,{standingRole:'thread-reader'});
 moveRoleFileWatches([holder.id],next.id,'thread-reader');
-assert.deepEqual(live(due),[next.id]);
+assert.deepEqual(live(due).filter(id=>id!==outsider.id),[next.id]);
 // Any session may cancel any watch; list stays owner-only.
 const target=(db.query("SELECT watch_id FROM watches WHERE session_id=? AND kind='file' AND json_extract(condition_json,'$.path')=?").get(next.id,due) as any).watch_id;
 assert.equal(listWatches(outsider.id).some(w=>w.id===target),false);
 assert.equal(cancelWatch(outsider.id,target).state,'cancelled');
-assert.deepEqual(live(due),[]);
+assert.deepEqual(live(due),[outsider.id]);
 console.log('role-file-watch-fixture ok');
