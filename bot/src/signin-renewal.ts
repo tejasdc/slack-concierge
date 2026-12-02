@@ -1,6 +1,7 @@
 import { db } from "./state-database";
 import { log } from "./log";
 import { ensureTable, recordRepairNotice } from "./repair-notices";
+import { signInWorkerActionId } from "./signin-hold-view";
 
 /**
  * An account whose sign-in on this server has expired, Claude or Codex, is renewed by the Mac's
@@ -192,9 +193,7 @@ export function signInRenewalOf(notice: { key: string; kind: string }): { provid
   const rest = notice.key.slice(PREFIX[provider].length), end = rest.lastIndexOf(":");
   return end > 0 ? { provider, account: rest.slice(0, end) } : null;
 }
-export function signInWorkerActionId(key: string): string {
-  return key.replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 100);
-}
+export { signInWorkerActionId };
 
 /**
  * Records that `account`'s sign-in here was refused, once per episode: while an earlier renewal for
@@ -233,6 +232,18 @@ export function needSignInRenewal(provider: RenewableProvider, account: string |
     return false;
   }
 }
+/**
+ * Why no renewal can start for this account for hours, or null when one is underway or may start.
+ * A renewal already waiting or with the Mac is not a block; a failed one, a repeated Mac obstacle
+ * and a spent week are, and then only he can move it (signin-hold-watch.ts tells him once).
+ */
+export function signInRenewalBlocked(provider: RenewableProvider, account: string): string | null {
+  ensureTable(db);
+  const { hold } = workerHold(signInWorkerActionId(`${PREFIX[provider]}${account}:`));
+  if (hold && ["account_failed", "mac_obstacle_repeated", "mac_obstacle_retried"].includes(hold)) return hold;
+  return spentUntil(provider, account) !== null ? "week_spent" : null;
+}
+
 /** The Claude entry point every existing caller uses. */
 export function needClaudeSignInRenewal(account: string | null, why: string): boolean {
   return needSignInRenewal("claude-code", account, why);

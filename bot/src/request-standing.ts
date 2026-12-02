@@ -2,6 +2,7 @@ import type {Database} from 'bun:sqlite';
 import {codexAdmissionHoldFact} from './codex-admission-holds';
 import {holdIsStartPace} from './start-pace';
 import {snoozeReason} from './snooze';
+import {signInHoldView} from './signin-hold-view';
 import {workingThrough,type CurrentWorker} from './topic-current-workers';
 import {latestWorkerProgress} from './worker-progress';
 
@@ -70,6 +71,13 @@ function heldWords(turn:{dispatch_hold:string|null;dispatch_failure_class:string
  return null;
 }
 
+/** The sign-in hold in the receipt's words; its start travels as `since`, like every time here. */
+function signInWords(source:Database,sessionId:number,nowMs:number):{words:string;since:string}|null{
+ const session=source.query('SELECT provider_id FROM sessions WHERE id=?').get(sessionId) as {provider_id:string}|null;
+ const hold=signInHoldView(source,sessionId,session?.provider_id??null,nowMs);
+ return hold?{words:`Claude sign-in required for ${hold.account??'the Claude account'}. The request is saved and starts automatically after sign-in. ${hold.next}`,since:hold.since}:null;
+}
+
 /** A Codex-wide admission hold retained in the ledger (account switch, update or repair) holding this session's next turn. */
 function codexAdmissionWords(source:Database,sessionId:number):{words:string;untilMs:number|null}|null{
  const session=source.query('SELECT provider_id,native_metadata_json FROM sessions WHERE id=?').get(sessionId) as {provider_id:string;native_metadata_json:string}|null;
@@ -130,6 +138,8 @@ export function requestStanding(source:Database,requestId:string,nowMs:number):R
   const running=!!source.query("SELECT 1 FROM turns WHERE session_id=? AND status IN ('running','delivering')").get(local.target_session_id);
   if(!running){
    const queued=source.query("SELECT dispatch_hold,dispatch_failure_class,dispatch_next_attempt_ms,saved_kind,saved_fire_at_ms FROM turns WHERE session_id=? AND status='queued' ORDER BY id LIMIT 1").get(local.target_session_id) as any;
+   const signIn=queued?.dispatch_failure_class==='auth_wait'?signInWords(source,local.target_session_id,nowMs):null;
+   if(signIn)return {...base,state:'held',text:signIn.words,since:signIn.since,until:null};
    const held=queued?heldWords(queued)??codexAdmissionWords(source,local.target_session_id):null;
    if(held)return {...base,state:'held',text:held.words,until:held.untilMs!==null&&held.untilMs>nowMs?iso(held.untilMs):null};
   }

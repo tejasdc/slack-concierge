@@ -1,3 +1,4 @@
+import {clearSignInRefusals} from './signin-hold';
 import {onCodexHistoryChanged} from './codex-session-observer';
 import {boundLabInvocation,labInvocationBindingMatches} from './lab-conversations';
 import {API_CREDITS_ACCOUNT} from './claude-api-route';
@@ -1075,6 +1076,7 @@ export class SessionExecutionHost {
       &&includedAllowanceWindows(key,reading).every(window=>window.usedPercent<100);
     if(hasRoom)releaseUsageHeldWork(key);
     // The account just proved it answers, so work held for a sign-in may go to it now.
+    if(key==='claude-code')clearSignInRefusals(profile.label);
     if(releaseAuthHeldWork(key))log('info','provider_auth_hold_released',{provider:key,released_by:'owner_switch'});
     // Read usage again now: the page's account line comes from the last reading, and after a reset or a
     // switch that reading is stale. On 2026-10-10 it still said chann.app was at its limit minutes after his reset.

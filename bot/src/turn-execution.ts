@@ -7,6 +7,7 @@ import {AUTOMATIC_PROVIDER_ALIASES,resolveProviderAlias} from './aliases';
 import {budgetBriefWithProviderRoom,chooseProviderForNewWork,newWorkCapacity,capacityCanStart} from './provider-start-choice';
 import {clearModelCapacityRefusal,modelCapacityRefused,rememberModelCapacityRefusal} from './provider-model-capacity';
 import {needClaudeSignInRenewal,needSignInRenewal} from './signin-renewal';
+import {settleSignInSuccess,signInDrillFor} from './signin-hold';
 import {chooseClaudeDispatch,claudeAccountWithRoomBesides,claudeDispatchWithRoomBesides,claudeEveryAccountClearsAt,markClaudeHomeRefused,markClaudeHomeVerified} from './provider-account-dispatch';
 import {providerAccountUsage,type ProviderUsage} from './provider-account-usage';
 import {warmClaudeAccount} from './prompt-cache-lifetime';
@@ -42,6 +43,7 @@ import { noticeCodexResumeWait } from "./codex-resume-health";
 import {
   CLAUDE_CONVERSATION_REFUSAL,
   isClaudeConversationRefusal,
+  isDefinitiveSignInFailure,
   isGoogleQuotaRefusal,
   isRefreshableAuthFailure,
   providerRefusalContinuationReason,
@@ -557,6 +559,7 @@ export async function executeAgentTurn(input: TurnExecutionInput): Promise<TurnE
   };
 
   let runningClaudeAccount:string|null=null;
+  const attemptStartedAtMs=Date.now();
   let runningClaudeModel:string|null=null;
   let runningCodexAccount:string|null=null;
   let runningCodexRunner:string|null=null;
@@ -725,6 +728,10 @@ export async function executeAgentTurn(input: TurnExecutionInput): Promise<TurnE
     // An API-route session spends the Console credit, never a subscription account: no account choice,
     // no allowance reading, no move to another account (claude-api-route.ts).
     claudeApiRoute=input.providerId==='claude-code'&&sessionMetadata(getSessionById(input.session.id)??input.session).claudeRoute==='api-credits';
+    // A running sign-in drill takes the same path a real lapse does, from the account choice on.
+    const drill=input.providerId==='claude-code'&&!input.adopted&&!claudeApiRoute?signInDrillFor(input.session.id):null;
+    if(drill)throw new ProviderDispatchError({failureClass:'parked_access',terminalConfirmed:true,signInRequired:{account:null,drill:drill.id},
+      message:'Not logged in: a sign-in drill is treating every Claude account as signed out for this session. No credential was touched.'});
     if(!claudeApiRoute&&remoteClaudeRunner&&!input.adopted&&providerAccountUsage('claude-code')?.sourceRunner!==remoteClaudeRunner){
       throw new ProviderDispatchError({failureClass:'retryable',terminalConfirmed:false,
         accountReadingWait:true,
@@ -777,6 +784,8 @@ export async function executeAgentTurn(input: TurnExecutionInput): Promise<TurnE
         if (claudeChoice.home) markClaudeHomeRefused(claudeChoice.home, true);
         const alt = claudeDispatchWithRoomBesides(refused, claudeLaunchModel, remoteClaudeRunner);
         if (!alt) throw new ProviderDispatchError({failureClass:'retryable',terminalConfirmed:false,
+          // No login the runner can find, and nowhere to move: that waits for a sign-in, not a retry budget.
+          ...(validation?.resolution==='missing'?{signInRequired:{account:refused}}:{}),
           message:`Runner ${remoteClaudeRunner} cannot resolve Claude account ${refused} (${validation?.resolution??'unknown'}) and no other signed-in Claude account with room is available; the turn remains held until a sign-in is restored. Tried: ${triedAccounts.join(', ')}.`});
         claudeChoice = alt;
       }
@@ -1013,8 +1022,12 @@ export async function executeAgentTurn(input: TurnExecutionInput): Promise<TurnE
     recordProviderStarted();
     // Pickup can precede a model refusal. A successful provider result proves this exact
     // held input left its allowance wait.
-    if(input.providerId==='claude-code'||input.providerId==='codex'||input.providerId==='antigravity')
+    if(input.providerId==='claude-code'||input.providerId==='codex'||input.providerId==='antigravity'){
       resolveUsageHoldNoticesForSettledTurn(input.providerId,input.turnId);
+      // Only a run this attempt authenticated proves sign-in; an API-credit key is not a sign-in.
+      if(!input.adopted&&!claudeApiRoute)settleSignInSuccess({provider:input.providerId,turnId:input.turnId,sessionId:input.session.id,
+        account:input.providerId==='claude-code'?runningClaudeAccount:null,attemptStartedAtMs});
+    }
     markClaudeHomeVerified(runningClaudeHome);
     recordTurnProviderTurnId(input.turnId, result.providerTurnId);
     recordProviderSession(input, result.sessionUUID, claudeApiRoute);
@@ -1529,17 +1542,20 @@ export async function executeAgentTurn(input: TurnExecutionInput): Promise<TurnE
           provider:input.providerId,model:capacityModel});
         return {status:'retry_queued',turnId:input.turnId};
       }
-      if(!claudeConversationRefused&&isRefreshableAuthFailure(message)){
+      const signInRequired=structuredFailure?.signInRequired??null;
+      const signInRefused=!claudeConversationRefused&&(!!signInRequired||isRefreshableAuthFailure(message));
+      const refusedSignInAccount=input.providerId!=='claude-code'?null:signInRequired?signInRequired.account:runningClaudeAccount;
+      // A drill pretends: it must not touch a home's record or start a real sign-in in his browser.
+      if(signInRefused&&!signInRequired?.drill){
         markClaudeHomeRefused(runningClaudeHome);
         // A runner account has no owner-local home; its exact saved label still names the
         // sign-in that the Mac browser agent must renew.
-        if(runningClaudeHome||input.providerId==='claude-code'&&input.providerEnvironment?.CONCIERGE_PROVIDER_RUNNER)
-          {if(!claudeApiRoute)needClaudeSignInRenewal(runningClaudeAccount,'a turn was refused');}
+        if(input.providerId==='claude-code'&&!claudeApiRoute&&(runningClaudeHome||signInRequired||input.providerEnvironment?.CONCIERGE_PROVIDER_RUNNER))
+          needClaudeSignInRenewal(refusedSignInAccount,'a turn was refused');
         if(input.providerId==='codex')needSignInRenewal('codex',runningCodexAccount??currentAccount('codex')?.label??null,'a turn was refused');
       }
       // The API-credit route has no sign-in to renew: a key refusal ends the turn (apiRouteFailure).
-      const authWait = replaySafe && !claudeConversationRefused && input.providerId !== 'chatgpt' && !claudeApiRoute
-        && isRefreshableAuthFailure(message)
+      const authWait = replaySafe && signInRefused && input.providerId !== 'chatgpt' && !claudeApiRoute
         && !structuredFailure?.assistantOutput
         && (!dispatchBoundary.admissionIntended || structuredFailure?.terminalConfirmed === true);
       // NOT_SENT means a transient pre-Send wait or owner restart; the same run can stay
@@ -1689,7 +1705,8 @@ export async function executeAgentTurn(input: TurnExecutionInput): Promise<TurnE
       }
       if (authWait && (input.providerId === 'codex' || input.providerId === 'claude-code' || input.providerId === 'antigravity')) noticeAuthHold({provider: input.providerId,
         model: input.model ?? null, turnId: input.turnId,
-        account: input.providerId==='claude-code'?runningClaudeAccount:null}, recordSessionEvent);
+        account: refusedSignInAccount, drill: signInRequired?.drill,
+        definitive: !!signInRequired || isDefinitiveSignInFailure(message), zeroWork: true}, recordSessionEvent);
       log(retryable ? "warn" : "error", retryable ? "provider_turn_retry_queued" : "provider_turn_parked", {
         ...errorFields(error),
         turn_id: input.turnId,

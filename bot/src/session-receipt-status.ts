@@ -3,6 +3,7 @@ import { isModelCapacityRefusal } from "./model-capacity-refusal";
 import { holdIsStartPace, startPaceStatus } from "./start-pace";
 import { snoozeReason } from "./snooze";
 import { CLAUDE_CONVERSATION_REFUSAL, isClaudeConversationRefusal } from "./provider-failures";
+import { signInHoldSentence, type SessionSignInHold } from "./signin-hold-view";
 /** One explanation policy for the live owner and the read-only presentation worker.
  * All changing facts are supplied by the caller; this module never opens the ledger. */
 export type InputStatusDetail={code:string;message:string;clearsAt:string|null;automaticRetry:boolean};
@@ -22,6 +23,8 @@ export type StatusContext={
   /** The oldest durable Codex admission hold this session's queued turn waits behind. */
   codexAdmissionHold?:(outside:boolean)=>{kind:string;holder:string;sinceMs:number;clearsAtMs:number|null}|null;
   focusHold:(sessionId:number)=>number|null;
+  /** The session's Claude sign-in hold: since when, which account and what happens next. */
+  signInHold?:(sessionId:number)=>SessionSignInHold|null;
   olderBlockingTurn:(sessionId:number,turnId:number)=>BlockingTurnFact;
   dependencyPending:(turnId:number)=>boolean;
   now:()=>number;
@@ -145,7 +148,11 @@ export function receiptStatusFromFacts(input:StatusInput,observed:{turn:StatusTu
       :chatGpt?`ChatGPT did not take it yet: ${chatGpt} ${waitingWork} is kept and goes again ${again}; nothing is needed from you.`
       :`${product} is not answering right now. ${waitingWork} is kept and goes again ${again}; nothing is needed from you.`,clearsAt:next,automaticRetry:true};
   }
-  if(turn.dispatch_failure_class==='auth_wait')return {code:'PROVIDER_AUTH_HELD',message:`This account could not sign in. ${waitingWork} is kept and will start automatically after this machine can use its credentials again.`,clearsAt:null,automaticRetry:true};
+  if(turn.dispatch_failure_class==='auth_wait'){
+    const hold=context.signInHold?.(input.session_id)??null;
+    return {code:'PROVIDER_AUTH_HELD',message:hold?signInHoldSentence(hold,waitingWork)
+      :`This account could not sign in. ${waitingWork} is kept and will start automatically after this machine can use its credentials again.`,clearsAt:null,automaticRetry:true};
+  }
   if(turn.dispatch_failure_class==='usage_wait')return {code:'PROVIDER_USAGE_HELD',message:context.session(input.session_id).providerId==='claude-code'
     ? `This work is waiting for Claude allowance. ${waitingWork} is kept and will run when an account can take it.`
     : 'The agent stopped partway because every account ran out of usage. It picks up where it left off by itself as soon as an account has room; what it already did is kept.',clearsAt:null,automaticRetry:true};
@@ -168,6 +175,10 @@ export function receiptStatusFromFacts(input:StatusInput,observed:{turn:StatusTu
   }
   if(session.status==='archived'||session.suspended)return {code:'SESSION_PAUSED',message:'This session is paused or archived. This input remains queued.',clearsAt:null,automaticRetry:false};
   const older=context.olderBlockingTurn(input.session_id,turn.id);
+  if(older?.status==='queued'&&older.dispatch_failure_class==='auth_wait'){
+    const hold=context.signInHold?.(input.session_id)??null;
+    if(hold)return {code:'PROVIDER_AUTH_HELD',message:signInHoldSentence(hold,waitingWork),clearsAt:null,automaticRetry:true};
+  }
   if(older?.status==='parked')return {code:'EARLIER_INPUT_PARKED',message:'An earlier input is parked and must be reconciled before this queued input can run.',clearsAt:null,automaticRetry:false};
   if(context.dependencyPending(turn.id))return {code:'WAITING_FOR_DEPENDENCY',message:'This input is waiting for an earlier required outcome.',clearsAt:null,automaticRetry:true};
   if(session.outside&&context.otherLiveTurn(input.session_id,turn.id))return {

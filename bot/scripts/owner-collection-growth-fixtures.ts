@@ -3,6 +3,7 @@ import {strict as assert} from 'node:assert';
 import {Database} from 'bun:sqlite';
 import {savedMessagePage,savedWorkListPage} from '../src/owner-collection-pages';
 import {inboxQueuePage} from '../src/inbox-queue';
+import {SIGNIN_HOLD_SCHEMA} from '../src/signin-hold-view';
 import {inboxCapturesPage} from '../src/inbox-captures-page';
 import {observedDatabase,observeStorageOperation,withStorageReadBudget,type StorageWork} from '../src/storage-observation';
 import {PRESENTATION_READERS} from '../src/presentation-reader-contracts';
@@ -10,6 +11,7 @@ import {standingAgentView} from '../src/standing-agent-view';
 
 function source(count:number){
  const db=observedDatabase(new Database(':memory:'));
+ db.exec(SIGNIN_HOLD_SCHEMA);
  db.exec(`CREATE TABLE session_saved_messages(session_id INTEGER,message_id TEXT,excerpt TEXT,created_at TEXT,PRIMARY KEY(session_id,message_id));
   CREATE TABLE session_followed_messages(session_id INTEGER,message_id TEXT,excerpt TEXT,created_at TEXT,PRIMARY KEY(session_id,message_id));
   CREATE TABLE sessions(id INTEGER PRIMARY KEY,binding_generation INTEGER,provider_id TEXT,native_metadata_json TEXT,
@@ -20,7 +22,7 @@ function source(count:number){
     accepted_input_id TEXT,queue_priority INTEGER NOT NULL DEFAULT 0,saved_at_ms INTEGER NOT NULL DEFAULT 1,
     saved_expires_at_ms INTEGER,saved_account TEXT,saved_window TEXT,saved_repeat_ms INTEGER,saved_sequence INTEGER,
     saved_daily_time TEXT,saved_time_zone TEXT,
-    dispatch_failure_class TEXT,dispatch_next_attempt_ms INTEGER);
+    dispatch_failure_class TEXT,dispatch_next_attempt_ms INTEGER,dispatch_attempt INTEGER NOT NULL DEFAULT 0);
   CREATE TABLE session_communication_requests(request_id TEXT PRIMARY KEY,thread_root_input_id TEXT);
   CREATE TABLE inbox_topic_roots(root_input_id TEXT PRIMARY KEY,topic_id TEXT);
   CREATE TABLE session_inputs(id TEXT PRIMARY KEY,origin TEXT,kind TEXT,steering_id INTEGER,receipt_json TEXT,payload_json TEXT,created_at TEXT);

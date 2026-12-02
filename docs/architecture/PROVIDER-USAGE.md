@@ -220,8 +220,49 @@ An authentication refusal is held without a guessed reset time when the provider
 the turn ended, and the adapter observed no assistant content or tool use. The existing
 dispatch safety checks still exclude unsafe steering, artifact activity and ambiguous
 admission. The input remains queued at the head of its own session with its original
-identity; later inputs cannot pass it. Its receipt says the account cannot sign in and
-will resume automatically.
+identity; later inputs cannot pass it. A Claude hold says since when sign-in is required,
+for which account, that the message is saved, and what happens next (below). "This login
+reached its time limit and cannot be renewed" and "Not logged in" are definitive; so is a
+runner finding no login for the chosen account with no other account to move to, which
+waits for a sign-in instead of spending the retry budget.
+
+**One episode per outage, from the first refusal to the first real turn** (Dec 2 2026: both
+server logins reached their time limit at 9:00, every Claude session including the repair
+agent was held until 2:15 PM while Codex had room, and held sessions said only "waiting").
+`signin-hold.ts` owns the ledger: the episode, each held turn (with proof that the refused
+attempt did no work), accounts refused since their last proof, and the drill.
+`signin-hold-view.ts` derives the hold without a model or the mutable ledger.
+`signin-hold-watch.ts` runs every ten seconds, and at once after a refusal or a renewal's
+delivery, which is also when pending renewals are handed over.
+
+- **Every held session says why.** The session view and prepared cards carry
+  `hold: {kind:'signin', provider:'claude-code', account, since, sinceLocal, saved:true, next}`
+  or null. `next` is "Concierge is renewing it automatically through your Mac." while a
+  renewal is with the Mac and not overdue, otherwise "Sign in to <account> on This server in
+  thnkr.ing Accounts." Receipts (`PROVIDER_AUTH_HELD`), request standing (its start time in
+  `since`) and the Inbox waiting queue use the same words. A card is rewritten when its hold
+  starts, ends or changes its next step.
+- **Standing roles leave Claude.** A role other than the pinned Inbox with waiting work moves
+  to a provider with room, through the ordinary handoff, when no Claude account can take work
+  and sign-in is why (account authority verdicts plus accounts refused since their last
+  proof), at once for a definitive refusal and after 30 seconds otherwise. An account that is
+  merely busy or unread keeps the role where it is. The role then stays there; only the
+  allowance rule moves it again. A held turn is movable when the refusal provably did no work,
+  even though Claude acknowledges a prompt before refusing an expired login. A renewal answer
+  from the Mac follows the role to its current holder.
+- **One notice, only when automatic sign-in cannot fix it.** A renewal queued for a sleeping
+  Mac, overdue, failed or blocked, or a hold older than five minutes, records one
+  `provider_outage` event with the account to sign in to and the number of held messages.
+  thnkr.ing shows it in its single Claude hold slot. It is said again only if the account he
+  must sign in to changes.
+- **Restored only by a real turn.** A release lets work try again and records nothing.
+  `provider_outage_resolved` is recorded when a provider turn that started during the episode
+  finishes successfully (never an adopted run or an API-credit turn), with how many held
+  inputs have started and how many are still held. While other work still waits for a
+  sign-in, only a turn on the account the episode names closes it.
+
+`router-actions.sh sessions drill claude-signin-outage` rehearses all of this for at most 30
+minutes ([router actions](../runbooks/ROUTER-ACTIONS.md#claude-sign-in-drill)).
 
 The existing credential activation path releases these holds only after the selected
 account answers a small real request. Owner sign-in, account add and switch call
@@ -239,9 +280,8 @@ activation deferred behind running work is retried when execution changes after
 the last running Codex turn. Startup probes held work once. A three-minute check
 runs only while authentication-held work exists as a temporary fallback for
 external sign-ins. Each release records `released_by` as `owner_signin`,
-`file_event`, `keychain_event`, `turn_finished`, `startup` or `interval` in the
-structured log and in a companion resolution event for the one-time outage
-notice. An `interval` release proves a missing event path. Remove the fallback
+`file_event`, `keychain_event`, `turn_finished`, `startup`, `interval` or `home_proven` in
+the structured log. An `interval` release proves a missing event path. Remove the fallback
 only after real external sign-ins on both machines release real held work through
 events within seconds; the required browser approval and expired login cannot be
 simulated by this change. Codex activation
@@ -292,8 +332,9 @@ it cannot own this canonical role transfer.
 
 The first held input of an episode records one internal `provider_hold_observed` event with an
 `auth` payload: account, machine and number of held inputs. It does not itself push a
-notification. The sign-in renewal path asks Tejas only when the Mac browser agent cannot
-restore the login without him. This does not replay turns that reached
+notification; the episode's `provider_outage` above does, and only when automatic renewal
+cannot fix it. A provider with no browser renewal (Antigravity, a single-home Claude) records
+`provider_outage` at once. This does not replay turns that reached
 assistant output or tools. The September 23 expired-sign-in incident left six Inbox
 inputs terminal despite Claude only writing their input to its transcript; those six
 are handled separately by the Inbox and are not migrated or replayed by this change.
