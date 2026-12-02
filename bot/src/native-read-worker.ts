@@ -287,9 +287,18 @@ const server=Bun.serve({unix:socket,idleTimeout:0,async fetch(request){
   // nightly review found its p95 over 300 ms twice running and nothing here could name the wait.
   const account=route.source==='account';
   const slowAccount=account&&durationMs>=300;
+  // A refusal names its own code and reason: on 2026-12-02 ninety-eight history reads answered
+  // 503 for one conversation and nothing here said why (an unresolved account home).
+  let refusal:{error_code?:string;error?:string}={};
+  if(response.status>=400){
+    try{const body=await response.clone().json() as any;
+      refusal={...(typeof body?.error?.code==='string'?{error_code:body.error.code.slice(0,100)}:{}),
+        ...(typeof body?.error?.message==='string'?{error:body.error.message.slice(0,300)}:{})};}
+    catch{/* A refusal without a JSON body is logged by status alone. */}
+  }
   if(response.status>=400||durationMs>=2000||history||account||everyRead||requests.completed%100===0)
     log(response.status>=400||durationMs>=2000||slowHistory||slowAccount||slowEveryRead?'warn':'info','native_read_request_completed',{
-      admission_id:admissionId,route:route.pattern,status:response.status,duration_ms:durationMs,...(work??{}),
+      admission_id:admissionId,route:route.pattern,status:response.status,...refusal,duration_ms:durationMs,...(work??{}),
       ...(account?accountPhases:{}),
       ...(everyRead?{bytes:Number(response.headers.get('content-length'))||null}:{}),
       // Where a history read's time went: the history worker's phases, the round trip to it,

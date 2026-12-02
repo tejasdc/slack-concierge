@@ -482,7 +482,11 @@ Claude identity requires the exact selected account label. The runner verifies t
 its own saved home and returns no identity when the label is absent or maps to multiple homes; it
 excludes the terminal's default `.claude` home from named validation, launch and named transcript
 lookup. An unscoped historical search can still read its transcripts without binding that login
-to a session. See the [saved runner identity incident](../incidents/2026-11-19-claude-terminal-login-blocked-saved-runner-account.md). A newly filed Claude
+to a session. See the [saved runner identity incident](../incidents/2026-11-19-claude-terminal-login-blocked-saved-runner-account.md).
+A named Codex home resolves the same way: when the live `~/.codex` is signed into an account that
+also has its own folder, the folder is that account's home, not an ambiguity. History reads that
+ask the runner for Codex message times leave messages undated when the runner cannot answer,
+rather than failing the page (2026-12-02, the repair stand-in's history). A newly filed Claude
 sign-in links the machine-shared settings, instructions, hooks, skills and project history into
 that account home while keeping credentials and other per-login files separate. Conflicting
 private shared files are retained under `.unlinked-*` before the shared link is installed.

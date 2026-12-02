@@ -186,6 +186,21 @@ export function codexHistoryMessages(value: unknown, turnId: string, sessionUuid
     detailKey: encode({ sessionUuid, turnId, id: item.id }) }];
 }
 
+/**
+ * Message times from the runner that holds the conversation, or none. Times only date the
+ * messages the App Server already listed, so a runner that cannot supply them leaves those
+ * messages undated instead of failing the whole page: on 2026-12-02 the repair stand-in's
+ * history answered 503 on every open because its account's home could not be resolved for
+ * this one lookup, while every message itself was readable.
+ */
+async function runnerCodexTimestampsOrNone(runner:string,account:string,thread:string,identities:readonly {turnId:string;itemId:string}[]){
+  try{return await readRunnerCodexTimestamps(runner,account,thread,identities);}
+  catch(error){
+    log("warn","codex_history_timestamps_unavailable",{runner,thread,...errorFields(error)});
+    return new Map<string,string|null>();
+  }
+}
+
 export async function readCodexHistory(input: ProviderHistoryInput,
   request: CodexHistoryRequest = codexRequest()): Promise<ProviderHistoryPage> {
   validatePageInput(input);
@@ -205,7 +220,7 @@ export async function readCodexHistory(input: ProviderHistoryInput,
     messages.push(...codexHistoryMessages(entry.item, entry.turnId, input.sessionUuid, omissions));
   }
   const timestamps = input.runner&&input.account
-    ?await readRunnerCodexTimestamps(input.runner,input.account,input.sessionUuid,page.data.flatMap(entry=>typeof entry?.turnId==='string'&&typeof entry?.item?.id==='string'?[{turnId:entry.turnId,itemId:entry.item.id}]:[]))
+    ?await runnerCodexTimestampsOrNone(input.runner,input.account,input.sessionUuid,page.data.flatMap(entry=>typeof entry?.turnId==='string'&&typeof entry?.item?.id==='string'?[{turnId:entry.turnId,itemId:entry.item.id}]:[]))
     :await codexTranscriptTimestamps(input.sessionUuid, request);
   for (const message of messages) {
     const timestamp = timestamps.get(JSON.stringify([message.turnId,message.id]));
@@ -373,7 +388,7 @@ export async function readCodexHistoryWindow(input:{sessionUuid:string;want?:{di
     const identities=pages.flatMap(page=>page.data.flatMap(entry=>typeof entry?.turnId==='string'&&typeof entry?.item?.id==='string'?[{turnId:entry.turnId,itemId:entry.item.id}]:[]));
     const read=input.runner&&input.account?null:await codexTranscriptTimestampsAfter(thread,request,resumable);
     const timestamps=input.runner&&input.account
-      ?await readRunnerCodexTimestamps(input.runner,input.account,thread,identities)
+      ?await runnerCodexTimestampsOrNone(input.runner,input.account,thread,identities)
       :read?.timestamps??new Map<string,string|null>();
     noteDetail('timestamps_from',input.runner&&input.account?'runner':'local');
     lap('timestamps_ms');

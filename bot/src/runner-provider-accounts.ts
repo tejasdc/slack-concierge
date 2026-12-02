@@ -701,10 +701,12 @@ export function runnerAccountHome(key: AccountProvider, accountLabel: string): s
   if (!accountLabel.trim()) return null;
   // The API-credit route's own folder: its transcripts are read and forked from there (claude-api-route.ts).
   if (key === "claude-code" && accountLabel === API_CREDITS_ACCOUNT) return existsSync(apiCreditsConfigDir()) ? apiCreditsConfigDir() : null;
-  if (key === "claude-code") {
-    const matches = namedRunnerAccountHomes(key, accountLabel);
-    return matches.length === 1 ? matches[0]!.home : null;
-  }
+  const named = namedRunnerAccountHomes(key, accountLabel);
+  if (key === "claude-code") return named.length === 1 ? named[0]!.home : null;
+  // The resolver already settles a live root signed into the same account as a per-account
+  // folder: the folder wins (see runnerAccountHomes). Scanning both here instead found two
+  // homes for tejas@chann.app on 2026-12-02 and refused every lookup for its Codex sessions.
+  if (named.length === 1) return named[0]!.home;
   const root = liveRoot(key);
   const matches: string[] = [];
   if (codexAccount(root)?.label === accountLabel) matches.push(root);
