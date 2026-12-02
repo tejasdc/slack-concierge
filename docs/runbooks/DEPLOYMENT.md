@@ -1770,6 +1770,15 @@ shared stack's current top, which can belong to another worktree.
   One rg through every `/proc/<pid>/cwd` ran at about 5 CPUs for 4.5 minutes on 2026-11-05
   (`docs/incidents/2026-11-05-agent-search-crawled-every-process-folder.md`).
 
+- **No agent touches a live provider sign-in.** The same command guard refuses a command or file
+  tool that moves, removes, truncates, re-permissions or writes over a live login file
+  (`.claude-accounts/<home>/.credentials.json` or `.oauth-token.json`, `~/.claude/.credentials.json`,
+  Codex `auth.json`), including one sent through `ssh` from the Mac; reading and copying *from* it
+  stay allowed (`bot/src/live-credential-policy.ts`). Sign-ins change only through Accounts; drills
+  use a throwaway home under `/tmp` or Concierge's sign-in outage drill. A live check renamed
+  hey@tejas.nyc's login for a minute on 2026-12-02 and really signed the server out
+  (`docs/incidents/2026-12-02-claude-signin-lapse-silenced-concierge.md`).
+
 - **Pushed history is never rewritten, and the system refuses it.** No forced push, and no
   amending or rebasing a commit that is already pushed; a pushed mistake is fixed with a new
   commit. Rebasing, amending or resetting unpushed work stays allowed. Three layers, one rule:

@@ -20,6 +20,9 @@
  * such copy wrote 52.8 GB and stalled his pages on 2026-10-10; copies go through
  * scripts/diagnostic-sqlite-snapshot.py.
  *
+ * It refuses moving, removing or overwriting a live provider sign-in file from an agent shell
+ * (bot/src/live-credential-policy.ts): a live check renamed a real Claude login on 2026-12-02.
+ *
  * It refuses a recursive search over the whole machine (bot/src/whole-machine-crawl-policy.ts):
  * one rg through every /proc/<pid>/cwd ran at about 5 CPUs for 4.5 minutes on 2026-11-05.
  *
@@ -43,6 +46,7 @@ import { liveStoreCopyRefusal } from '../src/live-store-copy-policy';
 import { macComputerUseCall, macSurfaceRefusal } from '../src/mac-surface-policy';
 import { foregroundBuildRefusal } from '../src/foreground-build-policy';
 import { wholeMachineCrawlRefusal } from '../src/whole-machine-crawl-policy';
+import { liveCredentialRefusal } from '../src/live-credential-policy';
 
 function selfMatchingWaitRefusal(command: string): string | null {
   const loop = /\b(?:until|while)\b[\s\S]*\b(?:do|sleep)\b|\bfor\b[\s\S]*\bdo\b/i.test(command);
@@ -175,6 +179,10 @@ try {
   // on 2026-11-12 a local-only amend in a Thinkering task folder was judged by the Concierge
   // checkout's pushed HEAD and refused. Refusals name the folder they judged.
   const start = [input.workdir, hook.cwd].find(dir => typeof dir === 'string' && dir) ?? process.cwd();
+  // A live provider sign-in is never moved, removed or overwritten from an agent shell (2026-12-02).
+  if (!reason) {
+    try { reason = liveCredentialRefusal(command, String(hook.tool_name ?? ''), input, start); } catch { reason = null; }
+  }
   // The machine wrapper's current-release pass already checked whole-machine crawls.
   if (!reason && process.env.CONCIERGE_CURRENT_LIVE_COPY_CHECKED !== '1') {
     try { reason = wholeMachineCrawlRefusal(command, String(hook.tool_name ?? ''), input, [input.workdir, hook.cwd].find(dir => typeof dir === 'string' && dir) ?? process.cwd()); } catch { reason = null; }
