@@ -129,6 +129,13 @@ authenticated relay also serves Codex App Server traffic and bounded machine cal
 
 ## Turns on a runner (built for Claude Code turns)
 
+Server-side Claude launches in the registered thnkr.ing checkout and its worktrees
+carry a read rule for PNGs in thnkr.ing's private real-data picture store. The
+launcher supplies the rule because Claude skips project-provided grants in
+untrusted noninteractive worktrees. It does not add a writable working directory
+or apply the grant to consultation-only sessions. Existing processes pick it up
+on a fresh launch.
+
 Legacy conversation recovery selects the most recent host that actually
 launched the run. An unclaimed execution intent is not evidence of a launched
 host and cannot replace it; see the

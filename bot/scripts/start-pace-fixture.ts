@@ -2,7 +2,7 @@
 // three at a time, in the agent's order, each held turn knows its place, a human message and the
 // Inbox router are never held, memory pressure holds starts, and an unpaced machine is untouched.
 import assert from 'node:assert/strict';
-import {mkdtempSync,rmSync} from 'node:fs';
+import {mkdirSync,mkdtempSync,realpathSync,rmSync,symlinkSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {START_PACE_TEST_AUTHORIZATION} from '../src/test-authorizations';
@@ -111,6 +111,18 @@ try{
   assert.equal(JSON.parse(withShared[withShared.indexOf('--mcp-config')+1]!).mcpServers.playwright.url,'http://127.0.0.1:8931/mcp');
   assert.ok(withShared.indexOf('--mcp-config')<withShared.indexOf('--add-dir'),'variadic flags stay before the trailing ones');
   assert.ok(!claudeCodeArgs({prompt:'x',additionalDirs:[],sessionUUID:null,interactionPolicy:'consultation-only'}).join(' ').includes('8931'),'a restricted consultation never gets the browser');
+  const pictureWorkspace=realpathSync(scratch);
+  const pictureWorker=join(pictureWorkspace,'thinkering','.wt','worker');
+  const otherProject=join(pictureWorkspace,'thinkering-other');
+  const outsideLink=join(pictureWorkspace,'thinkering','outside');
+  mkdirSync(pictureWorker,{recursive:true});
+  mkdirSync(otherProject);
+  symlinkSync(otherProject,outsideLink);
+  const launchEnv={CONCIERGE_WORKSPACE_ROOT:pictureWorkspace};
+  const workerSettings=JSON.parse(claudeAgentSettings(launchEnv,pictureWorker));
+  assert.deepEqual(workerSettings.permissions,process.platform==='linux'?{allow:['Read(//root/.local/state/thinkering/seen/*/*.png)']}:undefined);
+  assert.equal(claudeAgentSettings(launchEnv,otherProject),CLAUDE_AGENT_HOOK_SETTINGS);
+  assert.equal(claudeAgentSettings(launchEnv,outsideLink),CLAUDE_AGENT_HOOK_SETTINGS);
   console.log('start-pace-fixture: paced starts, fixed order, places, exemptions and memory gate hold.');
 }finally{
   rmSync(scratch,{recursive:true,force:true});
