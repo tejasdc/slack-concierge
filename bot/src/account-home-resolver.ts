@@ -27,6 +27,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { claudeHomeKeychainMayHoldLogin } from "./claude-keychain";
 import { log } from "./log";
 import { claudeHomeRecordedAccount, claudeRefreshToken, usableClaudeToken } from "./claude-token-login";
+import { recordClaudeHomeSignedOut } from "./provider-account-selection";
 
 export type ResolverProvider = "claude-code" | "codex";
 
@@ -191,7 +192,14 @@ function readCodexHome(home: string): RawHomeInfo | null {
   // folder name convention is `<email-with-dots-and-ats-replaced-by-dashes>[-<hash>]`;
   // we compare against the live root's parsed email.
   const liveRoot = liveRootFor("codex");
-  if ((!id || !token) && home !== liveRoot) {
+  // Trigger the heal when ANY of account_id, id_token, or refresh_token is missing.
+  // Sol review 2026-12-02: the prior condition `!id || !token` missed the "has both but
+  // no refresh_token" case — the exact shape we see when an OAuth refresh wrote the
+  // refresh token to the live root and left the per-account folder with stale access
+  // tokens only.
+  const refreshToken = credentials?.tokens?.refresh_token;
+  const credentialsIncomplete = !id || !token || typeof refreshToken !== "string" || !refreshToken;
+  if (credentialsIncomplete && home !== liveRoot) {
     const liveAuthPath = join(liveRoot, "auth.json");
     const liveCredentials = readJsonFile(liveAuthPath);
     const liveId = liveCredentials?.tokens?.account_id;
@@ -337,6 +345,18 @@ export function readClaudeHome(home: string): RawHomeInfo | null {
           });
           credentials = liveCredentials;
           refresh = liveRefresh;
+          // Sol review finding 7: heal must also clear the persistent `claude_home_signed_out`
+          // row, or the authority still refuses this home. The row is a durable "last seen
+          // signed out" marker; a successful heal is proof that this specific folder now holds
+          // a working refresh token. The signed-out verdict gets re-established on the next
+          // actual sign-in failure if one occurs.
+          try { recordClaudeHomeSignedOut(home, false); }
+          catch (markError) {
+            log("warn", "claude_account_home_signed_out_clear_failed", {
+              home, label: claimed,
+              error: markError instanceof Error ? markError.message : String(markError),
+            });
+          }
         } catch (error) {
           try { unlinkSync(tmp); } catch { /* temp absent or already removed */ }
           const err = error as NodeJS.ErrnoException;
