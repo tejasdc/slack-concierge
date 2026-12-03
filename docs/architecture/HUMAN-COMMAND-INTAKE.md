@@ -31,6 +31,10 @@ the two commits replays the same event ID; the owner refuses a conflicting dupli
 worker path wakes publication immediately after settlement. Startup and one-minute background
 reconciliation recover an interrupted publication or a terminal transition made directly at
 ingress. Neither the browser nor the owner event stream replays the command effect.
+Each confirmation is timed on the way out: `human_command_owner_settled` (delivery),
+`human_command_event_published` (record plus durability, then outbox acknowledgement) and
+`human_command_event_served` (each stream page that carried it), joined by action ID to the
+page's own `session.command-confirmation` phases.
 
 The durable event is `kind:"human_command"`, with `operationId` equal to the action ID and
 `payload.command` equal to the authenticated terminal command status read, including
