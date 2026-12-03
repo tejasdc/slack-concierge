@@ -235,6 +235,11 @@ const server=Bun.serve({unix:socket,idleTimeout:0,async fetch(request){
         {kind:url.searchParams.get('kind'),limit});}),measured=>{storage=measured;});
     const body=page.events.map(event=>`id: ${event.cursor}\nevent: session\ndata: ${JSON.stringify(event)}\n\n`).join('');
     const durationMs=Math.round(performance.now()-began);
+    // His thread actions are confirmed by this event; on 2026-12-02 the page waited 1.6-2 s for it
+    // after the owner had settled the command in ~150 ms. Each serving is timed to join that gap
+    // (about 76 commands a day, once per open stream).
+    for(const event of page.events)if(event.kind==='human_command')
+      log('info','human_command_event_served',{action_id:event.operationId,cursor:event.cursor,page_ms:durationMs});
     if(durationMs>=250)log('warn','event_stream_page_slow',{
       duration_ms:durationMs,events:page.events.length,bytes:Buffer.byteLength(body),...storage,
     });

@@ -103,8 +103,14 @@ export class HumanCommandWorker {
         const command=event.command;
         if(!command||typeof command.actionId!=='string'||command.commandIdentity?.actionId!==command.actionId
           ||!['delivered','refused','canceled'].includes(command.status))throw new Error('Invalid terminal command event.');
+        // Times the legs between settling his command and its confirmation event reaching his
+        // page (joined with human_command_event_served); the page waited up to 2 s on 2026-12-02.
+        const publishStarted=performance.now();
         await this.options.publishTerminal!(command);
+        const publishMs=Math.round(performance.now()-publishStarted);
         await this.queue('/terminal-command-events/published',{actionId:command.actionId});
+        log('info','human_command_event_published',{action_id:command.actionId,publish_ms:publishMs,
+          acknowledge_ms:Math.round(performance.now()-publishStarted)-publishMs});
       }
       if(body.events.length===0)return;
     }
