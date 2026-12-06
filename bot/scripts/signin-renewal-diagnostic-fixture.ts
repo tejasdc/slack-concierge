@@ -46,15 +46,28 @@ if (!process.argv.includes('--child')) {
             return communication.reply({request_id:requestId,text,source,action_id:'renewal-reply',final:true,workDisposition:'failed',...extra});
         } finally { Object.defineProperty(process,'platform',platform); }
     }
-    try {
-        const key='claude-signin:test@example.test:123';
+    function localRenewal(key:string) {
         recordRepairNotice(db,{key,kind:'claude_signin_expired',text:'Disposable renewal'});
-        const local=communication.externalAsk({name:'signin-renewal',address:sessionAddress(worker),action_id:signInWorkerActionId(key),
+        return communication.externalAsk({name:'signin-renewal',address:sessionAddress(worker),action_id:signInWorkerActionId(key),
             text:'Disposable renewal',requestedEffect:'work'});
+    }
+    try {
+        const {preauthFailure,sanitizePreauthError}=await import('../src/signin-renewal-diagnostic');
+        const legacyFailures=[
+            ['No task tab was created, no account was switched, and no sign-in link or code was accessed.', 'PREAUTH_BROWSER_UNAVAILABLE:'],
+            ['Journal to open today. Accounts was not accessible, no provider sign-in was started and no link or code was obtained.', 'PREAUTH_ENTRANCE_BLOCKED:'],
+        ] as const;
+        const copiedUrl='https://private.example/timeout?code=secret-value';
+        assert.equal(sanitizePreauthError(`PREAUTH_ENTRANCE_BLOCKED: ${copiedUrl}`),
+            'PREAUTH_ENTRANCE_BLOCKED: No recognized safe error detail.');
+        assert.equal(sanitizePreauthError('PREAUTH_ENTRANCE_BLOCKED: Computer Use timed out opening a tab'),
+            'PREAUTH_ENTRANCE_BLOCKED: Browser operation timed out.');
+        const local=localRenewal('claude-signin:test@example.test:123');
         const localRun=run();
-        const browserError='PREAUTH_BROWSER_UNAVAILABLE: -10005 cgWindowNotFound. The browser access host is unavailable.'
-            + '\nhttps://private.example/account?code=secret-value\nAuthorization: Bearer fake-credential\n'+'Private page contents '.repeat(400);
-        const safeBrowserError='PREAUTH_BROWSER_UNAVAILABLE: -10005 cgWindowNotFound. The browser access host is unavailable.';
+        const browserError='PREAUTH_BROWSER_UNAVAILABLE: -10005 cgWindowNotFound.'
+            + `\n${copiedUrl}\nAuthorization: Bearer fake-credential\n`+'Private page contents '.repeat(400)
+            + '\nBROWSER_EVIDENCE: connection=host-unavailable binding=unknown';
+        const safeBrowserError='PREAUTH_BROWSER_UNAVAILABLE: -10005 cgWindowNotFound.';
         await Promise.all([reply(local.request_id,browserError,localRun.source),reply(local.request_id,browserError,localRun.source)]);
         const stored=communication.externalGet('signin-renewal',local.request_id).result;
         assert.equal(stored.replyBody,safeBrowserError);
@@ -87,7 +100,7 @@ if (!process.argv.includes('--child')) {
         const peerRun=run();
         const forged={...evidence,requestId:peerId,inputId:peerRun.source.input_id,runId:peerRun.source.run_id,screenLocked:'unlocked'};
         await communication.reply({request_id:peerId,action_id:'progress',source:peerRun.source,text:'Fixture progress',final:false,evidence:[forged]});
-        const accountsError='PREAUTH_ENTRANCE_BLOCKED: Cannot read properties of undefined (reading map). Earlier quote: The browser access host is unavailable.'
+        const accountsError='PREAUTH_ENTRANCE_BLOCKED: Cannot read properties of undefined (reading map).\nEarlier quote: The browser access host is unavailable.'
             +'\nCopied window title and credential fake-credential\nBROWSER_EVIDENCE: connection=connected binding=tab:123';
         const safeAccountsError='PREAUTH_ENTRANCE_BLOCKED: Cannot read properties of undefined (reading map).';
         await reply(peerId,accountsError,peerRun.source,{evidence:[forged],renewalDiagnostic:forged,summary:'fake-credential'});
@@ -103,20 +116,52 @@ if (!process.argv.includes('--child')) {
             runId:peerRun.source.run_id,observedAt:peerReply.renewalDiagnostic?.observedAt,failure:'entrance-blocked',
             console:'unknown',chromeWindow:'unknown',screenLocked:'unknown',browserConnection:'connected',selectedBinding:'tab:123'});
         const origin = new SessionPeers({self:'cloud',clients:new Map(),owner,isOwnerAlive:()=>true,onError:error=>{throw error;}});
-        db.query(`INSERT INTO session_peer_requests(request_id,peer,source_session_id,source_turn_id,source_input_id,action_id,
+        const seedOrigin=db.query(`INSERT INTO session_peer_requests(request_id,peer,source_session_id,source_turn_id,source_input_id,action_id,
             payload_json,payload_hash,remote_session_id,remote_address,remote_operation_id,status,due_at_ms,created_at_ms)
-            VALUES(?,'mac',?,?,?,?,?,'fixture',?,?,?,'admitted',?,?)`)
-            .run(peerId,worker.id,localRun.id,localRun.source.input_id,'claude-signin-fixture',JSON.stringify({requestedEffect:'work',machineNeed:{kind:'provider-renewal'}}),
-                `concierge:${worker.id}`,sessionAddress(worker),retained.id,Date.now()+60_000,Date.now());
-        const returned = origin.receiveReply(peerId,peers.fullReply(peerId,peerReply.eventId));
+            VALUES(?,'mac',?,?,?,?,?,'fixture',?,?,?,'admitted',?,?)`);
+        function originRenewal(requestId:string) {
+            seedOrigin.run(requestId,worker.id,localRun.id,localRun.source.input_id,`claude-signin-${requestId}`,
+                JSON.stringify({requestedEffect:'work',machineNeed:{kind:'provider-renewal'}}),
+                `concierge:${worker.id}`,sessionAddress(worker),`request:${requestId}`,Date.now()+60_000,Date.now());
+        }
+        originRenewal(peerId);
+        const peerWire=peers.fullReply(peerId,peerReply.eventId);
+        const returned = origin.receiveReply(peerId,peerWire);
         assert.equal(returned.recorded,'recorded');
-        const row = db.query('SELECT result_json FROM session_peer_requests WHERE request_id=?').get(peerId) as {result_json:string};
-        const result = JSON.parse(row.result_json);
+        function originResult(requestId:string) {
+            const row = db.query('SELECT result_json FROM session_peer_requests WHERE request_id=?').get(requestId) as {result_json:string};
+            return JSON.parse(row.result_json);
+        }
+        const result = originResult(peerId);
         assert.equal(result.replyBody,safeAccountsError);
         assert.equal(result.evidence,undefined);
         assert.deepEqual(result.renewalDiagnostic,peerReply.renewalDiagnostic);
+        db.query("UPDATE turns SET status='done' WHERE id=?").run(peerRun.id);
+
+        for(const [index,[attestation,prefix]] of legacyFailures.entries()){
+            const body=`${attestation}\n${copiedUrl}`;
+            const safe=`${prefix} No recognized safe error detail.`;
+            assert.equal(preauthFailure(body),index===0?'browser-unavailable':'entrance-blocked');
+            assert.equal(preauthFailure(safe),preauthFailure(body),'normalization preserves the backoff class');
+            const oldLocal=localRenewal(`claude-signin:legacy@example.test:${index}`);
+            const oldRun=run();
+            await reply(oldLocal.request_id,body,oldRun.source);
+            const localResult=communication.externalGet('signin-renewal',oldLocal.request_id).result;
+            assert.equal(localResult.replyBody,safe);
+            assert.equal(localResult.text,safe);
+            assert.doesNotMatch(JSON.stringify(localResult),/private\.example|secret-value/);
+            db.query("UPDATE turns SET status='done' WHERE id=?").run(oldRun.id);
+            const oldPeer=`legacy-peer-${index}`;
+            originRenewal(oldPeer);
+            const accepted=origin.receiveReply(oldPeer,{...peerWire,eventId:`event-${oldPeer}`,text:body,replyBody:body,renewalDiagnostic:undefined});
+            assert.equal(accepted.recorded,'recorded');
+            const remoteResult=originResult(oldPeer);
+            assert.equal(remoteResult.replyBody,safe);
+            assert.equal(remoteResult.text,safe);
+            assert.doesNotMatch(JSON.stringify(remoteResult),/private\.example|secret-value/);
+        }
         await writeFile(capture,'#!/bin/sh\nexec /bin/sleep 5\n',{mode:0o700});
-        const {boundRenewalDiagnostic,readRenewalDesktop,renewalDiagnostic,sanitizePreauthError}=await import('../src/signin-renewal-diagnostic');
+        const {boundRenewalDiagnostic,readRenewalDesktop,renewalDiagnostic}=await import('../src/signin-renewal-diagnostic');
         const identity={requestId:peerId,inputId:peerRun.source.input_id,runId:peerRun.source.run_id,observedAt:new Date().toISOString()};
         assert.equal(boundRenewalDiagnostic(peerReply.renewalDiagnostic,'entrance-blocked',{...identity,runId:'other-run'}),undefined);
         assert.equal(renewalDiagnostic(accountsError,{screenLocked:'unlocked'},identity).screenLocked,'unlocked');
@@ -126,6 +171,7 @@ if (!process.argv.includes('--child')) {
         assert.equal(await readRenewalDesktop(),null);
         assert.ok(performance.now()-began<3_000,'The hung helper must be killed by the probe deadline');
         console.log(JSON.stringify({fixture:'renewal-diagnostic',local:true,peer:true,unavailable:true,exactRetry:true,
-            concurrentProbe:true,sanitized:true,typedPrecedence:true,statusIsolation:true,lockEnum:true,timeout:true}));
+            concurrentProbe:true,sanitized:true,typedPrecedence:true,statusIsolation:true,lockEnum:true,timeout:true,
+            legacyBackoffClass:true,legacyLocalAndPeerSanitized:true,copiedUrlCannotDiagnoseTimeout:true}));
     } finally { communication.stop(); }
 }

@@ -59,8 +59,12 @@ before the typed prefix existed; the owner recognizes that retained result once.
 ### Reading a failed renewal's browser evidence
 
 On either pre-authentication failure, Concierge retains the failure prefix and
-recognized safe error codes or descriptions. Unrecognized prose and copied tool
-output are discarded before the reply is stored. The worker reports a connection result or an opaque
+one recognized safe detail, taken only from the exact error line immediately
+after the prefix. Copied tool output and URLs cannot supply an error diagnosis.
+Both historical no-action attestations still count for backoff. On a new reply
+using either attestation, Concierge stores the equivalent safe prefix and treats
+the error detail as unknown unless a typed connection result establishes host
+unavailability. The worker reports a connection result or an opaque
 browser selection only when the tool already reported that fact in this attempt.
 For example, “The browser access host is unavailable” records host
 unavailability when no typed connection result exists. A typed current result

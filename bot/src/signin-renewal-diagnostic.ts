@@ -13,36 +13,52 @@ const ENTRANCE_BLOCKED = 'PREAUTH_ENTRANCE_BLOCKED:';
 const HOST_UNAVAILABLE = 'The browser access host is unavailable';
 
 export function preauthFailure(body: string) {
-    if (body.startsWith(BROWSER_UNAVAILABLE)) return 'browser-unavailable';
-    if (body.startsWith(ENTRANCE_BLOCKED)) return 'entrance-blocked';
+    // Keep the same precedence for historical results and for new writes.
+    if (body.startsWith(BROWSER_UNAVAILABLE)
+      || (body.includes('No task tab was created') && body.includes('no account was switched')
+        && body.includes('no sign-in link or code was accessed'))) return 'browser-unavailable';
+    if (body.startsWith(ENTRANCE_BLOCKED)
+      || (body.includes('Journal to open today') && body.includes('Accounts was not accessible')
+        && body.includes('no provider sign-in was started') && body.includes('no link or code was obtained')))
+        return 'entrance-blocked';
     return null;
 }
 
-// Durable prose comes from this vocabulary, never from a captured snippet of tool output.
+// Match the entire designated line. A word in copied prose or a URL is not an error report.
 const SAFE_ERRORS = [
-    [/\bcgWindowNotFound\b|(?:^|\s)-10005\b/, '-10005 cgWindowNotFound'],
-    [/The user changed Google Chrome/, 'The user changed Google Chrome'],
-    [/Computer Use cannot target Tejas.s personal browser/, 'Computer Use cannot target Tejas’s personal browser'],
-    [/Cannot read properties of undefined \(reading ['"]?map['"]?\)/, 'Cannot read properties of undefined (reading map)'],
-    [/\btimed out\b|\btimeout\b/i, 'Browser operation timed out'],
+    [/^(?:-10005(?: cgWindowNotFound)?|cgWindowNotFound)$/, '-10005 cgWindowNotFound'],
+    [/^The user changed Google Chrome$/, 'The user changed Google Chrome'],
+    [/^Computer Use cannot target Tejas[’']s personal browser$/, 'Computer Use cannot target Tejas’s personal browser'],
+    [/^Cannot read properties of undefined \(reading ['"]?map['"]?\)$/, 'Cannot read properties of undefined (reading map)'],
+    [/^(?:Browser operation timed out|Computer Use timed out opening a tab|timed out|timeout)$/i, 'Browser operation timed out'],
 ] as const;
+
+function preauthErrorLine(body: string) {
+    const prefix = [BROWSER_UNAVAILABLE, ENTRANCE_BLOCKED].find(candidate => body.startsWith(candidate));
+    if (!prefix) return '';
+    return body.slice(prefix.length).split('\n', 1)[0]!.trim().replace(/\.$/, '');
+}
+
+function browserConnection(body: string, browser: RegExpExecArray | null) {
+    return browser?.[1] ?? (preauthErrorLine(body) === HOST_UNAVAILABLE ? 'host-unavailable' : UNKNOWN);
+}
 
 export function sanitizePreauthError(body: unknown) {
     if (typeof body !== 'string') return null;
     const failure = preauthFailure(body);
     if (!failure) return null;
     const prefix = failure === 'browser-unavailable' ? BROWSER_UNAVAILABLE : ENTRANCE_BLOCKED;
-    const errors = SAFE_ERRORS.filter(([match]) => match.test(body)).map(([,label]) => label);
-    // A quoted historical host error must not survive as current error when a typed result exists.
-    const connection = BROWSER_EVIDENCE.exec(body)?.[1];
-    if (connection === 'host-unavailable' || (connection === undefined && body.includes(HOST_UNAVAILABLE)))
-        return `${prefix} ${[...errors, HOST_UNAVAILABLE].join('. ')}.`;
-    return `${prefix} ${errors.length ? errors.join('. ') + '.' : 'No recognized safe error detail.'}`;
+    const line = preauthErrorLine(body);
+    const error = SAFE_ERRORS.find(([match]) => match.test(line))?.[1];
+    const detail = error ?? (browserConnection(body, BROWSER_EVIDENCE.exec(body)) === 'host-unavailable'
+        ? HOST_UNAVAILABLE : 'No recognized safe error detail');
+    return `${prefix} ${detail}.`;
 }
 
 /** Only facts already returned by the browser tool in this attempt can name its binding. */
 export const renewalDiagnosticInstructions =
-    'For either pre-auth failure, report the safe error code or description in the same failed reply. Concierge retains only recognized error details. '
+    'For either pre-auth failure, put one exact safe error code or description immediately after the prefix on the first line. '
+    + 'Concierge retains only recognized error details from that line. '
     + 'Omit any URLs, window titles, page text, or credentials from the error. '
     + 'If the existing tool response shows the browser integration connection or selected binding, end the reply with '
     + 'BROWSER_EVIDENCE: connection=connected binding=tab:123 (use connected, disconnected, host-unavailable, or unknown; '
@@ -65,7 +81,7 @@ export function renewalDiagnostic(body: string, raw: unknown, identity: ReplyIde
         console: observed(snapshot?.console, CONSOLE_STATES),
         chromeWindow: observed(snapshot?.chromeWindow, WINDOW_STATES),
         screenLocked: observed(snapshot?.screenLocked, LOCK_STATES),
-        browserConnection: observed(browser?.[1] ?? (body.includes(HOST_UNAVAILABLE) ? 'host-unavailable' : UNKNOWN), CONNECTION_STATES),
+        browserConnection: observed(browserConnection(body, browser), CONNECTION_STATES),
         selectedBinding: browser?.[2] ?? UNKNOWN,
     };
 }

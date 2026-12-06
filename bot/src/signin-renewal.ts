@@ -83,15 +83,9 @@ function renewalFailureKind(resultJson: string | null): RenewalFailureKind {
   try {
     const result = JSON.parse(resultJson) as { replyBody?: unknown };
     const body = typeof result.replyBody === "string" ? result.replyBody : "";
-    if (preauthFailure(body) === "browser-unavailable"
-      // The first live failure predates the typed worker instruction. Its complete no-effect
-      // attestation is retained under the same request result, so it may receive this one retry.
-      || (body.includes("No task tab was created") && body.includes("no account was switched")
-        && body.includes("no sign-in link or code was accessed"))) return "preauth_browser_unavailable";
-    if (preauthFailure(body) === "entrance-blocked"
-      || (body.includes("Journal to open today") && body.includes("Accounts was not accessible")
-        && body.includes("no provider sign-in was started") && body.includes("no link or code was obtained")))
-      return "preauth_entrance_blocked";
+    const preauth = preauthFailure(body);
+    if (preauth === "browser-unavailable") return "preauth_browser_unavailable";
+    if (preauth === "entrance-blocked") return "preauth_entrance_blocked";
     return "other";
   } catch { return "other"; }
 }
