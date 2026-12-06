@@ -89,6 +89,7 @@ import { isWritingSession, takesManySubjects, WRITING_SESSION_REFUSAL } from './
 import {standingAgent,standingAgentSession,bindStandingAgentSession,STANDING_WORK_REFUSAL} from './standing-agents';
 import {parseMachineNeed} from './machine-need';
 import {signInWorkerActionId} from './signin-renewal';
+import {preauthFailure, readRenewalDesktop, renewalDiagnostic} from './signin-renewal-diagnostic';
 import {MAC_UPDATE_SOURCE_INPUT,MAC_UPDATE_SOURCE_RUN,macUpdateSourceProven} from './mac-update-source';
 import {MAC_FOCUS_PHRASE,MAC_FOCUS_REQUEST,MAC_FOCUS_SOURCE_INPUT,MAC_FOCUS_SOURCE_RUN,macFocusSourceProven} from './mac-focus-source';
 import { scheduledFiringEvidence } from './scheduled-firing-evidence';
@@ -3284,7 +3285,39 @@ export class SessionCommunicationCoordinator {
             UNION ALL SELECT 1 FROM session_peer_replies WHERE request_id=?
               AND (kind='final' OR kind='progress' AND json_extract(payload_json,'$.answersQuestion')=1)`).get(requestId,requestId);
     }
-    reply(input: {
+    private renewalReplyEvidence(input: {source:CommunicationSource;request_id:string;text:string}) {
+        const request=db.query(`SELECT target_session_id,target_input_id,action_id AS local_action FROM session_external_requests
+            WHERE request_id=? AND agent_name='signin-renewal' AND outcome IS NULL
+            UNION ALL SELECT target_session_id,target_input_id,NULL FROM session_peer_deliveries d
+            WHERE request_id=? AND closed_at_ms IS NULL
+              AND json_extract(origin_provenance_json,'$.machineNeed.kind')='provider-renewal'
+              AND NOT EXISTS (SELECT 1 FROM session_peer_replies WHERE request_id=d.request_id AND kind='final')`)
+            .get(input.request_id,input.request_id) as {target_session_id:number;target_input_id:string;local_action:string|null}|null;
+        if(!request)return null;
+        if(request.local_action){
+            const notices=db.query("SELECT key FROM repair_notices WHERE kind IN ('claude_signin_expired','codex_signin_expired')")
+                .all() as {key:string}[];
+            if(!notices.some(notice=>signInWorkerActionId(notice.key)===request.local_action))return null;
+        }
+        const actor=this.fenced(this.actor(input.source));
+        if(actor.session!==request.target_session_id)return null;
+        const target=getAcceptedSessionInput(request.target_input_id);
+        if(!target||!actor.inputId||readInputExecution(target).turn?.id!==actor.turn)return null;
+        const identity={requestId:input.request_id,inputId:actor.inputId,runId:nativeRunId(actor.turn),observedAt:new Date(this.now()).toISOString()};
+        return readRenewalDesktop().then(desktop=>renewalDiagnostic(input.text,desktop,identity));
+    }
+
+    reply(input: Parameters<SessionCommunicationCoordinator['recordReply']>[0], grouped = false) {
+        if(!this.stopped&&process.platform==='darwin'&&input.final&&input.workDisposition==='failed'
+          &&!input.hand_back&&!input.to_inbox&&!input.only_he_can&&preauthFailure(input.text)
+          &&(input.evidence===undefined||Array.isArray(input.evidence))){
+            const observation=this.renewalReplyEvidence(input);
+            if(observation)return observation.then(evidence=>this.recordReply({...input,evidence:[...(input.evidence??[]),evidence]},grouped));
+        }
+        return this.recordReply(input,grouped);
+    }
+
+    private recordReply(input: {
         source: CommunicationSource;
         action_id: string;
         request_id: string;

@@ -56,6 +56,32 @@ failed renewal counts
 ([failure record](../incidents/2026-11-12-queued-renewal-failure-hidden-from-hold.md)). The November 7 first failure used a complete no-action attestation
 before the typed prefix existed; the owner recognizes that retained result once.
 
+### Reading a failed renewal's browser evidence
+
+On either pre-authentication failure, the Mac worker keeps the exact safe error
+wording or code in its final reply. It includes a connection result or an opaque
+browser selection only when the tool already reported that fact in this attempt.
+For example, “The browser access host is unavailable” records host
+unavailability. A missing window alone leaves the integration connection unknown.
+
+When that same attempt files its failed reply, the Mac's existing signed agent
+host reads console-session state and whether Quartz lists an on-screen Chrome
+window. The read has a 750 ms deadline and uses the installed Mac helper's
+metadata-only mode. It asks for no grant and collects no screenshots, titles,
+URLs, page content, or login material. A Quartz read can be unavailable. A missing,
+unrecognized, or timed-out helper leaves its fields unknown. The snapshot is
+taken at failure reporting time and does not prove that the window was present
+at the original error or that the screen was unlocked.
+
+On the originating Concierge instance, use `sessions get <request-id>` with
+the current source flags. Read the original error in `result.replyBody` and the
+`mac-signin-preauth-v1` entry in `result.evidence`. The latter carries the exact
+request, replying input and run, observation time, console and Chrome window
+availability, and separately the browser integration connection and selected
+binding. This evidence follows the normal failed reply on both the local and
+peer routes and has the same retention. The diagnostic is observational and its
+fields are never consulted for renewal eligibility or backoff.
+
 If Claude shows a different account, use **Switch account → Continue with Google**,
 select the exact saved account, and complete the existing sign-in. Recheck the
 Claude account label after returning. A mismatch is a normal step, not a reason

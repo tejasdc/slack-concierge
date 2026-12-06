@@ -33,6 +33,26 @@ import ImageIO
 import ScreenCaptureKit
 import UniformTypeIdentifiers
 
+// This branch intentionally never enters capture handling or asks for any permission.
+if CommandLine.arguments.dropFirst().first == "renewal-desktop-status" {
+    let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+    let onConsole = session?[kCGSessionOnConsoleKey as String] as? Bool
+    let console = onConsole.map { $0 ? "on-console" : "off-console" }
+        ?? (session == nil ? "unavailable" : "unknown")
+    let chromePIDs = Set(NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome")
+        .map { Int($0.processIdentifier) })
+    let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                             kCGNullWindowID) as? [[String: Any]]
+    let chromeWindow = windows.map { windows in
+        windows.contains { window in
+            guard let pid = window[kCGWindowOwnerPID as String] as? Int else { return false }
+            return chromePIDs.contains(pid) && (window[kCGWindowLayer as String] as? Int) == 0
+        } ? "present" : "absent"
+    } ?? "unavailable"
+    emit(["console": console, "chromeWindow": chromeWindow])
+    exit(0)
+}
+
 // ScreenCaptureKit hands back a CGImage, and Core Graphics asserts (CGS_REQUIRE_INIT) unless
 // the process has connected to the window server. A command-line tool started deep inside the
 // agent host has not; this is the documented way to make one window-server capable without
