@@ -89,6 +89,7 @@ import { isWritingSession, takesManySubjects, WRITING_SESSION_REFUSAL } from './
 import {standingAgent,standingAgentSession,bindStandingAgentSession,STANDING_WORK_REFUSAL} from './standing-agents';
 import {parseMachineNeed} from './machine-need';
 import {signInWorkerActionId} from './signin-renewal';
+import {readRenewalDesktop, renewalDiagnostic, sanitizePreauthError, type RenewalDiagnostic} from './signin-renewal-diagnostic';
 import {MAC_UPDATE_SOURCE_INPUT,MAC_UPDATE_SOURCE_RUN,macUpdateSourceProven} from './mac-update-source';
 import {MAC_FOCUS_PHRASE,MAC_FOCUS_REQUEST,MAC_FOCUS_SOURCE_INPUT,MAC_FOCUS_SOURCE_RUN,macFocusSourceProven} from './mac-focus-source';
 import { scheduledFiringEvidence } from './scheduled-firing-evidence';
@@ -645,7 +646,7 @@ export class SessionCommunicationCoordinator {
         this.wake();
         return this.externalGet(input.name,input.request_id);
     }
-    private externalReply(input:{source:CommunicationSource;action_id:string;request_id:string;text:string;reply_body?:string;final:boolean;waiting_on_watch?:string;workDisposition?:WorkDisposition;openChatGptIds?:string[];attachments?:string[];files?:AttachedFile[];evidence?:unknown[];hand_back?:string},refuseNotifiedPartial:boolean) {
+    private externalReply(input:{source:CommunicationSource;action_id:string;request_id:string;text:string;reply_body?:string;final:boolean;waiting_on_watch?:string;workDisposition?:WorkDisposition;openChatGptIds?:string[];attachments?:string[];files?:AttachedFile[];evidence?:unknown[];hand_back?:string},refuseNotifiedPartial:boolean,diagnostic?:RenewalDiagnostic) {
         const request=db.query('SELECT * FROM session_external_requests WHERE request_id=?').get(input.request_id) as any;
         if(!request)return null;
         const priorKey=input.source.input_id?JSON.stringify(['input',input.source.input_id,input.action_id])
@@ -675,7 +676,7 @@ export class SessionCommunicationCoordinator {
         const payload={text:input.text,...(input.reply_body!==undefined?{replyBody:input.reply_body}:{}),final:input.final,responding_session_id:`concierge:${actor.session}`,
             ...(input.waiting_on_watch?{waitingOnWatch:input.waiting_on_watch}:{}),
             ...(input.workDisposition?{workDisposition:input.workDisposition}:{}),...(attachments.length?{attachments}:{}),
-            ...(input.evidence?{evidence:input.evidence}:{})};
+            ...(input.evidence?{evidence:input.evidence}:{}),...(diagnostic?{renewalDiagnostic:diagnostic}:{})};
         const eventId=randomUUID();
         db.transaction(()=>{
             if(input.final)requireChatGptTaskDisposition({kind:'external_request',id:request.request_id},input.workDisposition,input.openChatGptIds);
@@ -3284,7 +3285,47 @@ export class SessionCommunicationCoordinator {
             UNION ALL SELECT 1 FROM session_peer_replies WHERE request_id=?
               AND (kind='final' OR kind='progress' AND json_extract(payload_json,'$.answersQuestion')=1)`).get(requestId,requestId);
     }
-    reply(input: {
+    private readonly renewalDesktopReads=new Map<string,Promise<{desktop:unknown;observedAt:string}>>();
+
+    private renewalReplyRequest(requestId: string) {
+        const request=db.query(`SELECT target_session_id,target_input_id,action_id AS local_action,outcome IS NULL AS open
+            FROM session_external_requests WHERE request_id=? AND agent_name='signin-renewal' AND requested_effect='work'
+            UNION ALL SELECT target_session_id,target_input_id,NULL,closed_at_ms IS NULL
+              AND NOT EXISTS (SELECT 1 FROM session_peer_replies WHERE request_id=d.request_id AND kind='final')
+            FROM session_peer_deliveries d WHERE request_id=? AND requested_effect='work'
+              AND json_extract(origin_provenance_json,'$.machineNeed.kind')='provider-renewal'`)
+            .get(requestId,requestId) as {target_session_id:number;target_input_id:string;local_action:string|null;open:number}|null;
+        if(!request)return null;
+        if(request.local_action){
+            const notices=db.query("SELECT key FROM repair_notices WHERE kind IN ('claude_signin_expired','codex_signin_expired')")
+                .all() as {key:string}[];
+            if(!notices.some(notice=>signInWorkerActionId(notice.key)===request.local_action))return null;
+        }
+        return request;
+    }
+
+    reply(input: Parameters<SessionCommunicationCoordinator['recordReply']>[0], grouped = false) {
+        const safeError=input.final&&input.workDisposition==='failed'?sanitizePreauthError(input.text):null;
+        const request=safeError?this.renewalReplyRequest(input.request_id):null;
+        if(!safeError||!request)return this.recordReply(input,grouped);
+        const safe={...input,text:safeError,summary:undefined,before:undefined,evidence:undefined,files:undefined,attachments:undefined};
+        if(this.stopped||process.platform!=='darwin'||!request.open||input.hand_back||input.to_inbox||input.only_he_can)
+            return this.recordReply(safe,grouped);
+        const actor=this.fenced(this.actor(input.source));
+        const target=getAcceptedSessionInput(request.target_input_id);
+        if(actor.session!==request.target_session_id||!target||!actor.inputId||readInputExecution(target).turn?.id!==actor.turn)
+            return this.recordReply(safe,grouped);
+        const identity={requestId:input.request_id,inputId:actor.inputId,runId:nativeRunId(actor.turn)};
+        const key=JSON.stringify([identity.requestId,identity.runId]);
+        const existing=this.renewalDesktopReads.get(key);
+        const observedAt=new Date(this.now()).toISOString();
+        const observation=existing??readRenewalDesktop().then(desktop=>({desktop,observedAt}));
+        if(!existing)this.renewalDesktopReads.set(key,observation);
+        return observation.then(read=>this.recordReply(safe,grouped,renewalDiagnostic(input.text,read.desktop,{...identity,observedAt:read.observedAt})))
+            .finally(()=>{ if(this.renewalDesktopReads.get(key)===observation)this.renewalDesktopReads.delete(key); });
+    }
+
+    private recordReply(input: {
         source: CommunicationSource;
         action_id: string;
         request_id: string;
@@ -3331,7 +3372,7 @@ export class SessionCommunicationCoordinator {
         before?:string;
         /** The request's requirement records, read from thnkr.ing by the route; never taken from a caller. */
         requirements_state?:RequirementState|null;
-    }, grouped = false) {
+    }, grouped = false, diagnostic?: RenewalDiagnostic) {
         if (!grouped && input.source?.input_id) {
             const sourceInput = getAcceptedSessionInput(input.source.input_id);
             if (sourceInput) {
@@ -3487,7 +3528,7 @@ export class SessionCommunicationCoordinator {
         if(input.final&&['failed','needs_decision'].includes(input.workDisposition??'')&&input.openChatGptIds?.length)
             input={...input,text:`${input.text}\n\nChatGPT answers still owed: ${input.openChatGptIds.join(', ')}. The exact questions remain open for recovery; this report does not close them.`};
         if(outsideRequest)
-            return this.externalReply(input,notifiedPartial)!;
+            return this.externalReply(input,notifiedPartial,diagnostic)!;
         const attached = !!(input.attachments?.length || files(input.files).length);
         if (this.dependencies.peers && !this.local(input.request_id) && this.dependencies.peers.hasDelivery(input.request_id)) {
             // A retry after the run ended returns the committed reply, as for a local request.
@@ -3506,7 +3547,7 @@ export class SessionCommunicationCoordinator {
             const attachments=attached?this.retainAttachments(peer.inputId,input.action_id,'reply-file',input):[];
             return noted(this.dependencies.peers.reply(peer, {...(silent?{silent:true}:{}),action_id:input.action_id,request_id:input.request_id,text:input.text,replyBody:input.reply_body,answerGroup:input.answer_group,
                 closingLine:input.final&&input.workDisposition?(toInbox?TO_INBOX_CLOSING:finalClosingLine(input.workDisposition,{checked:input.checked,notChecked:input.not_checked,nothingChanged:input.nothing_changed})):undefined,
-                final:input.final,answersQuestion:input.answers_question,waitingOnWatch:input.waiting_on_watch,workDisposition:input.workDisposition,openChatGptIds:input.openChatGptIds,evidence:input.evidence,...(todoId?{todoId}:{}),...(attachments.length?{attachments}:{}),...(input.hand_back?{handBack:input.hand_back}:{}),...(quiet?{quiet}:{}),...(input.notify?{notify:true}:{}),...(input.also_main_thread?{alsoMainThread:true}:{})}));
+                final:input.final,answersQuestion:input.answers_question,waitingOnWatch:input.waiting_on_watch,workDisposition:input.workDisposition,openChatGptIds:input.openChatGptIds,evidence:input.evidence,...(todoId?{todoId}:{}),...(attachments.length?{attachments}:{}),...(input.hand_back?{handBack:input.hand_back}:{}),...(quiet?{quiet}:{}),...(input.notify?{notify:true}:{}),...(input.also_main_thread?{alsoMainThread:true}:{})},diagnostic));
         }
         // Any request whose replies post into an Inbox thread can carry the answer to his question
         // there: a forwarded reply of his, and equally work the router sent for a question it

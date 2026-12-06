@@ -18,6 +18,7 @@ import {holdsRequesterPlace} from './requester-place';
 import {TURN_STATE} from './session-receipt-state';
 import {meaningIndex} from './meaning-index';
 import {isSignInRenewalAction} from './signin-hold-view';
+import {boundRenewalDiagnostic, preauthFailure, sanitizePreauthError, type RenewalDiagnostic} from './signin-renewal-diagnostic';
 import {supersededBy} from './session-handoff';
 import {acceptedInputForTurn,carryingTurn,enqueueSessionInput,getAcceptedSessionInput,handedToARun, withdrawUnstartedServiceInput,humanAuthored,isInferredFinal,nativeRunId,recordSessionEvent,recoverUnsentSteeredInput,retainSessionInput,sessionInputProvenance,sessionMetadata,updateSessionMetadata} from './session-inputs';
 import {heldRequestNotice,inputHold,readInputExecution,resolveSessionAddress,sessionAddress,SessionOwnerError,type SessionOwner} from './session-owner';
@@ -1192,6 +1193,12 @@ export class SessionPeers {
     }
     const requestPayload=JSON.parse(row.payload_json);
     const requestedEffect=requestPayload.requestedEffect;
+    const macRenewal=final&&disposition==='failed'&&row.peer==='mac'&&requestedEffect==='work'
+      &&isSignInRenewalAction(row.action_id)&&requestPayload.machineNeed?.kind==='provider-renewal';
+    const safeRenewalError=macRenewal?sanitizePreauthError(input.replyBody??input.text):null;
+    const diagnostic=safeRenewalError?boundRenewalDiagnostic(input.renewalDiagnostic,preauthFailure(safeRenewalError),
+      {requestId,inputId:input.responder?.inputId,runId:input.responder?.runId}):undefined;
+    if(safeRenewalError)input={...input,text:safeRenewalError,replyBody:safeRenewalError,evidence:undefined,files:undefined};
     if(input.alsoMainThread&&!requestPayload.forwardedReply?.messageThreadRootId)
       throw new SessionOwnerError('--also-main-thread belongs to a reply inside one agent message thread.');
     if(input.alsoMainThread&&final&&input.replyBody===''&&!input.files?.length)
@@ -1244,6 +1251,7 @@ export class SessionPeers {
         ...(silent?{silent:true}:{}),
         ...(attachments.length?{attachments}:{}),
         ...(disposition?{workDisposition:disposition,completionTurnId:input.completionTurnId??null}:{}),...(input.evidence?{evidence:input.evidence}:{}),
+        ...(diagnostic?{renewalDiagnostic:diagnostic}:{}),
         ...(typeof input.handBack==='string'&&input.handBack?{handBack:input.handBack}:{}),
         ...(disposition==='completed'&&typeof input.quiet==='string'&&input.quiet.trim()?{quiet:input.quiet.trim().slice(0,2000)}:{})};
       if(final&&inferred)db.query('UPDATE session_peer_events SET superseded_by_event_id=? WHERE event_id=?').run(input.eventId,inferred.event_id);
@@ -1274,7 +1282,7 @@ export class SessionPeers {
     // A retained event keeps its author; only an older peer's status lacks it, and that peer
     // cannot have transferred custody, so its author is the current recipient.
     const responder={peer:row.peer,sessionId:typeof reply.responderSessionId==='string'?reply.responderSessionId:currentPeerRecipient(row).sessionId,inputId:reply.sourceInputId??null,runId:reply.sourceRunId??null};
-    if(!reply.files)return this.recordReply(this.row(row.request_id),{eventId:reply.eventId,kind:reply.kind,text:reply.text,turnOutcome:reply.turnOutcome,replyBody:reply.replyBody,closingLine:reply.closingLine,answerGroup:reply.answerGroup,answersQuestion:reply.answersQuestion??undefined,notify:reply.notify===true,alsoMainThread:reply.alsoMainThread===true,workDisposition:reply.workDisposition??undefined,settlementProof:reply.settlementProof,completionTurnId:reply.completionTurnId??null,evidence:reply.evidence??undefined,handBack:reply.handBack??undefined,quiet:reply.quiet??undefined,responder});
+    if(!reply.files)return this.recordReply(this.row(row.request_id),{eventId:reply.eventId,kind:reply.kind,text:reply.text,turnOutcome:reply.turnOutcome,replyBody:reply.replyBody,closingLine:reply.closingLine,answerGroup:reply.answerGroup,answersQuestion:reply.answersQuestion??undefined,notify:reply.notify===true,alsoMainThread:reply.alsoMainThread===true,workDisposition:reply.workDisposition??undefined,settlementProof:reply.settlementProof,completionTurnId:reply.completionTurnId??null,renewalDiagnostic:reply.renewalDiagnostic,handBack:reply.handBack??undefined,quiet:reply.quiet??undefined,responder});
     let whole:any;
     try {whole=await client.request<any>('GET',`/sessions/v1/peers/requests/${encodeURIComponent(row.request_id)}/replies/${encodeURIComponent(reply.eventId)}`,undefined,OWNER_READ_RESPONSE_MS,true,this.peerReadController.signal);}
     catch(error) {
@@ -2137,7 +2145,8 @@ export class SessionPeers {
   /** What the origin needs to settle its request: the exact execution facts, never an outcome guessed here. */
   status(requestId:string) {
     const row=this.delivery(requestId);
-    const acceptedAnswerGuaranteeVersion=JSON.parse(row.origin_provenance_json??'{}').answerGuaranteeVersion;
+    const provenance=JSON.parse(row.origin_provenance_json??'{}');
+    const acceptedAnswerGuaranteeVersion=provenance.answerGuaranteeVersion;
     const input=getAcceptedSessionInput(row.target_input_id);
     if(!input)throw new SessionOwnerError('Accepted request input is missing.',404);
     const observed=readInputExecution(input);
@@ -2188,9 +2197,14 @@ export class SessionPeers {
     const answersWithTurn=session.provider_id==='chatgpt'||sessionMetadata(session).interactionPolicy==='consultation-only';
     const replies=(db.query('SELECT * FROM session_peer_replies WHERE request_id=? ORDER BY rowid').all(requestId) as ReplyRow[]).map(reply=>{
       const payload=JSON.parse(reply.payload_json);
+      const diagnostic=provenance.machineNeed?.kind==='provider-renewal'&&reply.kind==='final'&&payload.workDisposition==='failed'
+        ?boundRenewalDiagnostic(payload.renewalDiagnostic,preauthFailure(payload.replyBody??''),{
+          requestId,inputId:payload.source?.input_id,runId:payload.source?.run_id})
+        :undefined;
       const completionTurn=payload.completionTurnId?db.query(`SELECT prerequisite.status,prerequisite.provider_input_acknowledged_at,prerequisite.stop_requested_at,(${SETTLED_EXECUTION_SQL}) AS settled FROM turns prerequisite WHERE id=?`).get(payload.completionTurnId) as any:null;
       return {eventId:reply.event_id,kind:reply.kind,status:reply.status,text:payload.text,turnOutcome:payload.turnOutcome??null,replyBody:payload.replyBody,closingLine:payload.closingLine,answerGroup:payload.answerGroup,answersQuestion:payload.answersQuestion??false,notify:payload.notify===true,alsoMainThread:payload.alsoMainThread===true,workDisposition:payload.workDisposition??null,settlementProof:payload.settlementProof??null,responderSessionId:typeof payload.responding_session_id==='string'?payload.responding_session_id:`concierge:${row.target_session_id}`,createdAtMs:reply.created_at_ms,files:payload.attachments?.length??0,
         completionTurnId:payload.completionTurnId??null,sourceInputId:payload.source?.input_id??null,sourceRunId:payload.source?.run_id??null,...(payload.handBack?{handBack:payload.handBack}:{}),...(payload.quiet?{quiet:payload.quiet}:{}),
+        ...(diagnostic?{renewalDiagnostic:diagnostic}:{}),
         completion:completionTurn?{settled:!!completionTurn.settled,status:completionTurn.status,completed:completionTurn.status==='done'&&!!completionTurn.provider_input_acknowledged_at&&!completionTurn.stop_requested_at}:null};
     });
     const answerTask={kind:'peer_delivery' as const,id:`${row.peer}:${requestId}`};
@@ -2244,6 +2258,7 @@ export class SessionPeers {
       ?this.dependencies.owner.attachments(payload.attachments).map(({name,contentType,base64})=>({name,contentType,base64}))
       :null;
     return {eventId:reply.event_id,kind:reply.kind,text:payload.text,turnOutcome:payload.turnOutcome,replyBody:payload.replyBody,closingLine:payload.closingLine,answerGroup:payload.answerGroup,answersQuestion:payload.answersQuestion??false,notify:payload.notify===true,alsoMainThread:payload.alsoMainThread===true,workDisposition:payload.workDisposition,evidence:payload.evidence,completionTurnId:payload.completionTurnId??null,
+      ...(payload.renewalDiagnostic?{renewalDiagnostic:payload.renewalDiagnostic}:{}),
       ...(payload.settlementProof?{settlementProof:payload.settlementProof}:{}),
       ...(payload.handBack?{handBack:payload.handBack}:{}),...(payload.quiet?{quiet:payload.quiet}:{}),...(files?{files}:{}),
       responder:{peer:this.self,sessionId:typeof payload.responding_session_id==='string'?payload.responding_session_id:`concierge:${row.target_session_id}`,inputId:payload.source.input_id,runId:payload.source.run_id}};
@@ -2329,7 +2344,7 @@ export class SessionPeers {
         source:{input_id:actor.inputId,run_id:nativeRunId(actor.turn)},responding_session_id:`concierge:${actor.session}`}),this.now());
     this.wake();
   }
-  reply(actor:PeerActor,input:{silent?:boolean;action_id:string;request_id:string;text:string;replyBody?:string;closingLine?:string;answerGroup?:string;final:boolean;answersQuestion?:boolean;waitingOnWatch?:string;notify?:boolean;alsoMainThread?:boolean;workDisposition?:WorkDisposition;openChatGptIds?:string[];evidence?:unknown[];attachments?:string[];handBack?:string;quiet?:string}) {
+  reply(actor:PeerActor,input:{silent?:boolean;action_id:string;request_id:string;text:string;replyBody?:string;closingLine?:string;answerGroup?:string;final:boolean;answersQuestion?:boolean;waitingOnWatch?:string;notify?:boolean;alsoMainThread?:boolean;workDisposition?:WorkDisposition;openChatGptIds?:string[];evidence?:unknown[];attachments?:string[];handBack?:string;quiet?:string},diagnostic?:RenewalDiagnostic) {
     if(this.stopped)throw new Error('Session communication is not accepting replies.');
     const row=this.delivery(input.request_id);
     if(row.target_session_id!==actor.session)throw new Error('Only the exact recipient session/conversation can reply.');
@@ -2359,6 +2374,7 @@ export class SessionPeers {
       // Custody on this instance; the forward reads these exact bytes for the origin.
       ...(input.attachments?.length?{attachments:input.attachments}:{}),
       ...(input.workDisposition?{workDisposition:input.workDisposition,completionTurnId:actor.turn}:{}),...(input.evidence?{evidence:input.evidence}:{}),
+      ...(diagnostic?{renewalDiagnostic:diagnostic}:{}),
       // A hand-back is the router's to act on, so the origin keeps it on the router's road.
       ...(input.handBack?{handBack:input.handBack}:{}),
       // Why he need not read this completed answer; the origin files it for nobody.
