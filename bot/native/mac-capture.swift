@@ -39,6 +39,13 @@ if CommandLine.arguments.dropFirst().first == "renewal-desktop-status" {
     let onConsole = session?[kCGSessionOnConsoleKey as String] as? Bool
     let console = onConsole.map { $0 ? "on-console" : "off-console" }
         ?? (session == nil ? "unavailable" : "unknown")
+    // This optional Quartz property is not part of Apple's documented key set.
+    // Absence or a different type cannot distinguish locked from unlocked.
+    let lockValue = session?["CGSSessionScreenIsLocked"] as? NSNumber
+    let screenLocked = lockValue.flatMap { value -> String? in
+        guard CFGetTypeID(value) == CFBooleanGetTypeID() else { return nil }
+        return value.boolValue ? "locked" : "unlocked"
+    } ?? "unknown"
     let chromePIDs = Set(NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome")
         .map { Int($0.processIdentifier) })
     let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
@@ -49,7 +56,7 @@ if CommandLine.arguments.dropFirst().first == "renewal-desktop-status" {
             return chromePIDs.contains(pid) && (window[kCGWindowLayer as String] as? Int) == 0
         } ? "present" : "absent"
     } ?? "unavailable"
-    emit(["console": console, "chromeWindow": chromeWindow])
+    emit(["console": console, "chromeWindow": chromeWindow, "screenLocked": screenLocked])
     exit(0)
 }
 

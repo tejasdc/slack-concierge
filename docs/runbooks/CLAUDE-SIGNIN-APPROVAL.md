@@ -58,28 +58,33 @@ before the typed prefix existed; the owner recognizes that retained result once.
 
 ### Reading a failed renewal's browser evidence
 
-On either pre-authentication failure, the Mac worker keeps the exact safe error
-wording or code in its final reply. It includes a connection result or an opaque
+On either pre-authentication failure, Concierge retains the failure prefix and
+recognized safe error codes or descriptions. Unrecognized prose and copied tool
+output are discarded before the reply is stored. The worker reports a connection result or an opaque
 browser selection only when the tool already reported that fact in this attempt.
 For example, “The browser access host is unavailable” records host
-unavailability. A missing window alone leaves the integration connection unknown.
+unavailability when no typed connection result exists. A typed current result
+takes precedence over quoted prose. A missing window alone leaves the integration
+connection unknown.
 
 When that same attempt files its failed reply, the Mac's existing signed agent
-host reads console-session state and whether Quartz lists an on-screen Chrome
-window. The read has a 750 ms deadline and uses the installed Mac helper's
+host reads console-session state, the optional Quartz screen-lock flag, and
+whether Quartz lists an on-screen Chrome window. The read has a 750 ms deadline,
+is shared by concurrent reports for the same attempt, and uses the installed Mac helper's
 metadata-only mode. It asks for no grant and collects no screenshots, titles,
 URLs, page content, or login material. A Quartz read can be unavailable. A missing,
-unrecognized, or timed-out helper leaves its fields unknown. The snapshot is
-taken at failure reporting time and does not prove that the window was present
-at the original error or that the screen was unlocked.
+unrecognized, or timed-out helper leaves its fields unknown. The screen-lock flag
+is undocumented and reported as unknown unless Quartz supplies a Boolean. The
+snapshot describes the desktop at failure reporting time.
 
 On the originating Concierge instance, use `sessions get <request-id>` with
-the current source flags. Read the original error in `result.replyBody` and the
-`mac-signin-preauth-v1` entry in `result.evidence`. The latter carries the exact
-request, replying input and run, observation time, console and Chrome window
+the current source flags. Read the safe error in `result.replyBody` and the
+host-produced `result.renewalDiagnostic`. The latter carries the exact
+request, replying input and run, observation time, console, lock and Chrome window
 availability, and separately the browser integration connection and selected
-binding. This evidence follows the normal failed reply on both the local and
-peer routes and has the same retention. The diagnostic is observational and its
+binding. This diagnostic follows the normal failed reply on both the local and
+peer routes and has the same retention. Peer status omits arbitrary reply evidence.
+The diagnostic is observational and its
 fields are never consulted for renewal eligibility or backoff.
 
 If Claude shows a different account, use **Switch account → Continue with Google**,
