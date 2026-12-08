@@ -604,33 +604,48 @@ function describeExit(exit: { code: number | null; signal: string | null }) {
   return exit.signal ? `the command ended on signal ${exit.signal}` : `the command exited with code ${exit.code}`;
 }
 
-function readerSortingWake(row: WatchRow): "outstanding" | "replace" | "settled" {
-  if (!row.action_id.startsWith("renew:")) return "settled";
-  const previous = db.query(`SELECT delivery_state,delivery_input_id FROM watches WHERE watch_id=?
-    AND terminal_event IN ('fired','expired')`).get(row.action_id.slice(6)) as
-    Pick<WatchRow,"delivery_state"|"delivery_input_id"> | null;
-  if (!previous?.delivery_input_id) return "settled";
-  let wake = getAcceptedSessionInput(previous.delivery_input_id);
-  const seen = new Set<string>();
-  while (wake && !seen.has(wake.id)) {
-    seen.add(wake.id);
-    const continued = JSON.parse(wake.receipt_json ?? "{}").continuedAs;
-    if (typeof continued !== "string") break;
-    wake = getAcceptedSessionInput(continued);
+function reconcileReaderSortingWakes(holderId: number) {
+  // Outstanding rights come from the queue condition, across series. A missing open
+  // watch must not erase the old series' admitted or execution-unknown wake.
+  const deliveries = db.query(`SELECT w.delivery_state,w.delivery_input_id
+    FROM watches w LEFT JOIN session_inputs i ON i.id=w.delivery_input_id
+    LEFT JOIN turns t ON t.id=i.turn_id
+    WHERE w.condition_json=? AND w.renew_ms IS NOT NULL AND w.terminal_event IN ('fired','expired')
+      AND (w.delivery_state='pending' OR i.id IS NOT NULL AND
+        (t.ended_at IS NULL OR t.status='parked' OR json_extract(i.receipt_json,'$.continuedAs') IS NOT NULL))`)
+    .all(readerSortingCondition) as Pick<WatchRow,"delivery_state"|"delivery_input_id">[];
+  let outstanding = false;
+  let replaced = false;
+  for (const delivery of deliveries) {
+    if (!delivery.delivery_input_id) continue;
+    let wake = getAcceptedSessionInput(delivery.delivery_input_id);
+    const seen = new Set<string>();
+    while (wake && !seen.has(wake.id)) {
+      seen.add(wake.id);
+      const continued = JSON.parse(wake.receipt_json ?? "{}").continuedAs;
+      if (typeof continued !== "string") break;
+      wake = getAcceptedSessionInput(continued);
+    }
+    if (!wake) {
+      outstanding ||= delivery.delivery_state === "pending";
+      continue;
+    }
+    const turn = wake.turn_id === null ? null : db.query("SELECT status,ended_at FROM turns WHERE id=?")
+      .get(wake.turn_id) as {status:string;ended_at:string|null} | null;
+    const receipt = JSON.parse(wake.receipt_json ?? "{}");
+    if (receipt.state === "canceled" || turn && turn.ended_at !== null && turn.status !== "parked") continue;
+    // A role can be rebound without moving its former session. Revoke only a provably
+    // unstarted wake. Admitted or uncertain work remains in its exact custody.
+    if (wake.session_id !== holderId && withdrawUnstartedServiceInput(wake.id,"Reader sorting moved to the newly bound standing agent.")) {
+      replaced = true;
+      continue;
+    }
+    outstanding = true;
   }
-  if (!wake) return previous.delivery_state === "pending" ? "outstanding" : "settled";
-  const turn = wake.turn_id === null ? null : db.query("SELECT status,ended_at FROM turns WHERE id=?")
-    .get(wake.turn_id) as {status:string;ended_at:string|null} | null;
-  const receipt = JSON.parse(wake.receipt_json ?? "{}");
-  if (receipt.state === "canceled" || turn && turn.ended_at !== null && turn.status !== "parked") return "settled";
-  // A role can be rebound without moving its former session. Revoke only a provably
-  // unstarted wake. Admitted or uncertain work remains in its exact custody.
-  if (wake.session_id !== row.session_id && withdrawUnstartedServiceInput(wake.id,"Reader sorting moved to the newly bound standing agent."))
-    return "replace";
-  return "outstanding";
+  return {outstanding,replaced};
 }
 
-async function observeReaderSorting(row: WatchRow, now: number, readQueue: () => Promise<Buffer>) {
+async function observeReaderSorting(now: number, readQueue: () => Promise<Buffer>) {
   // Read the count and hash from the same atomic Reader publication.
   const bytes = await readQueue();
   const {due} = JSON.parse(bytes.toString()) as {due?: number};
@@ -640,26 +655,26 @@ async function observeReaderSorting(row: WatchRow, now: number, readQueue: () =>
     type: "file", mode: "content-hash", size: bytes.length, mtimeMs: null,
     digest: createHash("sha256").update(bytes).digest("hex"), entryCount: null, entries: null,
   };
-  const changed = versionChange(JSON.parse(row.baseline_json) as PathVersion, current);
-  if (due > 0) {
-    const disposition = db.transaction(() => {
-      // The role may have changed while the publication was read.
-      const currentWatch = db.query("SELECT * FROM watches WHERE watch_id=?").get(row.watch_id) as WatchRow | null;
-      if (!currentWatch || !isOpen(currentWatch)) return "retired";
-      const wake = readerSortingWake(currentWatch);
-      if (wake === "outstanding") return wake;
-      if (wake !== "replace" && !changed && now < currentWatch.deadline_ms) return "unchanged";
-      settle(currentWatch.watch_id, "fired", {observedAt: now, now,
-        detail: `Reader has ${due} ${due === 1 ? "save" : "saves"} waiting to be sorted`, observed: {version: current}});
-      return "retired";
-    })();
-    if (disposition !== "retired") await markObserved(row, now);
-    return;
-  }
-  if (changed) update(row.watch_id, "baseline_json=?, baseline_mode=?", JSON.stringify(current), current.mode);
-  if (now >= row.deadline_ms) update(row.watch_id, "deadline_ms=?", now + READER_SORTING_LEASE_MS);
-  if (row.state === "accepted") update(row.watch_id, "state='observing'");
-  await markObserved(row, now);
+  const observed = db.transaction(() => {
+    // Resolve the role after the asynchronous read, in the same transaction that fires.
+    const watch = ensureReaderSortingWatch(now);
+    if (!watch) return null;
+    const {outstanding,replaced} = reconcileReaderSortingWakes(watch.session_id);
+    const changed = versionChange(JSON.parse(watch.baseline_json) as PathVersion, current);
+    if (due > 0) {
+      if (!outstanding && (replaced || changed || now >= watch.deadline_ms)) {
+        settle(watch.watch_id, "fired", {observedAt: now, now,
+          detail: `Reader has ${due} ${due === 1 ? "save" : "saves"} waiting to be sorted`, observed: {version: current}});
+        return null;
+      }
+    } else {
+      if (changed) update(watch.watch_id, "baseline_json=?, baseline_mode=?", JSON.stringify(current), current.mode);
+      if (now >= watch.deadline_ms) update(watch.watch_id, "deadline_ms=?", now + READER_SORTING_LEASE_MS);
+    }
+    if (watch.state === "accepted") update(watch.watch_id, "state='observing'");
+    return watch;
+  })();
+  if (observed) await markObserved(observed, now);
 }
 
 async function observeFile(row: WatchRow, now: number) {
@@ -819,7 +834,11 @@ function deliverPending(deps: WatchWorkerDeps, now: number) {
   const due = db.query("SELECT * FROM watches WHERE delivery_state='pending' AND (delivery_next_ms IS NULL OR delivery_next_ms<=?) ORDER BY terminal_at_ms LIMIT 20").all(now) as WatchRow[];
   for (const row of due) {
     try {
-      const session=getSessionById(row.session_id);
+      const managedReaderWake = isReaderSortingCondition(row.condition_json) && row.renew_ms !== null;
+      const accepted = managedReaderWake ? getAcceptedSessionInput(row.delivery_input_id!) : null;
+      const holder = managedReaderWake && !accepted ? ensureReaderSortingWatch(now) : null;
+      if (managedReaderWake && !accepted && !holder) continue;
+      const session=getSessionById(accepted?.session_id ?? holder?.session_id ?? row.session_id);
       const root=session&&sessionMetadata(session).inbox?inboxThreadRoot(row.session_id,row.origin_input_id):null;
       if(row.terminal_event!=='fired'&&root&&db.query('SELECT 1 FROM inbox_topic_roots WHERE root_input_id=?').get(root)){
         postForwardedThreadAnswer({inboxSessionId:row.session_id,eventId:row.delivery_input_id!,requestId:`watch:${row.watch_id}`,
@@ -833,13 +852,11 @@ function deliverPending(deps: WatchWorkerDeps, now: number) {
       // after a lost answer reaches the same input. A paused or archived session holds it.
       const admissionStarted = performance.now();
       const internal = row.origin_input_id.startsWith("reader-sorting:");
-      const accepted = isReaderSortingCondition(row.condition_json) && row.renew_ms !== null
-        ? getAcceptedSessionInput(row.delivery_input_id!) : null;
       if (accepted && JSON.parse(accepted.receipt_json ?? "{}").state === "canceled") {
         update(row.watch_id, "delivery_state='accepted',delivery_next_ms=NULL");
         continue;
       }
-      deps.admit({ sessionId: accepted?.session_id ?? row.session_id, inputId: row.delivery_input_id!, origin: "service",
+      deps.admit({ sessionId: accepted?.session_id ?? holder?.session_id ?? row.session_id, inputId: row.delivery_input_id!, origin: "service",
         sourceInputId: internal ? row.delivery_input_id! : row.origin_input_id,
         sourceRunId: internal ? row.delivery_input_id! : row.origin_run_id, requestId: row.delivery_input_id!, text: row.message_text!, threadReplyNotRequired: true });
       const admissionMs = performance.now() - admissionStarted;
@@ -896,7 +913,7 @@ export async function runWatchTick(deps: WatchWorkerDeps, now = Date.now(), read
     const watchStarted = performance.now();
     if (isReaderSortingCondition(row.condition_json) && row.renew_ms !== null) {
       if (row.watch_id === readerWatch?.watch_id) {
-        try { await observeReaderSorting(row, now, readReaderQueue); }
+        try { await observeReaderSorting(now, readReaderQueue); }
         catch (error) { log("warn", "reader_sorting_queue_unreadable", {watch_id: row.watch_id, ...errorFields(error)}); }
       }
       continue;

@@ -135,6 +135,35 @@ try {
   assert.equal(delivered.length,5,"the same retained wake eventually reaches the sorter without a restart");
   assert.equal(delivered[4],pending.delivery_input_id);
 
+  const recoveryAt = retry.delivery_next_ms + 1;
+  db.query("UPDATE watches SET state='expired',terminal_event='expired' WHERE delivery_input_id=?").run(delivered[4]);
+  db.query(`UPDATE watches SET state='cancelled' WHERE condition_json=? AND state IN ('accepted','observing')`)
+    .run(JSON.stringify({path:readerPath}));
+  await tick(recoveryAt);
+  assert.deepEqual(live(readerPath),[replacement.id],"the owner recreates a missing watch");
+  assert.equal(delivered.length,5,"legacy wake in another series survives recreation without duplication");
+  db.query("UPDATE turns SET status='done',ended_at=CURRENT_TIMESTAMP WHERE id=?").run(wakeInput(delivered[4]!).turn_id);
+  await tick(recoveryAt+1);
+  assert.equal(delivered.length,6,"when the retained legacy wake ends the current backlog is actionable");
+
+  const bind = (from:number,to:number) => {
+    updateSessionMetadata(from,{standingRole:null});
+    updateSessionMetadata(to,{standingRole:"reader-intake-sorting",projectName:"reader-intake-sorting",providerRunner:"reader-fixture"});
+  };
+  await runWatchTick(deps,recoveryAt+2,async()=>{
+    bind(replacement.id,sorter.id);
+    return Buffer.from(JSON.stringify({due:0}));
+  });
+  assert.equal(JSON.parse(wakeInput(delivered[5]!).receipt_json!).state,"canceled","an empty queue still releases the former sorter");
+  assert.equal(delivered.length,6,"handoff of an empty queue delivers no new wake");
+
+  await runWatchTick(deps,recoveryAt+3,async()=>{
+    bind(sorter.id,replacement.id);
+    return Buffer.from(JSON.stringify({due:1}));
+  });
+  assert.equal(delivered.length,7);
+  assert.equal(wakeInput(delivered[6]!).session_id,replacement.id,"the role is resolved after the queue read before admitting a wake");
+
   const [{acceptedInputAuthor,withCurrentAuthors},{inboxAttribution}] = await Promise.all([import("../src/session-message-author"),import("../src/inbox-attribution-read")]);
   const original = "https://example.test/reader-share";
   const source = {kind:"thinkering", recordedAt:"2026-11-19T06:05:25.641Z", metadata:{producer:"ios-share-extension",readerIntake:"fixture-intake"}};
