@@ -1,7 +1,7 @@
 import {db,executionChanged,getSessionById} from './state';
 import {getAcceptedSessionInput,sessionMetadata,updateSessionMetadata,nativeRunId,recordSessionEvent} from './session-inputs';
 import {inboxThreadRoot} from './session-inbox';
-import {questionsDeclaredByRun,readsForTurn,type ReadingText} from './session-topics';
+import {questionsDeclaredByRun,readsForTurn,waitingQuestionsFiledByRun,type ReadingText} from './session-topics';
 import {log} from './log';
 import {consumeThreadNotification,dispatchedFromInput,messageAlreadyNotified,notifyAgentPost,threadRangThisRun} from './thread-notifications';
 import {sessionAuthor} from './session-message-author';
@@ -171,7 +171,11 @@ export function recordTurnOutcome(input:{eventId:string;sessionId:number;turnId:
   if(question) {
     const answer=meta.inbox
       ?readsForTurn(input.sessionId,input.turnId,new Set([inputId])).at(-1):null;
-    const rang=threadRangThisRun(input.sessionId,inputId,runId);
+    // A run that filed its question has already put it in a thread: the notice is that
+    // question's, at that thread, and it rings at most once (waitingQuestionsFiledByRun).
+    const filed=declared?waitingQuestionsFiledByRun(input.sessionId,input.turnId,runId!):[];
+    const filedTarget=filed.at(-1)??null;
+    const rang=threadRangThisRun(input.sessionId,inputId,runId)||filed.some(question=>question.notified);
     const notificationInputId=outcome==='response'&&answer&&!dispatchedFromInput(input.inputId)
       ?consumeThreadNotification(input.sessionId,inputId,answer.messageId,runId):null;
     const alreadyNotified=returnedDecision||!!answer&&messageAlreadyNotified(input.sessionId,answer.messageId)
@@ -182,8 +186,9 @@ export function recordTurnOutcome(input:{eventId:string;sessionId:number;turnId:
     // The attention event is what a client lists: the question and the input (in the
     // Inbox, the thread) it opens.
     if(!alreadyNotified)db.query('INSERT INTO session_owner_events(event_id,session_id,input_id,turn_id,kind,payload_json) VALUES(?,?,?,?,?,?)')
-      .run(`needs_you:${input.eventId}`,input.sessionId,inputColumn,input.turnId,'needs_you',JSON.stringify({outcome:outcome,
-        question:notificationInputId?answer!.text.trim().slice(0,2000):question,inputId,generation,runId,
+      .run(`needs_you:${input.eventId}`,input.sessionId,filedTarget?(getAcceptedSessionInput(filedTarget.root)?filedTarget.root:null):inputColumn,input.turnId,'needs_you',JSON.stringify({outcome:outcome,
+        question:notificationInputId?answer!.text.trim().slice(0,2000):question,inputId:filedTarget?.root??inputId,generation,runId,
+        ...(filedTarget?{topicId:filedTarget.topicId,questionId:filedTarget.questionId,outcomeInputId:inputId}:{}),
         ...(outcome==='needs_you'&&input.todoId?{todoId:input.todoId}:{}),
         ...(author?.agentName?{agentName:author.agentName}:{}),...(author?.title?{taskTitle:author.title}:{}),
         ...(answer?{postId:answer.messageId}:{}),

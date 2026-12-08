@@ -969,7 +969,12 @@ pending-reply comparisons keep their meaning. A retry with the same action ID re
 receipt.
 
 **An end-of-turn `needs_you`/`response` marker in the Inbox never files itself.** When the
-run declared or revised a question (`topics questions`), the marker adds nothing. Otherwise
+run declared or revised a question (`topics questions`), the marker adds nothing: no unfiled
+entry, and no second phone notice. The filed question's own notice is the one ring; if none of
+the run's waiting questions has rung, the outcome's one notice carries that question's thread
+root, `topicId` and `questionId`, never the turn's own input. A turn started by an agent's
+return sits in no thread, so a notice keyed to it opened Being sorted (2026-12-08, the
+"Please unlock your iPhone." waves question; `filed-question-outcome-notice-fixture.ts`). Otherwise
 the entry is held **unfiled**, in no thread, on `topics list`'s `sorting.attention` (with the
 thread its turn started from as `startedFrom`, a suggestion only — filing by that thread put
 two questions about the Mac capture bar under "Signing my other accounts in"). The router files
