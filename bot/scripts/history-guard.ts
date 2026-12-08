@@ -162,7 +162,7 @@ try {
   const nativeUpdate=process.platform==='darwin'&&((command??'')+' '+String(input.code??'')).includes('mac-update-ax.swift');
   const nativeFocus=process.platform==='darwin'&&((command??'')+' '+String(input.code??'')).includes('mac-focus-ax.swift');
   const liftable=reason&&!refusedMessages&&process.platform==='darwin'&&typeof hook.session_id==='string'&&hook.session_id
-    &&(nativeUpdate||nativeFocus||macSurfaceRefusal({...surface,need:{kind:'ios-native'}})!==reason);
+    &&(nativeUpdate||nativeFocus||['ios-native','mac-app'].some(kind=>macSurfaceRefusal({...surface,need:{kind}})!==reason));
   if((liftable||computerUse||nativeUpdate||nativeFocus)&&typeof hook.session_id==='string'&&hook.session_id){
     const owner=await askOwnerForMacNeed(hook.session_id);
     const recorded=owner.answered?owner.need:null;
