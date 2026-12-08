@@ -606,8 +606,7 @@ function record(sessionId:number,inputId:string,turnId:number|null,change:Change
     if(!session)return;
     refreshRootMemo();
     for(const question of newlyWaiting) {
-      const source=question.sources.find(id=>rootOf(session.id,id));
-      const root=(source?rootOf(session.id,source):null)??topicRoots(question.topicId).at(-1)??null;
+      const root=questionThreadRoot(session.id,question);
       if(!root)continue;
       const postId=question.sources.find(id=>db.query("SELECT 1 FROM session_owner_events WHERE event_id=? AND session_id=? AND kind IN ('post','result')").get(id,session.id))??null;
       if(postId&&messageAlreadyNotified(session.id,postId))continue;
@@ -1312,6 +1311,43 @@ export function expireQuestionsForFinalReply(input:{workerSessionId:number|strin
     ended+=questions.length;
   }
   return ended;
+}
+
+/** The thread a question's notice opens: the thread of its source message, else its topic's latest root. */
+function questionThreadRoot(sessionId:number,question:StoredQuestion):string|null {
+  const source=question.sources.find(id=>rootOf(sessionId,id));
+  return (source?rootOf(sessionId,source):null)??topicRoots(question.topicId).at(-1)??null;
+}
+
+/**
+ * The questions this run filed or revised that still wait on him, oldest first, each with the
+ * thread its notice opens and whether a notice already rang for it. A turn that filed its
+ * question and then declared needs_you is one question: its notice is the question's own, in
+ * the question's thread. On 2026-12-08 the Inbox router, working an agent's return (an input in
+ * no thread), filed "Please unlock your iPhone." in the waves thread and then declared needs_you;
+ * the outcome rang a second time keyed to the return, and tapping it opened Being sorted.
+ */
+export function waitingQuestionsFiledByRun(sessionId:number,runId:string):{questionId:string;topicId:string;root:string;notified:boolean}[] {
+  const ids=new Set<string>();
+  for(const row of db.query(`SELECT payload_json FROM session_owner_events WHERE session_id=? AND kind='topic_question'
+    AND json_extract(payload_json,'$.by.runId')=? ORDER BY sequence`).all(sessionId,runId) as {payload_json:string}[])
+    for(const question of JSON.parse(row.payload_json).questions??[])if(typeof question?.questionId==='string')ids.add(question.questionId);
+  const session=inboxSession();
+  if(!session||!ids.size)return [];
+  refreshRootMemo();
+  const waiting=[];
+  for(const questionId of ids) {
+    const row=db.query('SELECT * FROM inbox_questions WHERE question_id=?').get(questionId) as any|null;
+    if(!row)continue;
+    const question=toStoredQuestion(row);
+    if(!awaitingHim(question))continue;
+    const root=questionThreadRoot(session.id,question);
+    if(!root)continue;
+    const notified=!!db.query("SELECT 1 FROM session_owner_events WHERE session_id=? AND kind='needs_you' AND json_extract(payload_json,'$.questionId')=? LIMIT 1")
+      .get(session.id,questionId)||threadRangThisRun(session.id,root,runId);
+    waiting.push({questionId,topicId:question.topicId,root,notified});
+  }
+  return waiting;
 }
 
 /** Whether this run declared or revised a question, so its end-of-turn marker adds no second copy. */
