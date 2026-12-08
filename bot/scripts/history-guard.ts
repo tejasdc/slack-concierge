@@ -162,7 +162,7 @@ try {
   const nativeUpdate=process.platform==='darwin'&&((command??'')+' '+String(input.code??'')).includes('mac-update-ax.swift');
   const nativeFocus=process.platform==='darwin'&&((command??'')+' '+String(input.code??'')).includes('mac-focus-ax.swift');
   const liftable=reason&&!refusedMessages&&process.platform==='darwin'&&typeof hook.session_id==='string'&&hook.session_id
-    &&(nativeUpdate||nativeFocus||macSurfaceRefusal({...surface,need:'ios-native'})!==reason);
+    &&(nativeUpdate||nativeFocus||['ios-native','mac-app'].some(kind=>macSurfaceRefusal({...surface,need:{kind}})!==reason));
   if((liftable||computerUse||nativeUpdate||nativeFocus)&&typeof hook.session_id==='string'&&hook.session_id){
     const owner=await askOwnerForMacNeed(hook.session_id);
     const recorded=owner.answered?owner.need:null;
@@ -170,7 +170,7 @@ try {
     // use the owner's current source-bound grant even when that category matches.
     if((computerUse||nativeUpdate||nativeFocus)&&!owner.answered)reason=OWNER_UNREACHABLE_REFUSAL;
     else if(computerUse||nativeUpdate||nativeFocus)reason=macSurfaceRefusal({...surface,need:recorded??''});
-    else if(recorded&&recorded.kind!==(process.env.CONCIERGE_MAC_NEED??''))reason=macSurfaceRefusal({...surface,need:recorded});
+    else if(recorded)reason=macSurfaceRefusal({...surface,need:recorded});
   }
   if(computerUse&&(!hook.session_id||typeof hook.session_id!=='string'))reason=macSurfaceRefusal({...surface,need:''});
   if(nativeUpdate&&(!hook.session_id||typeof hook.session_id!=='string'))reason=macSurfaceRefusal({...surface,need:''});

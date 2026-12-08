@@ -3,9 +3,18 @@
 The Mac owner now refuses new or addressed peer work without a named Mac-only need. The
 request must state the relevant native iOS, Mac app, Mac file, Mac screen, Messages, or
 explicit human Mac need. A pre-tool hook also refuses common browser and foreground-control
-commands in Claude and Codex turns, including server SSH commands aimed at the Mac. It allows
-background Simulator command-line automation only with a native iOS need on that accepted
-turn. Codex Computer Use also requires a recorded desktop-capable need, and Claude in
+commands in Claude and Codex turns, including server SSH commands aimed at the Mac.
+The guard refuses direct SSH Simulator actions, Xcode tests, and SSH shells that read
+programs from standard input. The source hook can inspect the submitted command but
+cannot attest the contents of an input stream. Use a peer request with a specific
+`ios-native` reason, then run background Simulator or Xcode tests in the admitted
+Mac session. The Mac hook asks the owner for the active need before allowing the
+recognized action; a shell environment value is insufficient. Xcode tests that
+explicitly target macOS by destination or by SDK alone use the accepted Mac app need. Ordinary SSH reads
+and data transfers that do not hand input to a shell can still use SSH.
+The hook governs recognized calls through the managed agent entrance.
+See the [incident record](../incidents/2026-12-08-mac-simulator-test-admission.md).
+Codex Computer Use also requires a recorded desktop-capable need, and Claude in
 Chrome remains refused because it controls his personal browser. A Concierge
 session reply command may carry browser or Computer Use diagnostics as quoted report
 text: the hook parses one standalone reply command before applying Mac action rules to

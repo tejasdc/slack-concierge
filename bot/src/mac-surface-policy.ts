@@ -62,6 +62,100 @@ await thnkrRetirementNewWindowApp.getAXStateAndScreenshot({disableDiffing:true})
 
 type RecordedNeed=string|{kind:string;why?:string;humanInputId?:string;effectScope?:string;updateAuthorization?:boolean;focusAuthorization?:boolean};
 
+const MAC_SSH_DESTINATION=/^(?:ssh:\/\/)?(?:[^@/\s]+@)?100\.90\.183\.122(?::\d+)?$/;
+const SSH_VALUE_OPTIONS=new Set('B b c D E e F I i J L l m O o P p R S W w'.split(' '));
+const SHELL_NAMES=new Set(['bash','zsh','sh','dash','ksh']);
+const SHELL_VALUE_OPTIONS=new Set(['-o','+o','-O','+O','--init-file','--rcfile']);
+const COMMAND_WRAPPERS=new Set(['command','exec','env','nohup','time','nice','timeout']);
+const SIMULATOR_COMMAND= /\b(?:xcrun\s+simctl\s+(?:boot|launch|io|ui|create|install|push|openurl)|safaridriver\b|scripts\/ios-look\.mjs\b)/i;
+const XCODE_VALUE_OPTIONS=new Set(['-project','-workspace','-scheme','-target','-configuration','-sdk',
+  '-destination','-destination-timeout','-derivedDataPath','-resultBundlePath','-testPlan','-xctestrun',
+  '-arch','-xcconfig','-jobs','-parallel-testing-enabled','-parallel-testing-worker-count','-enableCodeCoverage']);
+
+function commandWords(source:string):string[][] {
+  return parseShell(source).map(({words})=>{
+    const args=words.map(({text})=>text);
+    let executable=0;
+    for(;executable<args.length;executable++){
+      const word=args[executable]!;
+      if(/^\w+=/.test(word))continue;
+      const name=word.split('/').at(-1)!;
+      if(!COMMAND_WRAPPERS.has(name))break;
+      if(name==='nice'&&args[executable+1]==='-n')executable+=2;
+      if(name==='timeout'&&/^\d/.test(args[executable+1]??''))executable++;
+    }
+    return args.slice(executable);
+  });
+}
+
+function macSshCommands(source:string):string[] {
+  if(!/\bssh\b/.test(source))return [];
+  return commandWords(source).flatMap(([executable,...args])=>{
+    if(executable?.split('/').at(-1)!=='ssh')return [];
+    let destination:string|undefined;
+    let optionsEnded=false;
+    let index=0;
+    for(;index<args.length;index++){
+      const option=args[index]!;
+      if(!optionsEnded&&option==='--'){optionsEnded=true;continue;}
+      if(optionsEnded||!option.startsWith('-')){
+        if(destination!==undefined)break;
+        destination=option;
+        continue;
+      }
+      // Options may be clustered. A value-taking letter uses the rest of the
+      // word, or consumes the next word when it is the last letter. OpenSSH
+      // accepts client options up to the first remote command word.
+      const valueOption=[...option.slice(1)].findIndex(letter=>SSH_VALUE_OPTIONS.has(letter));
+      const flags=option.slice(1,valueOption<0?undefined:valueOption+1);
+      if(/[GN]/.test(flags))return [];
+      if(valueOption>=0&&valueOption===option.length-2)index++;
+    }
+    return MAC_SSH_DESTINATION.test(destination??'')?[args.slice(index).join(' ').trim()]:[];
+  });
+}
+
+function readsShellProgramFromStdin(source:string):boolean {
+  return !source||commandWords(source).some(([executable,...args])=>{
+    if(!SHELL_NAMES.has(executable?.split('/').at(-1)??''))return false;
+    let operand=0;
+    for(;operand<args.length;operand++){
+      const option=args[operand]!;
+      if(option==='--'){operand++;break;}
+      if(!/^[+-].+/.test(option))break;
+      if(SHELL_VALUE_OPTIONS.has(option)){operand++;continue;}
+      if(/^-[^-]*c/.test(option))return false;
+      if(/^-[^-]*s/.test(option))return true;
+    }
+    return operand>=args.length||['-','/dev/stdin','/dev/fd/0'].includes(args[operand]!);
+  });
+}
+
+function xcodeTestNeeds(source:string):Array<'ios-native'|'mac-app'> {
+  if(!/\bxcodebuild\b/.test(source))return [];
+  return commandWords(source).flatMap(([executable,...args])=>{
+    if(executable?.split('/').at(-1)!=='xcodebuild')return [];
+    const destinations:string[]=[];
+    let sdk='';
+    let runsTests=false;
+    for(let i=0;i<args.length;i++){
+      const arg=args[i]!;
+      if(arg==='test'||arg==='test-without-building')runsTests=true;
+      if(XCODE_VALUE_OPTIONS.has(arg)){
+        if(arg==='-destination')destinations.push(args[i+1]??'');
+        if(arg==='-sdk')sdk=args[i+1]??'';
+        i++;
+      }
+    }
+    if(!runsTests)return [];
+    const macOnly=destinations.length
+      ? destinations.every(value=>/(?:^|,)\s*platform=macOS(?:,|$)/i.test(value))
+      : /^macosx(?:\d+(?:\.\d+)*)?$/i.test(sdk)
+        || /\/MacOSX(?:\d+(?:\.\d+)*)?\.sdk\/?$/i.test(sdk);
+    return [macOnly?'mac-app':'ios-native'];
+  });
+}
+
 function authorizedFocusNeed(need:RecordedNeed,toolName:string):need is Exclude<RecordedNeed,string> {
   return typeof need!=='string'&&need.kind==='mac-app'&&need.focusAuthorization===true
     &&need.effectScope==='work'&&typeof need.why==='string'
@@ -299,7 +393,8 @@ export function macSurfaceRefusal(input:{command:string|null;toolName:string;too
     if(reply==='safe')return null;
     if(reply==='unsafe')return 'Shell expansions in a Concierge reply are refused on Tejas’s Mac. Send the diagnostic as literal text.';
   }
-  const remote=/\bssh\b[^\n]{0,400}\btejasdc@(?:100\.90\.183\.122|[\w.-]+)\b/i.test(source);
+  const macCommands=macSshCommands(source);
+  const remote=macCommands.length>0;
   if(platform!=='darwin'&&!remote)return null;
   if(remote&&/\bagent-browser\s+(?!skills\b)(?:--[^\s]+\s+)*(?:open|click|fill|type|connect|tab|eval|snapshot|screenshot)\b|\bplaywright\s+(?:open|codegen|test)\b/i.test(source))
     return 'Browser control through SSH to Tejas’s Mac is refused. Send a recorded browser-fallback request to the Mac owner.';
@@ -309,7 +404,6 @@ export function macSurfaceRefusal(input:{command:string|null;toolName:string;too
   const focus=new RegExp(action+'(?:/usr/bin/)?open\\s+(?!-g(?:\\s|$))[^\\n;|]+','i');
   const simulatorUi=new RegExp(action+'(?:/usr/bin/)?open\\s+[^\\n;|]*\\bSimulator(?:\\.app)?\\b','i');
   const appControl=/\b(?:osascript|cliclick|pyautogui|cua_repl|computer\.use|skycomputeruse)\b/i;
-  const simulator=/\b(?:xcrun\s+simctl\s+(?:boot|launch|io|ui|create|install|push|openurl)|safaridriver\b|scripts\/ios-look\.mjs\b)/i;
   if(/computer|desktop|screen/i.test(tool)&&!/(?:screenshot|read)/i.test(tool)&&!COMPUTER_CONTROL.test(tool))
     return 'Mac desktop control is refused because it can take focus. Use a background Mac capability for a specific Mac-only need.';
   if(browserCli.test(source)||chrome.test(source)||simulatorUi.test(source))
@@ -318,7 +412,14 @@ export function macSurfaceRefusal(input:{command:string|null;toolName:string;too
     return 'A Mac agent cannot take the foreground app or control Tejas’s browser. Use a background Mac action for the exact Mac-only task.';
   if(new RegExp(action+'(?:/usr/bin/)?open\\s+-g\\b','i').test(source)&&!kind)
     return 'A background Mac app launch needs an accepted Mac-only reason on this exact request.';
-  if(simulator.test(source)&&kind!=='ios-native')
+  if(macCommands.some(readsShellProgramFromStdin))
+    return 'Sending a shell program through SSH to Tejas’s Mac is refused. For native iOS tests, send a Mac request recording the specific reason the tests need the Mac.';
+  if(macCommands.some(command=>SIMULATOR_COMMAND.test(command)||xcodeTestNeeds(command).length))
+    return 'Simulator and Xcode tests over SSH require a work request to the Mac owner recording why the tests need the Mac. Run the tests from that Mac session.';
+  const testNeeds=xcodeTestNeeds(source);
+  if((SIMULATOR_COMMAND.test(source)||testNeeds.includes('ios-native'))&&(typeof need==='string'||kind!=='ios-native'))
     return 'Simulator and iOS Safari automation require an accepted Mac-only iOS need on this exact request. Ordinary phone-size checks run on the server.';
+  if(testNeeds.includes('mac-app')&&(typeof need==='string'||kind!=='mac-app'))
+    return 'Xcode tests targeting macOS require an accepted Mac app need on this exact request.';
   return null;
 }
