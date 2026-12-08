@@ -173,7 +173,7 @@ export function recordTurnOutcome(input:{eventId:string;sessionId:number;turnId:
       ?readsForTurn(input.sessionId,input.turnId,new Set([inputId])).at(-1):null;
     // A run that filed its question has already put it in a thread: the notice is that
     // question's, at that thread, and it rings at most once (waitingQuestionsFiledByRun).
-    const filed=declared?waitingQuestionsFiledByRun(input.sessionId,runId!):[];
+    const filed=declared?waitingQuestionsFiledByRun(input.sessionId,input.turnId,runId!):[];
     const filedTarget=filed.at(-1)??null;
     const rang=threadRangThisRun(input.sessionId,inputId,runId)||filed.some(question=>question.notified);
     const notificationInputId=outcome==='response'&&answer&&!dispatchedFromInput(input.inputId)

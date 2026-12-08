@@ -1327,10 +1327,11 @@ function questionThreadRoot(sessionId:number,question:StoredQuestion):string|nul
  * no thread), filed "Please unlock your iPhone." in the waves thread and then declared needs_you;
  * the outcome rang a second time keyed to the return, and tapping it opened Being sorted.
  */
-export function waitingQuestionsFiledByRun(sessionId:number,runId:string):{questionId:string;topicId:string;root:string;notified:boolean}[] {
+export function waitingQuestionsFiledByRun(sessionId:number,turnId:number,runId:string):{questionId:string;topicId:string;root:string;notified:boolean}[] {
   const ids=new Set<string>();
-  for(const row of db.query(`SELECT payload_json FROM session_owner_events WHERE session_id=? AND kind='topic_question'
-    AND json_extract(payload_json,'$.by.runId')=? ORDER BY sequence`).all(sessionId,runId) as {payload_json:string}[])
+  // By turn through its index: scanning every question event of the Inbox runs on the owner loop.
+  for(const row of db.query(`SELECT payload_json FROM session_owner_events INDEXED BY session_owner_events_turn_kind WHERE turn_id=? AND kind='topic_question'
+    AND session_id=? AND json_extract(payload_json,'$.by.runId')=? ORDER BY sequence`).all(turnId,sessionId,runId) as {payload_json:string}[])
     for(const question of JSON.parse(row.payload_json).questions??[])if(typeof question?.questionId==='string')ids.add(question.questionId);
   const session=inboxSession();
   if(!session||!ids.size)return [];
@@ -1343,8 +1344,10 @@ export function waitingQuestionsFiledByRun(sessionId:number,runId:string):{quest
     if(!awaitingHim(question))continue;
     const root=questionThreadRoot(session.id,question);
     if(!root)continue;
-    const notified=!!db.query("SELECT 1 FROM session_owner_events WHERE session_id=? AND kind='needs_you' AND json_extract(payload_json,'$.questionId')=? LIMIT 1")
-      .get(session.id,questionId)||threadRangThisRun(session.id,root,runId);
+    // Its own notice (record() above), a ring this run already made in that thread, or a source
+    // post that already rang: each is the one push, and the outcome adds none.
+    const notified=!!db.query('SELECT 1 FROM session_owner_events WHERE event_id=?').get(`needs_you:question:${questionId}`)
+      ||threadRangThisRun(session.id,root,runId)||question.sources.some(id=>messageAlreadyNotified(session.id,id));
     waiting.push({questionId,topicId:question.topicId,root,notified});
   }
   return waiting;
