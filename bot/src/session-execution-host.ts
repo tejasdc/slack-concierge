@@ -29,7 +29,7 @@ import {runOutsideCodexTurn,type OutsideRun} from './outside-codex';
 import {outsideCodexPromptContent} from './outside-codex';
 import type {ProviderId} from './state';
 import {thinkeringConfigured} from './thinkering-capability-target';
-import {SessionCapabilityClient,ChatGptDispatchError,chatGptCapabilities,type ChatGptAdmission,type CapabilityEvidence,type ChatGptReceipt} from './session-capability-client';
+import {SessionCapabilityClient,ChatGptDispatchError,chatGptQuestionOutcomeCode,chatGptCapabilities,type ChatGptAdmission,type CapabilityEvidence,type ChatGptReceipt} from './session-capability-client';
 import {completeNativeFork,readNativeForkPin,type NativeForkPin} from './native-session-controls';
 import {readRetainedNativeResult} from './turn-recovery';
 import {isProcessIdentityAlive} from './runtime-identity';
@@ -127,6 +127,10 @@ function noteChatgptChannelFailure(error:unknown,sessionId:number,dispatchAttemp
   // again is. A send that failed choosing Pro and then went through 30 seconds later woke the
   // repair agent on 2026-11-03.
   if(dispatchAttempt<=1&&error instanceof ProviderDispatchError&&error.failureClass==='retryable')return;
+  // One question's own confirmed outcome (an answer still unfinished at the cutoff) proves the
+  // channel was working; its asking agent is told through its answer duty, not the repair agent.
+  const questionOutcome=chatGptQuestionOutcomeCode(error);
+  if(questionOutcome){log('info','chatgpt_question_outcome_not_channel',{code:questionOutcome,session_id:sessionId});return;}
   const text=error instanceof Error?error.message:String(error);
   const suppressedCodes=['CHATGPT_RATE_LIMITED','CAPABILITY_OWNER_LOST','CAPABILITY_OBSERVATION_ABORTED','CHATGPT_OBSERVATION_STOPPED','CHATGPT_NOT_SENT'];
   if(error instanceof ChatGptDispatchError&&suppressedCodes.includes(error.evidence.code))return;

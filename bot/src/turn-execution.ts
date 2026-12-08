@@ -57,7 +57,7 @@ import {
 } from "./provider-failures";
 import {queueTurnContinuation} from './session-inputs';
 import {forgetHostedExecution} from './executions';
-import { ChatGptDispatchError } from './session-capability-client';
+import { ChatGptDispatchError, chatGptQuestionOutcomeCode } from './session-capability-client';
 import type { AgentProvider } from "./providers";
 import { slackCall } from "./rate-limit";
 import { CONCIERGE_SESSION_RESPONSE_CONTRACT } from "./response-contract";
@@ -1603,11 +1603,15 @@ export async function executeAgentTurn(input: TurnExecutionInput): Promise<TurnE
       // A rejected model is a property of this session's binding, not of the Google
       // account. The request below fails with the provider's reason, but it must not
       // trip an account-wide breaker that would describe healthy Google work as down.
-      if (invalidGoogleModel || claudeConversationRefused) retryable = false;
+      // Likewise one ChatGPT question's own confirmed outcome (an answer still unfinished at the
+      // cutoff) ends that turn only: it is never replayed, and it must not trip or describe the
+      // shared ChatGPT account breaker. Its asking agent hears through its answer duty.
+      const chatgptQuestionOutcome = input.providerId === 'chatgpt' && chatGptQuestionOutcomeCode(error) !== null;
+      if (invalidGoogleModel || claudeConversationRefused || chatgptQuestionOutcome) retryable = false;
       // Sign-in and allowance holds have their own release signals, so they do not
       // consume a timed provider-request retry budget.
       if (replaySafe && !authWait && !googleUsageWait && !runnerAccountReadingWait && heldUntilMs === null && !switchClaudeAccount &&
-        !invalidGoogleModel && !chatgptNeverSent && !claudeConversationRefused && !structuredFailure?.threadWriterConflict) {
+        !invalidGoogleModel && !chatgptNeverSent && !claudeConversationRefused && !chatgptQuestionOutcome && !structuredFailure?.threadWriterConflict) {
         const failure = retryable
           ? { kind: 'transient' as const, reason: message, retryAtMs: heldUntilMs,
               restartSignal: 'the account answers or a retry is requested' }

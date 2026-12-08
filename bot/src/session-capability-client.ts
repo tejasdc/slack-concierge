@@ -221,6 +221,20 @@ export class ChatGptDispatchError extends ProviderDispatchError {
   }
 }
 
+/**
+ * A confirmed terminal outcome of one question that ChatGPT took and that this channel kept
+ * reading: the question's own result, not a fault of the shared channel or account. Its code, or
+ * null. Thinkering closes an answer still unfinished three hours after Send; reading it that long
+ * proves the browser, sign-in and conversation worked. On 2026-12-08 one such cutoff was reported
+ * as a ChatGPT channel failure and as "the chatgpt account's work stopped" while four nearby runs,
+ * three sent later, completed. CHATGPT_MODEL_MISMATCH stays a channel fault on purpose: Pro being
+ * served by another model is the repair agent's to investigate.
+ */
+export function chatGptQuestionOutcomeCode(error: unknown): string | null {
+  if (!(error instanceof ChatGptDispatchError) || error.evidence.uncertain || error.evidence.code !== "CHATGPT_RUN_FAILED") return null;
+  return /^CHATGPT_ANSWER_UNFINISHED\b/.exec(error.evidence.message)?.[0] ?? null;
+}
+
 /** The reset instant Thinkering reports with CHATGPT_PRO_LIMIT_REACHED, or null. */
 export function chatGptLimitResetMs(message: string): number | null {
   if (!/\bCHATGPT_PRO_LIMIT_REACHED\b/.test(message)) return null;
