@@ -188,6 +188,10 @@ approval or text code for that browser is handled there; it is not evidence of a
 server. Native iOS Safari touch and selection, Xcode, Messages, a Mac-only file or app, its
 physical screen, and Tejas's explicit Mac requests can use the Mac. New and addressed Mac work
 requires `--machine-need` with a specific reason; the receiving owner checks it.
+For native iOS tests use `--machine-need ios-native:<specific reason Xcode or native iOS is required>`
+on the Mac peer request. Run the tests from the accepted Mac session, where the guard
+verifies that request with the owner. Direct SSH test invocations and shells accepting
+programs over SSH standard input are refused before execution.
 The tool guard on the Mac reads the need from its run's environment and, before a refusal stands,
 asks the Mac owner for the need of the run holding that conversation. The newest ordinary
 need wins, while an exact open provider renewal admitted to that run remains available

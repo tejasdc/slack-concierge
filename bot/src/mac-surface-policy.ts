@@ -62,6 +62,21 @@ await thnkrRetirementNewWindowApp.getAXStateAndScreenshot({disableDiffing:true})
 
 type RecordedNeed=string|{kind:string;why?:string;humanInputId?:string;effectScope?:string;updateAuthorization?:boolean;focusAuthorization?:boolean};
 
+const MAC_SSH_DESTINATION= /^(?:ssh:\/\/)?(?:tejasdc@[\w.-]+|100\.90\.183\.122)(?::\d+)?$/i;
+const SSH_STDIN_SHELL= /(?:^|[;&|]\s*|\bexec\s+)(?:\/(?:[^/\s]+\/)*?)?(?:bash|zsh|sh|dash|ksh)(?:\s*$|\s+(?:-[a-z]*s[a-z]*(?=\s|$)|\/dev\/(?:stdin|fd\/0)\b))/i;
+const SIMULATOR_COMMAND= /\b(?:xcrun\s+simctl\s+(?:boot|launch|io|ui|create|install|push|openurl)|safaridriver\b|scripts\/ios-look\.mjs\b)/i;
+const XCODE_TEST= /\bxcodebuild\b[^;|\n]*?\s(?:test|test-without-building)(?=\s|[;'"]|$)/i;
+
+function macSshCommands(source:string):string[] {
+  if(!/\bssh\b/.test(source))return [];
+  return parseShell(source).flatMap(({words})=>{
+    const ssh=words.findIndex(({text})=>text.split('/').at(-1)==='ssh');
+    if(ssh<0)return [];
+    const host=words.findIndex(({text},index)=>index>ssh&&MAC_SSH_DESTINATION.test(text));
+    return host<0?[]:[words.slice(host+1).map(({text})=>text).join(' ').trim()];
+  });
+}
+
 function authorizedFocusNeed(need:RecordedNeed,toolName:string):need is Exclude<RecordedNeed,string> {
   return typeof need!=='string'&&need.kind==='mac-app'&&need.focusAuthorization===true
     &&need.effectScope==='work'&&typeof need.why==='string'
@@ -299,7 +314,8 @@ export function macSurfaceRefusal(input:{command:string|null;toolName:string;too
     if(reply==='safe')return null;
     if(reply==='unsafe')return 'Shell expansions in a Concierge reply are refused on Tejas’s Mac. Send the diagnostic as literal text.';
   }
-  const remote=/\bssh\b[^\n]{0,400}\btejasdc@(?:100\.90\.183\.122|[\w.-]+)\b/i.test(source);
+  const macCommands=macSshCommands(source);
+  const remote=macCommands.length>0;
   if(platform!=='darwin'&&!remote)return null;
   if(remote&&/\bagent-browser\s+(?!skills\b)(?:--[^\s]+\s+)*(?:open|click|fill|type|connect|tab|eval|snapshot|screenshot)\b|\bplaywright\s+(?:open|codegen|test)\b/i.test(source))
     return 'Browser control through SSH to Tejas’s Mac is refused. Send a recorded browser-fallback request to the Mac owner.';
@@ -309,7 +325,6 @@ export function macSurfaceRefusal(input:{command:string|null;toolName:string;too
   const focus=new RegExp(action+'(?:/usr/bin/)?open\\s+(?!-g(?:\\s|$))[^\\n;|]+','i');
   const simulatorUi=new RegExp(action+'(?:/usr/bin/)?open\\s+[^\\n;|]*\\bSimulator(?:\\.app)?\\b','i');
   const appControl=/\b(?:osascript|cliclick|pyautogui|cua_repl|computer\.use|skycomputeruse)\b/i;
-  const simulator=/\b(?:xcrun\s+simctl\s+(?:boot|launch|io|ui|create|install|push|openurl)|safaridriver\b|scripts\/ios-look\.mjs\b)/i;
   if(/computer|desktop|screen/i.test(tool)&&!/(?:screenshot|read)/i.test(tool)&&!COMPUTER_CONTROL.test(tool))
     return 'Mac desktop control is refused because it can take focus. Use a background Mac capability for a specific Mac-only need.';
   if(browserCli.test(source)||chrome.test(source)||simulatorUi.test(source))
@@ -318,7 +333,11 @@ export function macSurfaceRefusal(input:{command:string|null;toolName:string;too
     return 'A Mac agent cannot take the foreground app or control Tejas’s browser. Use a background Mac action for the exact Mac-only task.';
   if(new RegExp(action+'(?:/usr/bin/)?open\\s+-g\\b','i').test(source)&&!kind)
     return 'A background Mac app launch needs an accepted Mac-only reason on this exact request.';
-  if(simulator.test(source)&&kind!=='ios-native')
+  if(macCommands.some(command=>!command||SSH_STDIN_SHELL.test(command)))
+    return 'Sending a shell program through SSH to Tejas’s Mac is refused. For native iOS tests, send a Mac request recording the specific reason the tests need the Mac.';
+  if(macCommands.some(command=>SIMULATOR_COMMAND.test(command)||XCODE_TEST.test(command)))
+    return 'Simulator and Xcode tests over SSH require a native iOS work request to the Mac owner. Run the tests from that Mac session.';
+  if((SIMULATOR_COMMAND.test(source)||XCODE_TEST.test(source))&&(typeof need==='string'||kind!=='ios-native'))
     return 'Simulator and iOS Safari automation require an accepted Mac-only iOS need on this exact request. Ordinary phone-size checks run on the server.';
   return null;
 }

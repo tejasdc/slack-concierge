@@ -4,7 +4,7 @@ import {acceptedMachineNeed,parseMachineNeed} from '../src/machine-need';
 import {parseShell} from '../src/history-rewrite-policy';
 import {deviceQuestionNamesPhysicalPrerequisite} from '../src/agent-reachable-app-question';
 
-const check=(command:string,need='',platform='darwin',toolName='Bash')=>
+const check=(command:string,need:Parameters<typeof macSurfaceRefusal>[0]['need']='',platform='darwin',toolName='Bash')=>
   macSurfaceRefusal({command,need,platform,toolName,toolInput:{command}});
 
 assert.equal(parseMachineNeed('ios-native:iPhone Safari selection handles after touch').kind,'ios-native');
@@ -32,7 +32,21 @@ assert.match(check('npx agent-browser open https://thnkr.ing')??'',/server/);
 assert.match(check('open -a "Google Chrome" https://thnkr.ing','ios-native')??'',/refused/);
 assert.match(check('open -a Simulator')??'',/refused/);
 assert.match(check('xcrun simctl boot ABC')??'',/accepted Mac-only iOS need/);
-assert.equal(check('xcrun simctl boot ABC','ios-native'),null);
+const iosNeed={kind:'ios-native',why:'Xcode is required for native iOS tests'};
+assert.match(check('xcrun simctl boot ABC','ios-native')??'',/accepted Mac-only iOS need/);
+assert.equal(check('xcrun simctl boot ABC',iosNeed),null);
+const xcodeTest='xcodebuild test -destination "platform=iOS Simulator,name=Fixture"';
+assert.match(check(xcodeTest)??'',/accepted Mac-only iOS need/);
+assert.equal(check(xcodeTest,iosNeed),null);
+assert.equal(check('xcodebuild -list'),null);
+const macSsh='ssh -o BatchMode=yes tejasdc@100.90.183.122';
+assert.match(check(`${macSsh} '${xcodeTest}'`,iosNeed,'linux')??'',/Mac owner/);
+assert.match(check(`${macSsh} 'cd /tmp && bash -s' < /dev/null`,'','linux')??'',/shell program/);
+assert.match(check(`cat /dev/null | ${macSsh} /bin/bash -s`,'','linux')??'',/shell program/);
+assert.match(check(`${macSsh} < /dev/null`,'','linux')??'',/shell program/);
+assert.equal(check(`${macSsh} uname -s`,'','linux'),null);
+assert.equal(check(`cat /dev/null | ${macSsh} wc -c`,'','linux'),null);
+assert.equal(check('ssh fixture.invalid bash -s < /dev/null','','linux'),null);
 assert.match(check('open -a Xcode')??'',/foreground/);
 assert.equal(check('open -g -a Xcode','mac-app'),null);
 assert.equal(check('rg -n Chrome docs'),null);
