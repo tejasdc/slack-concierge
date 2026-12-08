@@ -164,6 +164,23 @@ try {
   assert.equal(delivered.length,7);
   assert.equal(wakeInput(delivered[6]!).session_id,replacement.id,"the role is resolved after the queue read before admitting a wake");
 
+  db.query("UPDATE turns SET status='done', ended_at=CURRENT_TIMESTAMP WHERE id=?").run(wakeInput(delivered[6]!).turn_id);
+  admitFails = true;
+  queue = Buffer.from(JSON.stringify({due:2}));
+  await tick(recoveryAt+4);
+  const oldPending = db.query("SELECT watch_id,delivery_input_id FROM watches WHERE delivery_state='pending' AND session_id=?")
+    .get(replacement.id) as {watch_id:string;delivery_input_id:string};
+  assert.ok(oldPending);
+  assert.equal(wakeInput(oldPending.delivery_input_id),null);
+  admitFails = false;
+  queue = Buffer.from(JSON.stringify({due:0}));
+  bind(replacement.id,sorter.id);
+  await tick(recoveryAt+2*hour);
+  assert.equal(delivered.length,7,"the empty queue retires a provably unadmitted wake due to retry");
+  assert.deepEqual(live(readerPath),[sorter.id]);
+  assert.deepEqual(db.query("SELECT terminal_event,delivery_state FROM watches WHERE watch_id=?").get(oldPending.watch_id),
+    {terminal_event:"fired",delivery_state:null});
+
   const [{acceptedInputAuthor,withCurrentAuthors},{inboxAttribution}] = await Promise.all([import("../src/session-message-author"),import("../src/inbox-attribution-read")]);
   const original = "https://example.test/reader-share";
   const source = {kind:"thinkering", recordedAt:"2026-11-19T06:05:25.641Z", metadata:{producer:"ios-share-extension",readerIntake:"fixture-intake"}};

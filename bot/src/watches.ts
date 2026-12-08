@@ -605,21 +605,27 @@ function describeExit(exit: { code: number | null; signal: string | null }) {
   return exit.signal ? `the command ended on signal ${exit.signal}` : `the command exited with code ${exit.code}`;
 }
 
-function reconcileReaderSortingWakes(holderId: number) {
+function reconcileReaderSortingWakes(holderId: number, due: number) {
   // Outstanding rights come from the queue condition, across series. A missing open
   // watch must not erase the old series' admitted or execution-unknown wake.
-  const deliveries = db.query(`SELECT w.delivery_state,w.delivery_input_id
+  const deliveries = db.query(`SELECT w.watch_id,w.delivery_state,w.delivery_input_id
     FROM watches w LEFT JOIN session_inputs i ON i.id=w.delivery_input_id
     LEFT JOIN turns t ON t.id=i.turn_id
     WHERE w.condition_json=? AND w.renew_ms IS NOT NULL AND w.terminal_event IN ('fired','expired')
       AND (w.delivery_state='pending' OR i.id IS NOT NULL AND
         (t.ended_at IS NULL OR t.status='parked' OR json_extract(i.receipt_json,'$.continuedAs') IS NOT NULL))`)
-    .all(readerSortingCondition) as Pick<WatchRow,"delivery_state"|"delivery_input_id">[];
+    .all(readerSortingCondition) as Pick<WatchRow,"watch_id"|"delivery_state"|"delivery_input_id">[];
   let outstanding = false;
   let replaced = false;
   for (const delivery of deliveries) {
     if (!delivery.delivery_input_id) continue;
     let wake = getAcceptedSessionInput(delivery.delivery_input_id);
+    if (!wake && delivery.delivery_state === "pending" && due === 0) {
+      // The publisher drained the queue before Concierge accepted this wake. Keep the
+      // firing fact and retire only the undelivered admission.
+      update(delivery.watch_id, "delivery_state=NULL,delivery_next_ms=NULL");
+      continue;
+    }
     const seen = new Set<string>();
     while (wake && !seen.has(wake.id)) {
       seen.add(wake.id);
@@ -660,7 +666,7 @@ async function observeReaderSorting(now: number, readQueue: () => Promise<Buffer
     // Resolve the role after the asynchronous read, in the same transaction that fires.
     const watch = ensureReaderSortingWatch(now);
     if (!watch) return null;
-    const {outstanding,replaced} = reconcileReaderSortingWakes(watch.session_id);
+    const {outstanding,replaced} = reconcileReaderSortingWakes(watch.session_id,due);
     const changed = versionChange(JSON.parse(watch.baseline_json) as PathVersion, current);
     if (due > 0) {
       if (!outstanding && (replaced || changed || now >= watch.deadline_ms)) {
@@ -676,6 +682,7 @@ async function observeReaderSorting(now: number, readQueue: () => Promise<Buffer
     return watch;
   })();
   if (observed) await markObserved(observed, now);
+  return due > 0;
 }
 
 async function observeFile(row: WatchRow, now: number) {
@@ -831,8 +838,11 @@ async function signalHost(row: WatchRow, signal: "SIGTERM" | "SIGKILL") {
   catch (error) { log("warn", "watch_command_signal_failed", { watch_id: row.watch_id, signal, runner: row.runner ?? null, ...errorFields(error) }); }
 }
 
-function deliverPending(deps: WatchWorkerDeps, now: number) {
-  const due = db.query("SELECT * FROM watches WHERE delivery_state='pending' AND (delivery_next_ms IS NULL OR delivery_next_ms<=?) ORDER BY terminal_at_ms LIMIT 20").all(now) as WatchRow[];
+function deliverPending(deps: WatchWorkerDeps, now: number, readerHasWork = false) {
+  const readerReady = readerHasWork || process.env.CONCIERGE_PEER_NAME === "mac";
+  const due = db.query(`SELECT * FROM watches WHERE delivery_state='pending' AND (delivery_next_ms IS NULL OR delivery_next_ms<=?)
+    AND (? OR renew_ms IS NULL OR condition_json<>?) ORDER BY terminal_at_ms LIMIT 20`)
+    .all(now, readerReady ? 1 : 0, readerSortingCondition) as WatchRow[];
   for (const row of due) {
     try {
       const managedReaderWake = isReaderSortingCondition(row.condition_json) && row.renew_ms !== null;
@@ -910,11 +920,12 @@ export async function runWatchTick(deps: WatchWorkerDeps, now = Date.now(), read
   const reachable = pollReachable = await reachableRunners([...open.map(row => row.runner), ...endedCommands().map(row => row.runner)]);
   const pingMs = performance.now() - started;
   let slowest: { row: WatchRow; ms: number } | null = null;
+  let readerHasWork = false;
   for (const row of open) {
     const watchStarted = performance.now();
     if (isReaderSortingCondition(row.condition_json) && row.renew_ms !== null) {
       if (row.watch_id === readerWatch?.watch_id) {
-        try { await observeReaderSorting(now, readReaderQueue); }
+        try { readerHasWork = await observeReaderSorting(now, readReaderQueue); }
         catch (error) { log("warn", "reader_sorting_queue_unreadable", {watch_id: row.watch_id, ...errorFields(error)}); }
       }
       continue;
@@ -938,7 +949,7 @@ export async function runWatchTick(deps: WatchWorkerDeps, now = Date.now(), read
     if (row.runner && !reachable.has(row.runner)) continue;
     try { await cleanUpHost(row, now); } catch (error) { log("warn", "watch_host_cleanup_failed", { watch_id: row.watch_id, ...errorFields(error) }); }
   }
-  deliverPending(deps, now);
+  deliverPending(deps, now, readerHasWork);
   // A poll longer than the gap threshold is itself a recorded gap; this names what it waited on.
   const durationMs = performance.now() - started;
   if (durationMs > WATCH_GAP_MS) log("warn", "watch_poll_slow", { duration_ms: Math.round(durationMs), open_watches: open.length,

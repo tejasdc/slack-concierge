@@ -270,7 +270,9 @@ durable watch admission. A backlog still present an hour after a wake becomes el
 the previous wake has settled, which follows the Inbox escalation window. An empty queue updates
 the baseline without creating a turn, including at the existing six-hour lease boundary. During a
 restart, the watch and accepted wake stay in the ledger. If admission errors exhaust the short retry budget,
-Concierge retries the same pending wake hourly. Unreadable publications keep the watch
+Concierge retries the same pending wake hourly, while the queue still reports work. An empty
+publication retires a provably unadmitted delivery and preserves its recorded firing. Unreadable
+publications keep the watch
 armed and record the observation error. Reader remains authoritative for which items are actually
 due, so the sorter still reads the queue before filing.
 
