@@ -286,10 +286,11 @@ function ensureReaderSortingWatch(now: number): WatchRow | null {
     const holderId = held?.session_id ?? standingAgentSession(
       process.env.CONCIERGE_WORKSPACE_ROOT || "/root/workspace", READER_SORTING_ROLE)?.id;
     if (holderId === undefined) return null;
-    db.query(`UPDATE watches SET session_id=? WHERE delivery_state='pending' AND condition_json=?
+    const undelivered = db.query(`SELECT watch_id FROM watches WHERE delivery_state='pending' AND condition_json=?
       AND renew_ms IS NOT NULL AND session_id<>? AND NOT EXISTS
         (SELECT 1 FROM session_inputs WHERE id=watches.delivery_input_id)`)
-      .run(holderId, readerSortingCondition, holderId);
+      .all(readerSortingCondition, holderId) as {watch_id:string}[];
+    for (const delivery of undelivered) update(delivery.watch_id, "session_id=?", holderId);
     const keep = held ?? active[0];
     for (const extra of active) {
       if (extra !== keep) settle(extra.watch_id, "cancelled", {
