@@ -5784,8 +5784,12 @@ ${input.text}`;
         result=preparedArea(parts[2]!,url.searchParams.get('cursor'),boundedLimit(url.searchParams.get('limit'),20)??20);
       else if(request.method==='GET'&&parts[0]==='presentation'&&parts[1]==='topics'&&parts[3]==='areas'&&parts.length===4)
         result=preparedThreadAreas(parts[2]!,url.searchParams.get('cursor'),boundedLimit(url.searchParams.get('limit'),20)??20);
-      else if(request.method==='GET'&&parts[0]==='presentation'&&parts[1]==='incoming'&&parts.length===2)
-        result=preparedIncoming({cursor:url.searchParams.get('cursor'),limit:boundedLimit(url.searchParams.get('limit'),20)??20});
+      else if(request.method==='GET'&&parts[0]==='presentation'&&parts[1]==='incoming'&&parts.length===2){
+        const unfiled=url.searchParams.get('unfiled'),root=url.searchParams.get('root'),cursor=url.searchParams.get('cursor');
+        if((unfiled!==null&&unfiled!=='true'&&unfiled!=='false')||(root!==null&&(unfiled!=='true'||!root.trim()||root.length>400||cursor!==null)))
+          throw new SessionOwnerError('Unknown incoming capture selection.');
+        result=preparedIncoming({cursor,limit:boundedLimit(url.searchParams.get('limit'),20)??20,unfiled:unfiled==='true',root});
+      }
       else if(request.method==='GET'&&parts[0]==='presentation'&&parts[1]==='topics'&&parts[2]==='changes'&&parts.length===3){
         const after=url.searchParams.get('after');if(!after)throw new SessionOwnerError('A thread revision is required.');
         result=preparedTopicChanges(after,boundedLimit(url.searchParams.get('limit'),20)??20);
