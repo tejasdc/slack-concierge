@@ -32,7 +32,12 @@ opaque identity. The owner retains the promise through both reads or fallback an
 when the search finishes. Only the owner touches the meaning index. Neither private entrance
 is available to peer or agent listeners. The composed read-only `SessionOwner` resolves word, routing, archive and
 meaning hits, reads the peer catalogue and mutuals, and builds and bounds the returned session
-views in a read executor. Prepared word and historical routing searches still use their sealed
+views in a read executor. The Inbox’s Being sorted page reads
+`GET /sessions/v1/presentation/incoming?unfiled=true`, newest first, with its own cursor.
+Adding `root=<capture ID>` instead of a cursor returns just that item if the indexed filing
+record still says it is unfiled. Both reads use the same owner predicate as the Threads preview
+and include unfiled captures that arrived under an earlier Inbox router.
+Prepared word and historical routing searches still use their sealed
 subprocesses. Search uses the archive lane: it may occupy only one of the two readers, and
 interactive app reads pass its backlog, keeping capacity for the Sessions panel and other reads.
 That one archive reader is shared with the owed-replies check and whole-transcript reads, so
