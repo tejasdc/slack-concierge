@@ -121,6 +121,11 @@ wording and Tejas's quoted reasons as dated evidence, not current operating auth
   and [requested phone delivery](docs/contracts/requested-phone-notifications.md)
   for explicit delivery of completed answers, including informational replies.
 
+- The server owner keeps the standing Reader sorting watch armed. Late Reader
+  shares retain their source and arrival times in the Inbox byline. See
+  [watches](docs/architecture/WATCHES.md#reader-sorting-on-the-server) and
+  [native Inbox](docs/contracts/native-inbox.md#delayed-reader-shares).
+
 ## Find the authority
 
 | Work | Current authority |

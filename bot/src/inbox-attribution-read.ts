@@ -2,7 +2,7 @@ import type {Database} from 'bun:sqlite';
 import {localSessionNumber,peerRequestMessage,receiveSessionFromPeer} from './peer-identity';
 import {SERVICE_NOTICE_SCOPE,noticeTime} from './provider-free-notice';
 import {authorSessionOf} from './session-presence';
-import {FIXED_PRODUCER_DOORS,readerCaptureVia,type InboxProducerKind} from './inbox-producer-sources';
+import {FIXED_PRODUCER_DOORS,readerCaptureVia,readerShareDeliveryDoor,type InboxProducerKind} from './inbox-producer-sources';
 
 type Input={id:string;session_id:number;scope:string;action_id:string;kind:string;origin:'human'|'agent'|'service';
   payload_json:string;turn_id:number|null;source_input_id:string|null;source_run_id:string|null;request_id:string|null;created_at:string};
@@ -133,14 +133,15 @@ export function inboxAttribution(db:Database){
       return wait===null?'Pebble':`Pebble · recorded ${noticeTime(db,Date.parse(capture.recordedAt))}, reached the server ${minutesText(wait)} later`;
     }
     const readerDoor=readerCaptureVia(capture);
-    if(readerDoor)return readerDoor;
+    if(readerDoor)return readerShareDeliveryDoor(readerDoor,capture,input.created_at,ms=>noticeTime(db,ms));
     const fixedDoor=FIXED_PRODUCER_DOORS[capture?.kind as InboxProducerKind];
     if(fixedDoor)return fixedDoor;
     if(capture?.kind==='outside-agent'&&typeof capture.metadata?.outsideAgent==='string')return `Outside agent · ${capture.metadata.outsideAgent}`;
     if(capture?.kind==='session-message')return 'saved from a conversation';
     if(capture?.kind==='thinkering'){
       const metadata=capture.metadata??{};
-      if(typeof metadata.producer==='string')return captureDevices[metadata.producer]??'thnkr.ing capture';
+      if(typeof metadata.producer==='string')return readerShareDeliveryDoor(captureDevices[metadata.producer]??'thnkr.ing capture',
+        capture,input.created_at,ms=>noticeTime(db,ms));
       if(metadata.client==='thinkering-bug-report')return 'bug report';
       return 'Send to Inbox';
     }

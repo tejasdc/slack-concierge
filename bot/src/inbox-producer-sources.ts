@@ -63,6 +63,22 @@ export function readerCaptureRefusal(metadata:Record<string,unknown>|undefined):
   return null;
 }
 
+// An hour is the Inbox escalation window. Use the first accepted arrival, even when
+// the producer retries or the capture is projected in another thread.
+const READER_SHARE_LATE_MS = 60 * 60_000;
+type ReaderSource = {kind?: unknown; metadata?: Record<string, unknown>; recordedAt?: unknown};
+
+export function readerShareDeliveryDoor(door: string, source: ReaderSource, acceptedAt: string, formatTime: (ms: number) => string): string {
+  const metadata = source.metadata;
+  const readerShare = source.kind === "reader" && metadata?.readerOrigin === "share"
+    || source.kind === "thinkering" && metadata?.producer === "ios-share-extension" && typeof metadata.readerIntake === "string";
+  if (!readerShare || typeof source.recordedAt !== "string") return door;
+  const shared = Date.parse(source.recordedAt);
+  const arrived = Date.parse(acceptedAt.includes("T") ? acceptedAt : acceptedAt.replace(" ", "T") + "Z");
+  if (!Number.isFinite(shared) || !Number.isFinite(arrived) || arrived - shared < READER_SHARE_LATE_MS) return door;
+  return `${door} · Delayed delivery · Shared ${formatTime(shared)} · Reached Inbox ${formatTime(arrived)}`;
+}
+
 /** What his Inbox shows beside a Reader capture: "Reader · Readwise", "Reader · Chrome extension". */
 export function readerCaptureVia(source:{kind?:unknown;metadata?:Record<string,unknown>}|null|undefined):string|null {
   if(source?.kind!=='reader')return null;

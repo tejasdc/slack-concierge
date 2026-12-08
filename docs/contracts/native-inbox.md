@@ -1,5 +1,13 @@
 # Native Inbox
 
+## Delayed Reader shares
+
+A Reader share that reaches the Inbox at least an hour after its recorded share time carries
+`Delayed delivery` in its source byline, with the original share time and the first Inbox acceptance
+time. This includes the iPhone share-extension handoff recorded as a thnkr.ing capture. The single
+accepted capture keeps its original author, words and source identity. The Inbox still orders by
+arrival, and retries keep the first receipt and byline.
+
 ## Waiting captures
 
 During an explicitly opted-in Focus lease, ordinary human captures and addressed Capture bar replies are accepted

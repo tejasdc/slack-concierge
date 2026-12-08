@@ -7,7 +7,7 @@ import {SERVICE_NOTICE_SCOPE,noticeTime} from './provider-free-notice';
 import {routedMaterialSource} from './session-routed-material';
 import {minutesText,pebbleArrivalWaitMs} from './session-inbox';
 import {passiveContributorAuthor} from './inbox-attribution-read';
-import {FIXED_PRODUCER_DOORS,readerCaptureVia,type InboxProducerKind} from './inbox-producer-sources';
+import {FIXED_PRODUCER_DOORS,readerCaptureVia,readerShareDeliveryDoor,type InboxProducerKind} from './inbox-producer-sources';
 
 /** Who wrote a message, by the one author-session rule in session-presence.ts. */
 export function authorSession(id:number):MessageAuthor['session'] {
@@ -26,10 +26,33 @@ export function withCurrentAuthors<T>(displays:readonly T[]):T[] {
     if(!known.has(session.id))known.set(session.id,sessionAuthor(session.id));
     return known.get(session.id)??{...session,provider:session.provider??null,model:session.model??null,reasoningEffort:session.reasoningEffort??null,agentName:session.agentName??null};
   };
+  // The prepared conversation can predate the change that made late delivery visible.
+  // Refresh only capture provenance, with one indexed lookup per page and no display rebuild.
+  const captureIds = [...new Set(displays.flatMap((display:any)=>{
+    const message = display?.message ?? display;
+    const author = message?.author;
+    return author?.kind === "human" && typeof message?.id === "string" && message.id.startsWith("capture:")
+      && (author.via?.startsWith("iPhone share") || author.via?.startsWith("Reader · ")) ? [message.id as string] : [];
+  }))];
+  const captureDoors = new Map<string,string>();
+  if (captureIds.length) {
+    const captures = db.query(`SELECT id,created_at,json_extract(payload_json,'$.capture.source') AS source
+      FROM session_inputs WHERE id IN (${captureIds.map(()=>"?").join(",")})`)
+      .all(...captureIds) as {id:string;created_at:string;source:string|null}[];
+    for (const capture of captures) {
+      if (!capture.source) continue;
+      const source = JSON.parse(capture.source);
+      const door = readerCaptureVia(source) ?? CAPTURE_DEVICES[source.metadata?.producer];
+      if (!door) continue;
+      const updated = readerShareDeliveryDoor(door,source,capture.created_at,ms=>noticeTime(db,ms));
+      if (updated !== door) captureDoors.set(capture.id,updated);
+    }
+  }
   return displays.map((display:any)=>{
     const author=display?.message?.author??display?.author;
     if(!author)return display;
-    const next={...author,...(author.session?{session:current(author.session)}:{}),
+    const via = captureDoors.get((display?.message ?? display).id);
+    const next={...author,...(via?{via}:{}),...(author.session?{session:current(author.session)}:{}),
       ...(author.originatingHuman?.session?{originatingHuman:{...author.originatingHuman,session:current(author.originatingHuman.session)}}:{}),
       ...(author.quoted?.session?{quoted:{...author.quoted,session:current(author.quoted.session)}}:{})};
     return display.message?.author?{...display,message:{...display.message,author:next}}:{...display,author:next};
@@ -147,14 +170,15 @@ export function doorOf(input:AcceptedSessionInput):string|null {
     return wait===null?'Pebble':`Pebble · recorded ${noticeTime(db,Date.parse(source.recordedAt))}, reached the server ${minutesText(wait)} later`;
   }
   const readerDoor=readerCaptureVia(source);
-  if(readerDoor)return readerDoor;
+  if(readerDoor)return readerShareDeliveryDoor(readerDoor,source,input.created_at,ms=>noticeTime(db,ms));
   const fixedDoor=FIXED_PRODUCER_DOORS[source?.kind as InboxProducerKind];
   if(fixedDoor)return fixedDoor;
   if(source?.kind==='outside-agent'&&typeof source.metadata?.outsideAgent==='string')return `Outside agent · ${source.metadata.outsideAgent}`;
   if(source?.kind==='session-message')return 'saved from a conversation';
   if(source?.kind==='thinkering'){
     const metadata=source.metadata??{};
-    if(typeof metadata.producer==='string')return CAPTURE_DEVICES[metadata.producer]??'thnkr.ing capture';
+    if(typeof metadata.producer==='string')return readerShareDeliveryDoor(CAPTURE_DEVICES[metadata.producer]??'thnkr.ing capture',
+        source,input.created_at,ms=>noticeTime(db,ms));
     if(metadata.client==='thinkering-bug-report')return 'bug report';
     return 'Send to Inbox';
   }
