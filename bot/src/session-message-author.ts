@@ -36,9 +36,12 @@ export function withCurrentAuthors<T>(displays:readonly T[]):T[] {
   }))];
   const captureDoors = new Map<string,string>();
   if (captureIds.length) {
+    // Bounded by the page's own capture ids: the interactive read budget refuses an .all() with no
+    // LIMIT, and without one every Inbox thread showing an iPhone or Reader share answered Tejas
+    // 503 READ_BUDGET_EXCEEDED from a311b74c until this (Dec 8, 2026).
     const captures = db.query(`SELECT id,created_at,json_extract(payload_json,'$.capture.source') AS source
-      FROM session_inputs WHERE id IN (${captureIds.map(()=>"?").join(",")})`)
-      .all(...captureIds) as {id:string;created_at:string;source:string|null}[];
+      FROM session_inputs WHERE id IN (${captureIds.map(()=>"?").join(",")}) LIMIT ?`)
+      .all(...captureIds, captureIds.length) as {id:string;created_at:string;source:string|null}[];
     for (const capture of captures) {
       if (!capture.source) continue;
       const source = JSON.parse(capture.source);
