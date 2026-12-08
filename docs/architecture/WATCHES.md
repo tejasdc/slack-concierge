@@ -260,11 +260,17 @@ it. A provider continuation can inherit a conversation without taking the watch 
 The legacy renewing registration and cancellation commands return the effective live watch. Manual
 cancellation cannot stop queue observation. Pause retains the normal owner hold.
 
+Rebinding preserves a wake already carried forward by the provider handoff. Unadmitted delivery
+follows the role. If the former session still holds a provably unstarted wake, Concierge withdraws
+it atomically with the replacement wake. A wake that reached a provider or is uncertain retains
+its custody until the owner can reconcile its execution.
+
 A positive backlog on first observation or publication change wakes the sorter through normal
 durable watch admission. A backlog still present an hour after a wake becomes eligible again once
 the previous wake has settled, which follows the Inbox escalation window. An empty queue updates
 the baseline without creating a turn, including at the existing six-hour lease boundary. During a
-restart, the watch and accepted wake stay in the ledger. Unreadable publications keep the watch
+restart, the watch and accepted wake stay in the ledger. If admission errors exhaust the short retry budget,
+Concierge retries the same pending wake hourly. Unreadable publications keep the watch
 armed and record the observation error. Reader remains authoritative for which items are actually
 due, so the sorter still reads the queue before filing.
 

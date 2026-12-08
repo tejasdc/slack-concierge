@@ -58,11 +58,14 @@ try {
   const sorter = make("Reader sorter");
   updateSessionMetadata(sorter.id, {standingRole:"reader-intake-sorting", projectName:"reader-intake-sorting", providerRunner:"reader-fixture"});
   const readerPath = "/var/lib/thinkering/production/reader-sorting-due.json";
+  const replacement = make("Replacement sorter");
   const delivered: string[] = [];
+  let admitFails = false;
   const deps = {stateDir:scratch, routerBotDir:()=>scratch, admit: (wake: Parameters<Parameters<typeof runWatchTick>[0]["admit"]>[0]) => {
-    if (wake.sessionId !== sorter.id) return;
+    if (![sorter.id,replacement.id].includes(wake.sessionId) || !wake.text.includes(readerPath)) return;
+    if (admitFails) throw new Error("disposable fixture admission failure");
     delivered.push(wake.inputId);
-    const input = retainSessionInput({id:wake.inputId, sessionId:sorter.id, scope:"reader-fixture", actionId:wake.inputId,
+    const input = retainSessionInput({id:wake.inputId, sessionId:wake.sessionId, scope:"reader-fixture", actionId:wake.inputId,
       kind:"input", origin:"service", payload:{text:wake.text}}).input;
     enqueueSessionInput(input.id);
   }};
@@ -77,6 +80,17 @@ try {
   assert.equal(cancelWatch(outsider.id, successor.seriesId!, now+1).id, successor.id);
   assert.deepEqual(live(readerPath), [sorter.id], "cancelling the predecessor keeps the same renewal armed");
   assert.equal((await file(sorter, readerPath)).watch.id, successor.id, "old arm scripts reuse the managed row");
+  const registerFrom = (path:string, actionId:string) => registerWatch({kind:"file",sessionId:sorter.id,
+    originInputId:"fixture-action-conflict",originRunId:"fixture-run",actionId,until:"6h",path,renew:true});
+  await registerFrom(shared,"ordinary-first");
+  await assert.rejects(registerFrom(readerPath,"ordinary-first"),/Idempotency conflict/);
+  await registerFrom(readerPath,"reader-first");
+  await assert.rejects(registerFrom(shared,"reader-first"),/Idempotency conflict/);
+  // An installed legacy watch could have already admitted an expiry wake.
+  db.query("UPDATE watches SET terminal_event='expired',state='expired' WHERE delivery_input_id=?").run(delivered[0]);
+  queue = Buffer.from(JSON.stringify({due:3, at:new Date(now+1).toISOString()}));
+  await tick(now+2);
+  assert.equal(delivered.length,1,"legacy expiry in custody suppresses the adopted successor");
   const hour = 60 * 60_000;
   await tick(now+hour);
   assert.equal(delivered.length, 1, "a queued wake survives its retry deadline without duplication");
@@ -92,12 +106,34 @@ try {
   db.query("UPDATE turns SET status='done', ended_at=CURRENT_TIMESTAMP WHERE id=(SELECT turn_id FROM session_inputs WHERE id=?)").run(delivered[1]);
   await tick(now+7*hour+3);
   assert.equal(delivered.length, 3, "the current watch wakes for a later accepted save");
-  const replacement = make("Replacement sorter");
-  updateSessionMetadata(sorter.id,{standingRole:null});
+  updateSessionMetadata(sorter.id,{standingRole:null,suspended:true});
   updateSessionMetadata(replacement.id,{standingRole:"reader-intake-sorting",projectName:"reader-intake-sorting",providerRunner:"reader-fixture"});
   await tick(now+7*hour+4);
   assert.deepEqual(live(readerPath),[replacement.id],"the durable watch follows the role");
-  assert.equal(delivered.length,3,"the role move does not replay the admitted wake");
+  assert.equal(delivered.length,4,"replacement gets one wake immediately when the old queued wake can be withdrawn");
+  const wakeInput = (id:string) => db.query("SELECT session_id,turn_id,receipt_json FROM session_inputs WHERE id=?")
+    .get(id) as {session_id:number;turn_id:number|null;receipt_json:string|null};
+  assert.equal(JSON.parse(wakeInput(delivered[2]!).receipt_json!).state,"canceled");
+  assert.equal(wakeInput(delivered[3]!).session_id,replacement.id);
+  updateSessionMetadata(sorter.id,{suspended:false});
+  assert.equal(enqueueSessionInput(delivered[2]!).turn_id,wakeInput(delivered[2]!).turn_id);
+  await tick(now+9*hour);
+  assert.equal(delivered.length,4,"the queued replacement holds the only actionable wake past its deadline");
+
+  db.query("UPDATE turns SET status='done', ended_at=CURRENT_TIMESTAMP WHERE id=?").run(wakeInput(delivered[3]!).turn_id);
+  admitFails = true;
+  await tick(now+9*hour+1);
+  const pending = db.query("SELECT watch_id,delivery_input_id FROM watches WHERE delivery_state='pending' AND session_id=?")
+    .get(replacement.id) as {watch_id:string;delivery_input_id:string};
+  assert.ok(pending);
+  db.query("UPDATE watches SET delivery_attempts=9,delivery_next_ms=? WHERE watch_id=?").run(now+9*hour+2,pending.watch_id);
+  await tick(now+9*hour+2);
+  const retry = db.query("SELECT delivery_next_ms FROM watches WHERE watch_id=?").get(pending.watch_id) as {delivery_next_ms:number};
+  assert.equal(retry.delivery_next_ms,now+10*hour+2);
+  admitFails = false;
+  await tick(retry.delivery_next_ms);
+  assert.equal(delivered.length,5,"the same retained wake eventually reaches the sorter without a restart");
+  assert.equal(delivered[4],pending.delivery_input_id);
 
   const [{acceptedInputAuthor},{inboxAttribution}] = await Promise.all([import("../src/session-message-author"),import("../src/inbox-attribution-read")]);
   const original = "https://example.test/reader-share";
