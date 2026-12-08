@@ -93,6 +93,10 @@ Records in the owner's ledger (`runner-leases.ts`):
 | `runner_events` | the attempt's sequenced events (`seq` from 1), the record a coordinator replays |
 | `runner_commands` | commands for the job's runner (submit, close, signal), each with its own id and first result |
 
+A finished job's events and payload are pruned after the 30-day execution-record retention, by the
+deferred startup prune. A job's events go in slices of 16 with the owner loop released between
+slices (a single job held up to 32 MB of frames on 2026-12-08); the execution is marked pruned last.
+
 Routes (`/runner/v1/*`, runner token required unless noted):
 
 | Route | Rule |

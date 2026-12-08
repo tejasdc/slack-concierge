@@ -174,9 +174,26 @@ export async function pruneExecutionRecordsInPages(shouldStop: () => boolean, no
       // A runner's record is its job's events in this ledger: they and the job's payload (its prompt
       // and attachment bytes) go after the same month a local journal is kept.
       if (!row.directory) {
+        // A run's stored stream frames reach 32 MB (avg 370 KB, 2026-12-08), and freeing them reads
+        // every overflow page. Deleting one run in a single step held the serving owner 1-5 s per
+        // page after each restart and a mark-read confirmation waited 2.7 s behind it. Frames go in
+        // slices of 16 with the loop released between slices; the run is marked pruned only after.
+        const job = turnJobId(row.execution_id);
+        let sliced = true;
+        for (;;) {
+          if (shouldStop()) return;
+          const deleted = db.transaction(() => {
+            if (!eligible()) return -1;
+            return db.query(`DELETE FROM runner_events WHERE (attempt_id,seq) IN (SELECT attempt_id,seq FROM runner_events
+              WHERE attempt_id IN (SELECT attempt_id FROM runner_attempts WHERE job_id=?) LIMIT 16)`).run(job).changes;
+          })();
+          if (deleted < 0) { sliced = false; break; }
+          if (deleted === 0) break;
+          await new Promise(resolve => setImmediate(resolve));
+        }
+        if (!sliced) continue;
         const removed = db.transaction(() => {
           if (!eligible()) return false;
-          db.query(`DELETE FROM runner_events WHERE attempt_id IN (SELECT attempt_id FROM runner_attempts WHERE job_id=?)`).run(turnJobId(row.execution_id));
           db.query(`UPDATE runner_jobs SET payload_json='null' WHERE job_id=? AND state IN ('finished','unconfirmed')`).run(turnJobId(row.execution_id));
           db.query("UPDATE executions SET detail='pruned' WHERE execution_id=?").run(row.execution_id);
           return true;
