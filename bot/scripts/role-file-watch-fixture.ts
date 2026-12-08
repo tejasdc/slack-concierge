@@ -11,7 +11,7 @@ process.env.CONCIERGE_STATE_DIR=scratch;
 process.env.CONCIERGE_CAPTURE_STATE_DIR=join(scratch,'capture');
 process.env.CONCIERGE_TEST_MODE='1';
 process.env.CONCIERGE_TEST_AUTHORIZATION=KEEP_WORKING_TEST_AUTHORIZATION;
-const [{db},{createNativeSession,updateSessionMetadata},{registerWatch,cancelWatch,listWatches,moveRoleFileWatches}]=await Promise.all([
+const [{db},{createNativeSession,updateSessionMetadata,retainSessionInput,enqueueSessionInput},{registerWatch,cancelWatch,listWatches,moveRoleFileWatches,runWatchTick}]=await Promise.all([
   import('../src/state'),import('../src/session-inputs'),import('../src/watches')]);
 
 const make=(title:string)=>createNativeSession('codex',{title,summary:undefined,purpose:'develop',origin:'native'});
@@ -51,4 +51,69 @@ const target=(db.query("SELECT watch_id FROM watches WHERE session_id=? AND kind
 assert.equal(listWatches(outsider.id).some(w=>w.id===target),false);
 assert.equal(cancelWatch(outsider.id,target).state,'cancelled');
 assert.deepEqual(live(due),[outsider.id]);
-console.log('role-file-watch-fixture ok');
+const {startWatchObservationWorker, waitForWatchObservationWorker, stopWatchObservationWorker} = await import("../src/watch-observation");
+startWatchObservationWorker();
+await waitForWatchObservationWorker();
+try {
+  const sorter = make("Reader sorter");
+  updateSessionMetadata(sorter.id, {standingRole:"reader-intake-sorting", projectName:"reader-intake-sorting", providerRunner:"reader-fixture"});
+  const readerPath = "/var/lib/thinkering/production/reader-sorting-due.json";
+  const delivered: string[] = [];
+  const deps = {stateDir:scratch, routerBotDir:()=>scratch, admit: (wake: Parameters<Parameters<typeof runWatchTick>[0]["admit"]>[0]) => {
+    if (wake.sessionId !== sorter.id) return;
+    delivered.push(wake.inputId);
+    const input = retainSessionInput({id:wake.inputId, sessionId:sorter.id, scope:"reader-fixture", actionId:wake.inputId,
+      kind:"input", origin:"service", payload:{text:wake.text}}).input;
+    enqueueSessionInput(input.id);
+  }};
+  const now = Date.now();
+  let queue = Buffer.from(JSON.stringify({due:2, at:new Date(now).toISOString()}));
+  const tick = (at:number) => runWatchTick(deps, at, async ()=>queue);
+  const openReader = () => listWatches(sorter.id).find(watch => ["accepted","observing"].includes(watch.state) && watch.condition.path === readerPath)!;
+  await tick(now);
+  assert.equal(delivered.length, 1, "a backlog already present wakes a sorter with no registration");
+  const successor = openReader();
+  assert.ok(successor);
+  assert.equal(cancelWatch(outsider.id, successor.seriesId!, now+1).id, successor.id);
+  assert.deepEqual(live(readerPath), [sorter.id], "cancelling the predecessor keeps the same renewal armed");
+  assert.equal((await file(sorter, readerPath)).watch.id, successor.id, "old arm scripts reuse the managed row");
+  const hour = 60 * 60_000;
+  await tick(now+hour);
+  assert.equal(delivered.length, 1, "a queued wake survives its retry deadline without duplication");
+  db.query("UPDATE turns SET status='done', ended_at=CURRENT_TIMESTAMP WHERE id=(SELECT turn_id FROM session_inputs WHERE id=?)").run(delivered[0]);
+  await tick(now+hour+1);
+  assert.equal(delivered.length, 2, "a completed turn with a retained backlog gets another wake");
+  queue = Buffer.from(JSON.stringify({due:0, at:new Date(now+hour+2).toISOString()}));
+  await tick(now+hour+2);
+  await tick(now+7*hour+2);
+  assert.equal(delivered.length, 2, "an empty queue stays quiet past the lease");
+  assert.equal(openReader().id, listWatches(sorter.id).find(watch=>watch.state==="observing")?.id);
+  queue = Buffer.from(JSON.stringify({due:1, at:new Date(now+7*hour+3).toISOString()}));
+  db.query("UPDATE turns SET status='done', ended_at=CURRENT_TIMESTAMP WHERE id=(SELECT turn_id FROM session_inputs WHERE id=?)").run(delivered[1]);
+  await tick(now+7*hour+3);
+  assert.equal(delivered.length, 3, "the current watch wakes for a later accepted save");
+  const replacement = make("Replacement sorter");
+  updateSessionMetadata(sorter.id,{standingRole:null});
+  updateSessionMetadata(replacement.id,{standingRole:"reader-intake-sorting",projectName:"reader-intake-sorting",providerRunner:"reader-fixture"});
+  await tick(now+7*hour+4);
+  assert.deepEqual(live(readerPath),[replacement.id],"the durable watch follows the role");
+  assert.equal(delivered.length,3,"the role move does not replay the admitted wake");
+
+  const [{acceptedInputAuthor},{inboxAttribution}] = await Promise.all([import("../src/session-message-author"),import("../src/inbox-attribution-read")]);
+  const original = "https://example.test/reader-share";
+  const source = {kind:"thinkering", recordedAt:"2026-11-19T06:05:25.641Z", metadata:{producer:"ios-share-extension",readerIntake:"fixture-intake"}};
+  const saved = retainSessionInput({sessionId:holder.id, scope:"capture:fixture", actionId:"delayed-reader-share", kind:"inbox-capture",
+    origin:"human", payload:{text:original,capture:{source}}}).input;
+  db.query("UPDATE session_inputs SET created_at=? WHERE id=?").run("2026-12-05 05:42:45",saved.id);
+  const capture = {...saved,created_at:"2026-12-05 05:42:45"};
+  const ownerAuthor = acceptedInputAuthor(capture).author;
+  const prepared = inboxAttribution(db)({sourceSessionId:holder.id,id:saved.id,role:"user"});
+  assert.equal(ownerAuthor.kind,"human");
+  assert.match(ownerAuthor.via!, /iPhone share · Delayed delivery · Shared November 19.*Reached Inbox December 5/);
+  assert.equal(prepared.author.via,ownerAuthor.via);
+  assert.equal((prepared as any).content,original);
+  assert.equal(acceptedInputAuthor({...capture,created_at:"2026-11-19 06:07:00"}).author.via,"iPhone share");
+} finally {
+  stopWatchObservationWorker();
+}
+console.log("role-file-watch-fixture ok");

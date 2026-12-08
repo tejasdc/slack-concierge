@@ -13,8 +13,9 @@
  * one service input with the stable id `watch:<watch-id>:<event>`.
  */
 import { createHash, randomBytes } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { db,globalPauseState,getSessionById } from "./state";
-import { standingAgent } from "./standing-agents";
+import { standingAgent, standingAgentSession } from "./standing-agents";
 import { MAX_DIRECTORY_ENTRIES, versionChange, type PathVersion } from "./path-version";
 export { WATCH_HASH_LIMIT_BYTES, observePath, versionChange, type PathVersion } from "./path-version";
 import {sessionMetadata} from './session-inputs';
@@ -39,6 +40,26 @@ const MAX_UNTIL_MS = 30 * 24 * 60 * 60_000;
 const STOP_GRACE_MS = 10_000;
 const RECORD_RETENTION_MS = 30 * 24 * 60 * 60_000;
 const OUTPUT_TAIL_CHARS = 1_500;
+const READER_SORTING_ROLE = "reader-intake-sorting";
+const READER_SORTING_PATH = "/var/lib/thinkering/production/reader-sorting-due.json";
+// The existing idle lease remains visible to older sorter scripts. Unfinished work gets
+// a shorter retry while the queue stays nonempty.
+const READER_SORTING_LEASE_MS = 6 * 60 * 60_000;
+const READER_SORTING_BACKLOG_RECHECK_MS = 60 * 60_000;
+const readerSortingCondition = JSON.stringify({path: READER_SORTING_PATH});
+const isReaderSortingCondition = (condition: string) =>
+  process.env.CONCIERGE_PEER_NAME !== "mac" && condition === readerSortingCondition;
+
+function readerSortingWatches(): WatchRow[] {
+  return db.query(`SELECT * FROM watches WHERE state IN ('accepted','observing')
+    AND kind='file' AND renew_ms IS NOT NULL AND condition_json=? ORDER BY created_at_ms DESC`)
+    .all(readerSortingCondition) as WatchRow[];
+}
+
+function initialReaderSortingBaseline(): PathVersion {
+  return {type: "absent", mode: "absent", size: null, mtimeMs: null, digest: null, entryCount: null, entries: null};
+}
+
 
 if (process.env.CONCIERGE_READ_WORKER !== "1") db.exec(`
 CREATE TABLE IF NOT EXISTS watches (
@@ -250,6 +271,42 @@ export function moveRoleFileWatches(fromSessionIds: number[], toSessionId: numbe
   }
 }
 
+/**
+ * The Reader queue belongs to the standing role even when no session has armed it.
+ * Keep its existing baseline and durable receipts when adopting a legacy watch.
+ */
+function ensureReaderSortingWatch(now: number): WatchRow | null {
+  return db.transaction(() => {
+    const active = readerSortingWatches();
+    const held = active.find(row => standingRoleOf(row.session_id) === READER_SORTING_ROLE);
+    const holderId = held?.session_id ?? standingAgentSession(
+      process.env.CONCIERGE_WORKSPACE_ROOT || "/root/workspace", READER_SORTING_ROLE)?.id;
+    if (holderId === undefined) return null;
+    const keep = held ?? active[0];
+    for (const extra of active) {
+      if (extra !== keep) settle(extra.watch_id, "cancelled", {
+        now, observedAt: null, quiet: true, detail: "Concierge keeps one watch on the Reader sorting queue.",
+      });
+    }
+    if (keep) {
+      if (keep.session_id === holderId && !keep.runner && keep.renew_ms === READER_SORTING_LEASE_MS) return keep;
+      const deadline = Math.min(keep.deadline_ms, now + READER_SORTING_LEASE_MS);
+      db.query("UPDATE watches SET session_id=?,runner=NULL,renew_ms=?,deadline_ms=? WHERE watch_id=?")
+        .run(holderId, READER_SORTING_LEASE_MS, deadline, keep.watch_id);
+      return {...keep, session_id: holderId, runner: null, renew_ms: READER_SORTING_LEASE_MS, deadline_ms: deadline};
+    }
+    const id = randomBytes(6).toString("hex");
+    const baseline = initialReaderSortingBaseline();
+    db.query(`INSERT INTO watches (watch_id,session_id,origin_input_id,origin_run_id,action_id,request_hash,kind,
+      condition_json,baseline_json,baseline_mode,deadline_ms,state,renew_ms,created_at_ms)
+      VALUES (?,?,?,?,?,?,'file',?,?,?,?,'accepted',?,?)`)
+      .run(id, holderId, `reader-sorting:${id}`, `reader-sorting:${id}`, "owner-watch", sha256(readerSortingCondition),
+        readerSortingCondition, JSON.stringify(baseline), baseline.mode, now, READER_SORTING_LEASE_MS, now);
+    log("info", "reader_sorting_watch_armed", {watch_id: id, session_id: holderId});
+    return db.query("SELECT * FROM watches WHERE watch_id=?").get(id) as WatchRow;
+  })();
+}
+
 /** Idempotent by (origin input, action id): a retry returns the first registration and never makes a second. */
 export async function registerWatch(input: WatchRegistration, now = Date.now()): Promise<{ watch: ReturnType<typeof watchView>; duplicate: boolean; takenOverFrom?: string }> {
   if (!input.actionId || input.actionId.length > 200) throw new Error("A stable action id is required.");
@@ -264,6 +321,13 @@ export async function registerWatch(input: WatchRegistration, now = Date.now()):
   if (input.renew && !/^(?:(?:\d+)d)?(?:(?:\d+)h)?(?:(?:\d+)m)?(?:(?:\d+)s)?$/.test(input.until.trim()))
     throw new Error("A renewing watch needs a duration, not an absolute deadline.");
   const requestHash = sha256(JSON.stringify({ kind: input.kind, condition, until: input.until.trim(), renew: !!input.renew }));
+  if (input.renew && isReaderSortingCondition(JSON.stringify(condition))) {
+    const watch = ensureReaderSortingWatch(now);
+    if (!watch || watch.session_id !== input.sessionId)
+      throw new Error("Concierge watches the Reader sorting queue for its standing sorting agent.");
+    wakeWatchWorker();
+    return {watch: watchView(watch), duplicate: true};
+  }
   const prior = db.query("SELECT * FROM watches WHERE origin_input_id=? AND action_id=?").get(input.originInputId, input.actionId) as WatchRow | null;
   if (prior) {
     if (prior.request_hash !== requestHash || prior.session_id !== input.sessionId) throw new Error("Idempotency conflict: this action id already registered a different watch.");
@@ -353,6 +417,13 @@ export function cancelWatch(sessionId: number, watchId: string, now = Date.now()
       .get(row.session_id, row.series_id ?? row.watch_id) as WatchRow | null;
     if (successor) row = successor;
   }
+  if (isReaderSortingCondition(row.condition_json) && row.renew_ms !== null) {
+    // Older sorter scripts cancel before requesting a new lease. Return the effective
+    // watch so those clients can continue and callers can see that the queue stays armed.
+    const managed = ensureReaderSortingWatch(now);
+    if (!managed) throw new Error("The Reader sorting queue has no bound standing agent.");
+    return {...watchView(managed), notice: "Concierge keeps the Reader sorting queue watched for the standing agent."};
+  }
   const foreign = row.session_id !== sessionId;
   if (isOpen(row)) {
     settle(row.watch_id, "cancelled", { observedAt: null, now, detail: foreign ? `Cancelled by session concierge:${sessionId}.` : "You cancelled it." });
@@ -364,7 +435,7 @@ export function cancelWatch(sessionId: number, watchId: string, now = Date.now()
 
 // ---- settling and the words ---------------------------------------------------------------------
 
-type Settlement = { observedAt: number | null; now: number; detail: string; observed?: unknown };
+type Settlement = { observedAt: number | null; now: number; detail: string; observed?: unknown; quiet?: boolean };
 
 function gapsText(gaps: Gap[], row: WatchRow, endedAt: number) {
   if (!gaps.length) return `Observation gaps: none. Concierge polled every ${WATCH_POLL_MS / 1000} s from ${iso(row.created_at_ms)} to ${iso(endedAt)} with no silence longer than ${WATCH_GAP_MS / 1000} s.`;
@@ -425,7 +496,8 @@ function settle(watchId: string, event: "fired" | "expired" | "failed" | "cancel
     const row = db.query("SELECT * FROM watches WHERE watch_id=?").get(watchId) as WatchRow | null;
     if (!row || !isOpen(row)) return false;
     // Ends the series quietly in place of renewing and waking: no request is left to wake it for.
-    const requestsOver = event !== "cancelled" && row.renew_ms !== null && everyWaitingRequestClosed(row);
+    const requestsOver = event !== "cancelled" && row.renew_ms !== null
+      && !isReaderSortingCondition(row.condition_json) && everyWaitingRequestClosed(row);
     if (requestsOver) {
       settlement = { ...settlement, detail: `every request that waited on it has closed, so it ended instead of renewing and woke no one (it would have reported: ${settlement.detail})` };
       event = "cancelled";
@@ -450,11 +522,12 @@ function settle(watchId: string, event: "fired" | "expired" | "failed" | "cancel
       settlement.observed && typeof (settlement.observed as any).outputTail === "string" && (settlement.observed as any).outputTail
         ? `\nLast output of the command (stdout and stderr):\n${(settlement.observed as any).outputTail}` : ""}
 You do not need to reply to this.`;
+    const quiet = requestsOver || settlement.quiet;
     const result = db.query(`UPDATE watches SET state=?, terminal_event=?, terminal_at_ms=?, observation_json=?, message_text=?, gaps_json=?,
         last_observed_ms=?, delivery_state=?, delivery_input_id=?, delivery_attempts=0, delivery_next_ms=NULL
       WHERE watch_id=? AND state IN ('accepted','observing')`)
       .run(event, event, settlement.now, JSON.stringify({ detail: settlement.detail, observedAt: settlement.observedAt ? iso(settlement.observedAt) : null, ...(settlement.observed ? { observed: settlement.observed } : {}) }),
-        text, JSON.stringify(gaps), settlement.observedAt ?? last, requestsOver ? null : "pending", requestsOver ? null : `watch:${watchId}:${event}`, watchId);
+        text, JSON.stringify(gaps), settlement.observedAt ?? last, quiet ? null : "pending", quiet ? null : `watch:${watchId}:${event}`, watchId);
     if (result.changes !== 1) return false;
     if (requestsOver) log("info", "watch_series_ended_with_requests", { watch_id: watchId, series_id: row.series_id ?? row.watch_id, session_id: row.session_id });
     // A scoped release dependency is met once: renewing after it fires would re-check the same
@@ -467,7 +540,7 @@ You do not need to reply to this.`;
           condition_json,baseline_json,baseline_mode,deadline_ms,state,last_observed_ms,renew_ms,series_id,runner,created_at_ms)
         VALUES (?,?,?,?,?,?,?,?,?,?,?,'accepted',?,?,?,?,?)`)
         .run(nextId,row.session_id,row.origin_input_id,row.origin_run_id,`renew:${row.watch_id}`,row.request_hash,'file',
-          row.condition_json,JSON.stringify(baseline),baseline.mode,settlement.now+row.renew_ms,settlement.now,
+          row.condition_json,JSON.stringify(baseline),baseline.mode,settlement.now+(isReaderSortingCondition(row.condition_json) ? READER_SORTING_BACKLOG_RECHECK_MS : row.renew_ms),settlement.now,
           row.renew_ms,row.series_id??row.watch_id,row.runner??null,settlement.now);
     }
     return true;
@@ -509,6 +582,37 @@ function update(watchId: string, set: string, ...params: unknown[]) {
 
 function describeExit(exit: { code: number | null; signal: string | null }) {
   return exit.signal ? `the command ended on signal ${exit.signal}` : `the command exited with code ${exit.code}`;
+}
+
+async function observeReaderSorting(row: WatchRow, now: number, readQueue: () => Promise<Buffer>) {
+  // Read the count and hash from the same atomic Reader publication.
+  const bytes = await readQueue();
+  const {due} = JSON.parse(bytes.toString()) as {due?: number};
+  if (typeof due !== "number" || !Number.isSafeInteger(due) || due < 0)
+    throw new Error("Reader sorting publication has no valid due count.");
+  const current: PathVersion = {
+    type: "file", mode: "content-hash", size: bytes.length, mtimeMs: null,
+    digest: createHash("sha256").update(bytes).digest("hex"), entryCount: null, entries: null,
+  };
+  const changed = versionChange(JSON.parse(row.baseline_json) as PathVersion, current);
+  if (due > 0 && (changed || now >= row.deadline_ms)) {
+    const previousId = row.action_id.startsWith("renew:") ? row.action_id.slice(6) : null;
+    // Keep a queued, held, or running wake in custody. Its successor will see the same backlog
+    // again if the turn ends before draining it.
+    if (previousId && db.query(`SELECT 1 FROM watches w LEFT JOIN session_inputs i ON i.id=w.delivery_input_id
+      LEFT JOIN turns t ON t.id=i.turn_id WHERE w.watch_id=? AND w.terminal_event='fired'
+      AND (w.delivery_state='pending' OR (i.id IS NOT NULL AND (t.ended_at IS NULL OR t.status='parked')))`).get(previousId)) {
+      await markObserved(row, now);
+      return;
+    }
+    settle(row.watch_id, "fired", {observedAt: now, now,
+      detail: `Reader has ${due} ${due === 1 ? "save" : "saves"} waiting to be sorted`, observed: {version: current}});
+    return;
+  }
+  if (changed) update(row.watch_id, "baseline_json=?, baseline_mode=?", JSON.stringify(current), current.mode);
+  if (now >= row.deadline_ms) update(row.watch_id, "deadline_ms=?", now + READER_SORTING_LEASE_MS);
+  if (row.state === "accepted") update(row.watch_id, "state='observing'");
+  await markObserved(row, now);
 }
 
 async function observeFile(row: WatchRow, now: number) {
@@ -681,8 +785,10 @@ function deliverPending(deps: WatchWorkerDeps, now: number) {
       // Admission is idempotent on this input id and the words are fixed in the row, so a retry
       // after a lost answer reaches the same input. A paused or archived session holds it.
       const admissionStarted = performance.now();
-      deps.admit({ sessionId: row.session_id, inputId: row.delivery_input_id!, origin: "service", sourceInputId: row.origin_input_id,
-        sourceRunId: row.origin_run_id, requestId: row.delivery_input_id!, text: row.message_text!, threadReplyNotRequired: true });
+      const internal = row.origin_input_id.startsWith("reader-sorting:");
+      deps.admit({ sessionId: row.session_id, inputId: row.delivery_input_id!, origin: "service",
+        sourceInputId: internal ? row.delivery_input_id! : row.origin_input_id,
+        sourceRunId: internal ? row.delivery_input_id! : row.origin_run_id, requestId: row.delivery_input_id!, text: row.message_text!, threadReplyNotRequired: true });
       const admissionMs = performance.now() - admissionStarted;
       update(row.watch_id, "delivery_state='accepted', delivery_next_ms=NULL");
       log("info", "watch_delivered", { watch_id: row.watch_id, event: row.terminal_event, admission_ms: Math.round(admissionMs) });
@@ -719,8 +825,9 @@ async function reachableRunners(names: (string | null | undefined)[]): Promise<S
 }
 
 /** One poll. `now` is a parameter so a pause can be simulated exactly. */
-export async function runWatchTick(deps: WatchWorkerDeps, now = Date.now()) {
+export async function runWatchTick(deps: WatchWorkerDeps, now = Date.now(), readReaderQueue = () => readFile(READER_SORTING_PATH)) {
   const pause=globalPauseState();
+  const readerWatch = process.env.CONCIERGE_PEER_NAME !== "mac" ? ensureReaderSortingWatch(now) : null;
   const open = db.query(`SELECT * FROM watches WHERE state IN ('accepted','observing')
     AND (?=0 OR EXISTS (SELECT 1 FROM global_pause_exceptions allowed WHERE allowed.generation=?
       AND allowed.machine=? AND allowed.session_id=watches.session_id)) ORDER BY created_at_ms`)
@@ -732,6 +839,13 @@ export async function runWatchTick(deps: WatchWorkerDeps, now = Date.now()) {
   let slowest: { row: WatchRow; ms: number } | null = null;
   for (const row of open) {
     const watchStarted = performance.now();
+    if (isReaderSortingCondition(row.condition_json) && row.renew_ms !== null) {
+      if (row.watch_id === readerWatch?.watch_id) {
+        try { await observeReaderSorting(row, now, readReaderQueue); }
+        catch (error) { log("warn", "reader_sorting_queue_unreadable", {watch_id: row.watch_id, ...errorFields(error)}); }
+      }
+      continue;
+    }
     // An unreachable runner's watches are not observed this poll; the silence becomes a recorded gap.
     if (row.runner && !reachable.has(row.runner)) {
       if (now >= row.deadline_ms) settle(row.watch_id, "expired", { observedAt: null, now, detail:
