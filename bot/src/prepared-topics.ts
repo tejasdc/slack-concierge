@@ -609,12 +609,34 @@ export function readPreparedTopics(db:Database,options:{state?:State;order?:'upd
   cursor({g:current.generation,inbox:current.inbox_session,state,order,house:options.house??null,key:last.key}):null,
   coverage:coverage(current,options.canonicalHead)};
 }
-/** Everything he sent the Inbox that started a thread root, newest arrival first, each with the
- * thread it was filed into (none yet: Being sorted). Agents' requests to the router never appear. */
-export function readPreparedIncoming(db:Database,options:{cursor?:string|null;limit?:number;canonicalHead:number}){
+/** Being sorted is the owner’s unfiled roots across Inbox handoffs. The same indexed
+ * predicate feeds the thread-list preview, the page and its exact deep links. */
+function readPreparedUnfiled(db:Database,options:{cursor?:string|null;limit?:number;root?:string|null;canonicalHead:number}){
  const current=meta(db),limit=Math.min(PAGE,Math.max(1,options.limit??PAGE));
  const old=options.cursor?decode(options.cursor):null;
- if(options.cursor&&(!old||old.g!==current.generation||old.inbox!==current.inbox_session||!Number.isSafeInteger(old.sequence)||typeof old.root!=='string'))
+ if(options.cursor&&(!old||old.g!==current.generation||old.inbox!==current.inbox_session
+    ||old.unfiled!==true||!Number.isSafeInteger(old.sequence)||typeof old.root!=='string'))
+  return {items:[],nextCursor:null,coverage:{complete:false,code:'reset_required',appliedSequence:current.source_head}};
+ type Row={inputId:string;text:string;at:string;filingState:string;sequence:number};
+ const rows=options.root
+  ?db.query('SELECT root_id AS inputId,text,first_at AS at,filing_state AS filingState,sequence FROM presentation_topic_roots WHERE generation=? AND root_id=? AND unfiled=1')
+   .all(current.generation,options.root) as Row[]
+  :db.query(`SELECT root_id AS inputId,text,first_at AS at,filing_state AS filingState,sequence FROM presentation_topic_roots
+   WHERE generation=? AND unfiled=1 ${old?'AND sequence<=? AND (sequence<? OR root_id>?)':''}
+   ORDER BY sequence DESC,root_id LIMIT ?`)
+   .all(current.generation,...(old?[old.sequence,old.sequence,old.root]:[]),limit+1) as Row[];
+ const page=rows.slice(0,limit),last=page.at(-1);
+ return {items:page.map(({inputId,text,at,filingState})=>({inputId,text,at,filingState,topic:null})),
+  nextCursor:rows.length>limit&&last?cursor({g:current.generation,inbox:current.inbox_session,unfiled:true,sequence:last.sequence,root:last.inputId}):null,
+  coverage:coverage(current,options.canonicalHead)};
+}
+/** Everything he sent the Inbox that started a thread root, newest arrival first, each with the
+ * thread it was filed into (none yet: Being sorted). Agents' requests to the router never appear. */
+export function readPreparedIncoming(db:Database,options:{cursor?:string|null;limit?:number;unfiled?:boolean;root?:string|null;canonicalHead:number}){
+ if(options.unfiled)return readPreparedUnfiled(db,options);
+ const current=meta(db),limit=Math.min(PAGE,Math.max(1,options.limit??PAGE));
+ const old=options.cursor?decode(options.cursor):null;
+ if(options.cursor&&(!old||old.g!==current.generation||old.inbox!==current.inbox_session||old.unfiled===true||!Number.isSafeInteger(old.sequence)||typeof old.root!=='string'))
   return {items:[],nextCursor:null,coverage:{complete:false,code:'reset_required',appliedSequence:current.source_head}};
  const rows=db.query(`SELECT root_id,topic_id,filing_state,first_sequence,first_at,text FROM presentation_topic_roots
   WHERE generation=? AND session_id=? AND his=1 ${old?'AND (first_sequence<? OR (first_sequence=? AND root_id>?))':''}
