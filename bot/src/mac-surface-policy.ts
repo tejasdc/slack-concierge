@@ -92,18 +92,26 @@ function macSshCommands(source:string):string[] {
   if(!/\bssh\b/.test(source))return [];
   return commandWords(source).flatMap(([executable,...args])=>{
     if(executable?.split('/').at(-1)!=='ssh')return [];
-    let host=0;
-    for(;args[host]?.startsWith('-');host++){
-      const option=args[host]!;
-      if(option==='--'){host++;break;}
+    let destination:string|undefined;
+    let optionsEnded=false;
+    let index=0;
+    for(;index<args.length;index++){
+      const option=args[index]!;
+      if(!optionsEnded&&option==='--'){optionsEnded=true;continue;}
+      if(optionsEnded||!option.startsWith('-')){
+        if(destination!==undefined)break;
+        destination=option;
+        continue;
+      }
       // Options may be clustered. A value-taking letter uses the rest of the
-      // word, or consumes the next word when it is the last letter.
+      // word, or consumes the next word when it is the last letter. OpenSSH
+      // accepts client options up to the first remote command word.
       const valueOption=[...option.slice(1)].findIndex(letter=>SSH_VALUE_OPTIONS.has(letter));
       const flags=option.slice(1,valueOption<0?undefined:valueOption+1);
       if(/[GN]/.test(flags))return [];
-      if(valueOption>=0&&valueOption===option.length-2)host++;
+      if(valueOption>=0&&valueOption===option.length-2)index++;
     }
-    return MAC_SSH_DESTINATION.test(args[host]??'')?[args.slice(host+1).join(' ').trim()]:[];
+    return MAC_SSH_DESTINATION.test(destination??'')?[args.slice(index).join(' ').trim()]:[];
   });
 }
 
@@ -128,18 +136,22 @@ function xcodeTestNeeds(source:string):Array<'ios-native'|'mac-app'> {
   return commandWords(source).flatMap(([executable,...args])=>{
     if(executable?.split('/').at(-1)!=='xcodebuild')return [];
     const destinations:string[]=[];
+    let sdk='';
     let runsTests=false;
     for(let i=0;i<args.length;i++){
       const arg=args[i]!;
       if(arg==='test'||arg==='test-without-building')runsTests=true;
       if(XCODE_VALUE_OPTIONS.has(arg)){
         if(arg==='-destination')destinations.push(args[i+1]??'');
+        if(arg==='-sdk')sdk=args[i+1]??'';
         i++;
       }
     }
     if(!runsTests)return [];
-    return [destinations.length&&destinations.every(value=>/(?:^|,)\s*platform=macOS(?:,|$)/i.test(value))
-      ?'mac-app':'ios-native'];
+    const macOnly=destinations.length
+      ? destinations.every(value=>/(?:^|,)\s*platform=macOS(?:,|$)/i.test(value))
+      : /^macosx(?:\d+(?:\.\d+)*)?$/i.test(sdk);
+    return [macOnly?'mac-app':'ios-native'];
   });
 }
 

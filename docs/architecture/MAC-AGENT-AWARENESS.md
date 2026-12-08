@@ -10,7 +10,7 @@ cannot attest the contents of an input stream. Use a peer request with a specifi
 `ios-native` reason, then run background Simulator or Xcode tests in the admitted
 Mac session. The Mac hook asks the owner for the active need before allowing the
 recognized action; a shell environment value is insufficient. Xcode tests that
-explicitly target macOS use the accepted Mac app need. Ordinary SSH reads
+explicitly target macOS by destination or by SDK alone use the accepted Mac app need. Ordinary SSH reads
 and data transfers that do not hand input to a shell can still use SSH.
 The hook governs recognized calls through the managed agent entrance.
 See the [incident record](../incidents/2026-12-08-mac-simulator-test-admission.md).
