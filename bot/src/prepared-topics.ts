@@ -619,7 +619,7 @@ function readPreparedUnfiled(db:Database,options:{cursor?:string|null;limit?:num
   return {items:[],nextCursor:null,coverage:{complete:false,code:'reset_required',appliedSequence:current.source_head}};
  type Row={inputId:string;text:string;at:string;filingState:string;sequence:number};
  const rows=options.root
-  ?db.query('SELECT root_id AS inputId,text,first_at AS at,filing_state AS filingState,sequence FROM presentation_topic_roots WHERE generation=? AND root_id=? AND unfiled=1')
+  ?db.query('SELECT root_id AS inputId,text,first_at AS at,filing_state AS filingState,sequence FROM presentation_topic_roots WHERE generation=? AND root_id=? AND unfiled=1 LIMIT 1')
    .all(current.generation,options.root) as Row[]
   :db.query(`SELECT root_id AS inputId,text,first_at AS at,filing_state AS filingState,sequence FROM presentation_topic_roots
    WHERE generation=? AND unfiled=1 ${old?'AND sequence<=? AND (sequence<? OR root_id>?)':''}
