@@ -135,10 +135,10 @@ try {
   assert.equal(delivered.length,5,"the same retained wake eventually reaches the sorter without a restart");
   assert.equal(delivered[4],pending.delivery_input_id);
 
-  const [{acceptedInputAuthor},{inboxAttribution}] = await Promise.all([import("../src/session-message-author"),import("../src/inbox-attribution-read")]);
+  const [{acceptedInputAuthor,withCurrentAuthors},{inboxAttribution}] = await Promise.all([import("../src/session-message-author"),import("../src/inbox-attribution-read")]);
   const original = "https://example.test/reader-share";
   const source = {kind:"thinkering", recordedAt:"2026-11-19T06:05:25.641Z", metadata:{producer:"ios-share-extension",readerIntake:"fixture-intake"}};
-  const saved = retainSessionInput({sessionId:holder.id, scope:"capture:fixture", actionId:"delayed-reader-share", kind:"inbox-capture",
+  const saved = retainSessionInput({id:"capture:delayed-reader-fixture",sessionId:holder.id, scope:"capture:fixture", actionId:"delayed-reader-share", kind:"inbox-capture",
     origin:"human", payload:{text:original,capture:{source}}}).input;
   db.query("UPDATE session_inputs SET created_at=? WHERE id=?").run("2026-12-05 05:42:45",saved.id);
   const capture = {...saved,created_at:"2026-12-05 05:42:45"};
@@ -147,6 +147,10 @@ try {
   assert.equal(ownerAuthor.kind,"human");
   assert.match(ownerAuthor.via!, /iPhone share · Delayed delivery · Shared November 19.*Reached Inbox December 5/);
   assert.equal(prepared.author.via,ownerAuthor.via);
+  const oldPrepared = {id:saved.id,author:{kind:"human",via:"iPhone share"},content:original};
+  const [refreshed] = withCurrentAuthors([oldPrepared]);
+  assert.equal(refreshed!.author.via,ownerAuthor.via,"previously prepared conversations also show the delay");
+  assert.equal(refreshed!.content,original);
   assert.equal((prepared as any).content,original);
   assert.equal(acceptedInputAuthor({...capture,created_at:"2026-11-19 06:07:00"}).author.via,"iPhone share");
 } finally {
