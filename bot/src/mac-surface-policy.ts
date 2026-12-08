@@ -150,7 +150,8 @@ function xcodeTestNeeds(source:string):Array<'ios-native'|'mac-app'> {
     if(!runsTests)return [];
     const macOnly=destinations.length
       ? destinations.every(value=>/(?:^|,)\s*platform=macOS(?:,|$)/i.test(value))
-      : /^macosx(?:\d+(?:\.\d+)*)?$/i.test(sdk);
+      : /^macosx(?:\d+(?:\.\d+)*)?$/i.test(sdk)
+        || /\/MacOSX(?:\d+(?:\.\d+)*)?\.sdk\/?$/i.test(sdk);
     return [macOnly?'mac-app':'ios-native'];
   });
 }
