@@ -62,7 +62,7 @@ import {endSignInDrills,startSignInDrill} from './signin-hold';
 import {cancelWatch,listWatches,registerWatch} from './watches';
 import {inspectWatchPair,reconcileWatchPair} from './watch-custody';
 import {boardCommand,type BoardActor,type BoardInput} from './commons-board-service';
-import {notifyAgentPost,dispatchedFromInput,messageAlreadyNotified} from './thread-notifications';
+import {notifyAgentPost,messageAlreadyNotified} from './thread-notifications';
 import {acceptHandoff,handoffObligations,proposeHandoff,reconcileWithdrawnHandoffQueues,supersededAddress,supersededBy,withdrawHandoff,withdrawnSuccessor} from './session-handoff';
 import {askAsideOnce} from './session-asides';
 import {awaitingOutside} from './storage-observation';
@@ -1429,7 +1429,7 @@ export class SessionCommunicationCoordinator {
             recordSessionEvent({eventId:messageId,sessionId:session.id,inputId:rootInputId,...(router?{turnId:actor.turn}:{}),kind:'post',
                 payload:{text,...(!namedTopic?{replyToMessage:{kind:'message',sessionId:`concierge:${session.id}`,messageId:input.thread}}:{}),
                     postedBy:saved.input.id,...(router?{}:{postedBySession:`concierge:${own.id}`}),postSource:{inputId:sourceInputId,runId:nativeRunId(actor.turn)},...(attachments.length?{attachments}:{})}});
-            if(input.notify||router&&!input.keep_working&&!dispatchedFromInput(sourceInputId))notifyAgentPost(session.id,rootInputId,messageId,text,input.notify===true,nativeRunId(actor.turn));
+            if(input.notify)notifyAgentPost(session.id,rootInputId,messageId,text,true,nativeRunId(actor.turn));
             // Post and release: a deliberate reply ends the router's declared work on the
             // inputs it covers, unless it said it keeps working.
             if(!input.keep_working&&router)releaseFocusForPost(session,rootInputId,topicId);

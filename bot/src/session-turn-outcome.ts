@@ -3,7 +3,7 @@ import {getAcceptedSessionInput,sessionMetadata,updateSessionMetadata,nativeRunI
 import {inboxThreadRoot} from './session-inbox';
 import {questionsDeclaredByRun,readsForTurn,waitingQuestionsFiledByRun,type ReadingText} from './session-topics';
 import {log} from './log';
-import {consumeThreadNotification,dispatchedFromInput,messageAlreadyNotified,notifyAgentPost,threadRangThisRun} from './thread-notifications';
+import {messageAlreadyNotified,settleRouterNotification,threadRangThisRun} from './thread-notifications';
 import {sessionAuthor} from './session-message-author';
 import type {TurnOutcomeMark} from './turn-outcome-marker';
 import {hasOpenDirectChatGptOutcomeDuty,requireDirectChatGptOutcomeReady} from './chatgpt-obligations';
@@ -153,7 +153,10 @@ export function recordTurnOutcome(input:{eventId:string;sessionId:number;turnId:
   if(opensNeed)needs.push({inputId,outcome:outcome as 'needs_you'|'response',question,generation,at,runId,eventId:input.eventId,
     ...(outcome==='needs_you'&&input.todoId?{todoId:input.todoId}:{})});
   const quiet=outcome==='done'?input.quiet?.trim().slice(0,2000)||null:null;
+  const routingFinished=meta.inbox&&['done','response','failed'].includes(outcome)
+    &&getAcceptedSessionInput(input.inputId)?.origin==='human'&&!input.eventId.startsWith('turn_outcome:reply:');
   const payload={outcome:outcome,question,summary:asks?null:input.text?.trim()||null,inputId,runId,generation,
+    ...(routingFinished?{settlesInputId:input.inputId}:{}),
     ...(outcome==='needs_you'&&input.todoId?{todoId:input.todoId}:{}),...(quiet?{quiet}:{})};
   // The thread an outcome answers is in its payload. The event's input column references
   // accepted inputs, and an Inbox thread root can be a message that is not one: a routed
@@ -164,9 +167,9 @@ export function recordTurnOutcome(input:{eventId:string;sessionId:number;turnId:
   const inputColumn=getAcceptedSessionInput(inputId)?inputId:null;
   db.query('INSERT INTO session_owner_events(event_id,session_id,input_id,turn_id,kind,payload_json) VALUES(?,?,?,?,?,?)')
     .run(input.eventId,input.sessionId,inputColumn,input.turnId,'turn_outcome',JSON.stringify(payload));
-  if(quiet&&meta.inbox&&!dispatchedFromInput(input.inputId)){
+  if(routingFinished){
     const answer=readsForTurn(input.sessionId,input.turnId,new Set([inputId])).at(-1);
-    if(answer)notifyAgentPost(input.sessionId,inputId,answer.messageId,answer.text,false,runId);
+    settleRouterNotification(input.sessionId,input.inputId,inputId,answer?.messageId??null,input.eventId,runId);
   }
   if(question) {
     const answer=meta.inbox
@@ -176,18 +179,16 @@ export function recordTurnOutcome(input:{eventId:string;sessionId:number;turnId:
     const filed=declared?waitingQuestionsFiledByRun(input.sessionId,input.turnId,runId!):[];
     const filedTarget=filed.at(-1)??null;
     const rang=threadRangThisRun(input.sessionId,inputId,runId)||filed.some(question=>question.notified);
-    const notificationInputId=outcome==='response'&&answer&&!dispatchedFromInput(input.inputId)
-      ?consumeThreadNotification(input.sessionId,inputId,answer.messageId,runId):null;
     const alreadyNotified=returnedDecision||!!answer&&messageAlreadyNotified(input.sessionId,answer.messageId)
-      ||!notificationInputId&&!!runId&&!!db.query(`SELECT 1 FROM session_owner_events WHERE session_id=? AND json_extract(payload_json,'$.inputId')=? AND kind='needs_you'
+      ||!!runId&&!!db.query(`SELECT 1 FROM session_owner_events WHERE session_id=? AND json_extract(payload_json,'$.inputId')=? AND kind='needs_you'
         AND json_extract(payload_json,'$.blockingNotification')=1 AND json_extract(payload_json,'$.runId')=? LIMIT 1`).get(input.sessionId,inputId,runId)
-      ||rang&&!notificationInputId;
+      ||rang;
     const author=sessionAuthor(`concierge:${input.sessionId}`);
     // The attention event is what a client lists: the question and the input (in the
     // Inbox, the thread) it opens.
     if(!alreadyNotified)db.query('INSERT INTO session_owner_events(event_id,session_id,input_id,turn_id,kind,payload_json) VALUES(?,?,?,?,?,?)')
       .run(`needs_you:${input.eventId}`,input.sessionId,filedTarget?(getAcceptedSessionInput(filedTarget.root)?filedTarget.root:null):inputColumn,input.turnId,'needs_you',JSON.stringify({outcome:outcome,
-        question:notificationInputId?answer!.text.trim().slice(0,2000):question,inputId:filedTarget?.root??inputId,generation,runId,
+        question,inputId:filedTarget?.root??inputId,generation,runId,
         ...(filedTarget?{topicId:filedTarget.topicId,questionId:filedTarget.questionId,outcomeInputId:inputId}:{}),
         ...(outcome==='needs_you'&&input.todoId?{todoId:input.todoId}:{}),
         ...(author?.agentName?{agentName:author.agentName}:{}),...(author?.title?{taskTitle:author.title}:{}),
@@ -195,8 +196,7 @@ export function recordTurnOutcome(input:{eventId:string;sessionId:number;turnId:
         // The open question this notice is about, by its own identity. Outside the Inbox it has no
         // post, and the provider writes its closing prose seconds after this declaration, so a link
         // to "the answer at this time" landed on an earlier progress line (capture 767dc260).
-        ...(opensNeed?{needEventId:input.eventId}:{}),
-        ...(notificationInputId?{notificationInputId,requestedNotification:true}:{})}));
+        ...(opensNeed?{needEventId:input.eventId}:{})}));
   }
   updateSessionMetadata(session.id,{...(question?{generation}:{}),needs,turnOutcome:{outcome:outcome,question,inputId,at,...(quiet?{quiet}:{})}});
   executionChanged();
