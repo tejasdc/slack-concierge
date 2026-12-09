@@ -45,7 +45,9 @@ Other projection writes are derived Codex windows/marks and runner transcript co
 with source-identity metadata. A runner copy of the same source grows in place: new
 bytes are written once at their own offsets (one write for updates up to 8 MB), since a
 source's bytes never change, and the full copy is rebuilt through a temporary file only
-when the source identity changes or the copy is shorter than its record. The ledger and native provider transcripts remain
+when the source identity changes or the copy is shorter than its record. The runner's
+identity includes the file's change times, so an append changes it; a copy whose last 4 KB
+the runner still holds at the same offset is treated as the same transcript grown, not a new one. The ledger and native provider transcripts remain
 authoritative and are not written by these paths. SIGKILL may abandon a temporary
 file or interrupt a derived transaction/publication; it cannot interrupt an
 authoritative request/result commit. SQLite rollback and atomic publication retain
