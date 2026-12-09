@@ -2622,7 +2622,10 @@ export class SessionCommunicationCoordinator {
             if(input.captureId!==undefined&&typeof input.captureId!=='string')throw new Error('Capture ID must name a retained inbox input.');
             // The peer keeps the asked words; a retry reuses them, so a fresh lookup cannot conflict with the first.
             const askedPeer=db.query('SELECT payload_json FROM session_peer_requests WHERE source_input_id=? AND action_id=?').get(actor.inputId??'',input.action_id) as {payload_json:string}|null;
-            if(askedPeer)input={...input,text:JSON.parse(askedPeer.payload_json).text??input.text};
+            const retainedPeer=askedPeer?JSON.parse(askedPeer.payload_json):null;
+            const originalRequestText=input.requestedEffect==='work'&&(!retainedPeer||typeof retainedPeer.originalRequestText==='string')
+                ?input.text:undefined;
+            if(retainedPeer)input={...input,text:retainedPeer.text??input.text};
             else {
                 const history=await this.earlierWork(actor,input,routedFrom?.root??topicRootFor(threadRoot,actor.inputId),null);
                 if(history?.text)input={...input,text:`${history.text}\n\n${input.text}`};
@@ -2635,6 +2638,7 @@ export class SessionCommunicationCoordinator {
             return this.peers().ask(this.peerActor(actor),{peer:input.peer,action_id:input.action_id,address:input.address,provider:input.provider,effort:input.effort,escalationReason:input.escalationReason,purpose:input.purpose,providerReason:input.providerReason,project:input.project,title,summary:input.summary,text:input.text,
                 forTask:input.for_task,recoveryOf:input.recovery_of,correctionOf:input.correction_of,
                 requestedEffect:input.requestedEffect,authorityInputId:input.requestedEffect==='work'?sender.authorityInputId:undefined,files:input.files,attachments:input.attachments,captureId:input.captureId,evidence:input.evidence,threadRoot,threadSourceMessageId,returnToRequester:input.return_to_requester,
+                originalRequestText,
                 ...(machineNeed?{machineNeed}:{}),
                 ...(routedFrom?{routedFrom}:{})});
         }

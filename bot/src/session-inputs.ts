@@ -263,6 +263,23 @@ export function handedToARun(id:string) {
 export function sessionInputProvenance(input:AcceptedSessionInput) {
   return inputProvenance(db,input,nativeRunId);
 }
+
+export function interestRequestText(input:AcceptedSessionInput,text:unknown):string|null {
+  if(humanAuthored(input))return typeof text==='string'?text:null;
+  if(input.origin!=='agent'||!input.request_id)return null;
+  const provenance=sessionInputProvenance(input);
+  if(!provenance?.originatingHuman||provenance.effectScope!=='work')return null;
+  // Select from the authority's original words. Delivery prompts may contain earlier
+  // requests, standing facts and requirement records from unrelated work.
+  const peer=provenance.source.peer;
+  const request=(peer
+    ?db.query(`SELECT json_extract(origin_provenance_json,'$.originalRequestText') AS text FROM session_peer_deliveries
+      WHERE request_id=? AND target_input_id=? AND target_session_id=? AND peer=?`).get(input.request_id,input.id,input.session_id,peer)
+    :db.query(`SELECT json_extract(payload_json,'$.text') AS text FROM session_communication_requests
+      WHERE request_id=? AND target_input_id=? AND target_session_id=?`).get(input.request_id,input.id,input.session_id)) as {text:unknown}|null;
+  return typeof request?.text==='string'?request.text:null;
+}
+
 export function acceptedInputForTurn(turnId:number) {
   return db.query("SELECT * FROM session_inputs WHERE turn_id=? AND steering_id IS NULL AND kind IN ('input','create','consultation','comparison','fork') ORDER BY rowid LIMIT 1").get(turnId) as AcceptedSessionInput|null;
 }
