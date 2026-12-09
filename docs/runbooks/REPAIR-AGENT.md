@@ -9,6 +9,12 @@ stopped moving (`stuck-work-watch.ts`), a dependency that stopped retrying
 (remote-box `work-flow-supervisor.py`). They are recorded in the ledger's `repair_notices`
 table by whoever saw them and delivered here once a minute, all pending ones in one input.
 
+The stuck-answer check counts results and stall notices still owed to a requester.
+When the requester explicitly cancels, Concierge already gives it a cancellation receipt.
+The cancellation remains in request history and follows ordinary return delivery, but a
+delayed copy cannot trigger a stuck-answer notice. Results from worker turns that end
+unexpectedly canceled remain eligible for the check.
+
 Tejas, 2026-10-08 [decision: repair-agent-before-tejas]: "I should not be interfacing or like
 looking at any of these notifications … These are things that you should work on … The repair
 agent should look into." He hears about a health problem only when this agent has worked on it
