@@ -539,6 +539,21 @@ function remoteTranscriptPaths(sessionUuid:string,cwd:string,machine:HistoryMach
   return {root,path:join(root,'projects',cwd.replace(/[^a-zA-Z0-9]/g,'-'),`${sessionUuid}.jsonl`),meta:join(root,'source.json')};
 }
 
+/** Whether the runner's current transcript still holds the copy's last bytes at the same place. */
+async function continuesCopy(path:string,size:number,remote:{sourceIdentity:string;size:number},
+  machine:HistoryMachine,sessionUuid:string,cwd:string):Promise<boolean> {
+  const probe=Math.min(4096,size);
+  try {
+    const chunk=await readRunnerClaudeTranscriptChunk({runner:machine.runner,account:machine.account,sessionUuid,cwd,
+      offset:size-probe,maxBytes:probe,source:{sourceIdentity:remote.sourceIdentity,snapshotSize:remote.size}});
+    if(!chunk.source||chunk.source.sourceIdentity!==remote.sourceIdentity||chunk.bytes.length!==probe)return false;
+    const local=Buffer.alloc(probe);
+    const file=await openFile(path,'r');
+    try{if((await file.read(local,0,probe,size-probe)).bytesRead!==probe)return false;}finally{await file.close();}
+    return Buffer.compare(local,Buffer.from(chunk.bytes))===0;
+  } catch { return false; }
+}
+
 async function materializeRunnerTranscript(sessionUuid:string,cwd:string,machine:HistoryMachine){
   const remote=await statRunnerClaudeTranscript({runner:machine.runner,account:machine.account,sessionUuid,cwd});
   if(remote.sourceIdentity===null||remote.size===null||remote.mtimeMs===null)return null;
@@ -546,6 +561,13 @@ async function materializeRunnerTranscript(sessionUuid:string,cwd:string,machine
   await mkdir(dirname(paths.path),{recursive:true,mode:0o700});
   let old:{sourceIdentity:string;size:number}|null=null,localSize=0;
   try{old=JSON.parse(await readFile(paths.meta,'utf8'));localSize=(await stat(paths.path)).size;
+    // The runner's identity includes the file's change times, so every append gives a growing
+    // transcript a new one: each read of a live conversation rebuilt its whole copy (440 MB for
+    // concierge:9439 took 11 s on 2026-12-09). When the runner still ends the copy's bytes the same
+    // way, the transcript has only grown; the copy carries on under the new identity.
+    if(old&&old.sourceIdentity!==remote.sourceIdentity&&Number.isSafeInteger(old.size)&&old.size>0
+      &&localSize>=old.size&&old.size<=remote.size&&await continuesCopy(paths.path,old.size,remote,machine,sessionUuid,cwd))
+      old={sourceIdentity:remote.sourceIdentity,size:old.size};
     // A copy may already hold more than its recorded size: another reader extended it and has
     // not written the record yet. Those bytes are the same transcript's, so it still counts.
     // A copy already covering this snapshot (another reader held a newer one) is used as it is.
