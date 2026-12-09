@@ -15,7 +15,7 @@ process.env.CONCIERGE_TEST_AUTHORIZATION=CHATGPT_TOOL_READ_ACCEPTANCE_TEST_AUTHO
 
 const [{db,claimNextQueuedTurn,markTurnProviderAdmissionIntended,acknowledgeTurnProviderInput,finishTurn},{SessionOwner},
   {SessionCommunicationCoordinator},{nativeRunId,retainSessionInput,enqueueSessionInput},
-  {admitChatGptObligation,recordChatGptAttemptResult}]=await Promise.all([
+  {admitChatGptObligation,migrateOpenLegacyChatGptAsks,recordChatGptAttemptResult}]=await Promise.all([
   import('../src/state'),import('../src/session-owner'),import('../src/session-communication'),import('../src/session-inputs'),import('../src/chatgpt-obligations')]);
 
 const errors:unknown[]=[];
@@ -153,6 +153,23 @@ try{
   assert.deepEqual(db.query('SELECT state FROM session_chatgpt_obligations WHERE obligation_id=?').get('unrelated-open-answer'),{state:'awaiting_answer'});
   assert.deepEqual(db.query('SELECT status,accepted_input_id FROM turns WHERE id=?').get(queuedTurn.turn_id),before);
   assert.deepEqual(errors,[]);
+
+  // This is the persisted shape seen on restart after an explicit context follow-up.
+  const chatgpt=await owner.create({clientActionId:randomUUID(),provider:'chatgpt',purpose:'chat'});
+  const chatgptId=Number(chatgpt.session.id.slice(10));
+  const followup='tool-read-context-followup';
+  db.query("UPDATE session_inputs SET origin='agent' WHERE id=?").run(active.inputId);
+  insertRequest(followup,askerId,chatgptId,active.turnId,other.inputId,'context-followup');
+  db.query(`INSERT INTO session_chatgpt_obligation_attempts(request_id,obligation_id,kind,created_at_ms)
+    VALUES(?,?,'context_followup',?)`).run(followup,'unrelated-open-answer',Date.now());
+  db.query('UPDATE session_chatgpt_obligations SET active_request_id=? WHERE obligation_id=?')
+    .run(followup,'unrelated-open-answer');
+  for (const _ of [1,2]) {
+    migrateOpenLegacyChatGptAsks(Date.now());
+    assert.deepEqual(db.query('SELECT active_request_id,state FROM session_chatgpt_obligations WHERE obligation_id=?')
+      .get('unrelated-open-answer'),{active_request_id:followup,state:'awaiting_answer'});
+    assert.equal(db.query('SELECT 1 FROM session_chatgpt_obligations WHERE obligation_id=?').get(followup),null);
+  }
   console.log(JSON.stringify({fixture:'chatgpt-tool-read-acceptance',status:'passed',toolReadHandled:true,
     providerReturnStillUnacknowledged:true,nativeReturnPreserved:true,wrongActorEventAndBytesRefused:true,
     originalTaskCompleted:true,unrelatedObligationOpen:true,queuedReturnUnchanged:true}));

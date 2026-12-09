@@ -19,6 +19,10 @@ The task's final reply checks the unresolved obligation index. A completed reply
 
 ## Answer and repair
 
+Startup reconciliation classifies historical ChatGPT requests that lack recorded answer custody.
+It skips any request already linked as an attempt, including a context follow-up or attachment
+correction whose request ID differs from the original obligation.
+
 The original provider attempt and request ID remain the recovery target. A failed or ambiguous attempt enters receipt reconciliation. The owner never treats a timeout, canceled turn, or stalled reminder as proof that the browser did not send the question, and it does not create a replacement browser send from them. An answered request enters return-pending; an acknowledged return input advances it to handling-pending. A separate supported tool-read confirmation can resolve the exact answer as described below, without recording provider acknowledgement. Grouped returns retain a separate answer event for every question even when they share one accepted input.
 
 A validation refusal returned by thnkr.ing before its ChatGPT handler runs has no browser receipt to reconcile. The original run may be requeued only when Concierge retains that exact HTTP 400 refusal, its code and message identify the pre-handler input rejection, the response says the result is certain, this was the turn's sole attempt and capability event, and the turn has no provider start or acknowledgement. The requeue transaction checks the same evidence again with the turn's identity and later-work guards. A missing browser receipt by itself does not permit requeue. This covers the November 17 review request whose attachment provenance was rejected before browser admission; the attachment contract must also be repaired before that original run can succeed.

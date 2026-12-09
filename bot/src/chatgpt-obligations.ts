@@ -354,7 +354,10 @@ export function migrateOpenLegacyChatGptAsks(now:number) {
     payload_json:string;outcome:string|null;result_json:string|null;created_at_ms:number;peer:string|null;remote_session_id:string|null}>;
   for(const ask of asks)db.transaction(()=>{
     summary.scanned++;
-    if(db.query('SELECT 1 FROM session_chatgpt_obligations WHERE obligation_id=?').get(ask.request_id))return;
+    // A follow-up or attachment correction can already belong to an obligation with
+    // a different ID. This startup pass only classifies requests without existing custody.
+    if(db.query(`SELECT 1 FROM session_chatgpt_obligation_attempts WHERE request_id=?
+      UNION ALL SELECT 1 FROM session_chatgpt_obligations WHERE obligation_id=? LIMIT 1`).get(ask.request_id,ask.request_id))return;
     if(db.query('SELECT 1 FROM session_chatgpt_legacy_reconciliation WHERE source_kind=? AND request_id=?')
       .get(ask.source_kind,ask.request_id))return;
     const payload=JSON.parse(ask.payload_json);
