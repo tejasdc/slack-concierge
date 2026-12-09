@@ -560,20 +560,30 @@ async function materializeRunnerTranscript(sessionUuid:string,cwd:string,machine
   const paths=remoteTranscriptPaths(sessionUuid,cwd,machine);
   await mkdir(dirname(paths.path),{recursive:true,mode:0o700});
   let old:{sourceIdentity:string;size:number}|null=null,localSize=0;
-  try{old=JSON.parse(await readFile(paths.meta,'utf8'));localSize=(await stat(paths.path)).size;
-    // The runner's identity includes the file's change times, so every append gives a growing
-    // transcript a new one: each read of a live conversation rebuilt its whole copy (440 MB for
-    // concierge:9439 took 11 s on 2026-12-09). When the runner still ends the copy's bytes the same
-    // way, the transcript has only grown; the copy carries on under the new identity.
-    if(old&&old.sourceIdentity!==remote.sourceIdentity&&Number.isSafeInteger(old.size)&&old.size>0
-      &&localSize>=old.size&&old.size<=remote.size&&await continuesCopy(paths.path,old.size,remote,machine,sessionUuid,cwd))
-      old={sourceIdentity:remote.sourceIdentity,size:old.size};
-    // A copy may already hold more than its recorded size: another reader extended it and has
-    // not written the record yet. Those bytes are the same transcript's, so it still counts.
-    // A copy already covering this snapshot (another reader held a newer one) is used as it is.
-    if(old?.sourceIdentity!==remote.sourceIdentity||!Number.isSafeInteger(old.size)||localSize<old.size){old=null;localSize=0;}
-    else if(localSize>=remote.size&&old.size>=remote.size){if(localSize===remote.size)await utimes(paths.path,remote.mtimeMs/1000,remote.mtimeMs/1000);return {path:paths.path,configDir:paths.root,size:remote.size,mtimeMs:remote.mtimeMs,sourceIdentity:remote.sourceIdentity};}
-  }catch{old=null;localSize=0;}
+  try{old=JSON.parse(await readFile(paths.meta,'utf8'));localSize=(await stat(paths.path)).size;}
+  catch{old=null;localSize=0;}
+  // The runner's identity includes the file's change times, so every append gives a growing
+  // transcript a new one: each read of a live conversation rebuilt its whole copy (440 MB for
+  // concierge:9439 took 11 s on 2026-12-09). When the runner still ends the copy's bytes the same
+  // way, the transcript has only grown; the copy carries on under the new identity. A failed probe
+  // (an append between the stat and the read) fails this read rather than forcing a rebuild.
+  let continued=false;
+  if(old&&old.sourceIdentity!==remote.sourceIdentity&&Number.isSafeInteger(old.size)&&old.size>0
+    &&localSize>=old.size&&old.size<=remote.size&&await continuesCopy(paths.path,old.size,remote,machine,sessionUuid,cwd)){
+    old={sourceIdentity:remote.sourceIdentity,size:old.size};continued=true;
+  }
+  // A copy may already hold more than its recorded size: another reader extended it and has
+  // not written the record yet. Those bytes are the same transcript's, so it still counts.
+  // A copy already covering this snapshot (another reader held a newer one) is used as it is.
+  if(old?.sourceIdentity!==remote.sourceIdentity||!Number.isSafeInteger(old?.size)||localSize<old!.size){old=null;localSize=0;}
+  else if(localSize>=remote.size&&old.size>=remote.size){
+    if(localSize===remote.size)await utimes(paths.path,remote.mtimeMs/1000,remote.mtimeMs/1000);
+    // An unchanged length under a new identity is recorded, so the next read skips the probe.
+    if(continued){const metadata=`${paths.meta}.${process.pid}.${randomUUID()}.next`;
+      await writeFile(metadata,JSON.stringify({sourceIdentity:remote.sourceIdentity,size:old.size}),{mode:0o600});
+      await rename(metadata,paths.meta);}
+    return {path:paths.path,configDir:paths.root,size:remote.size,mtimeMs:remote.mtimeMs,sourceIdentity:remote.sourceIdentity};
+  }
   const chunks=async(from:number,write:(bytes:Uint8Array,offset:number)=>Promise<unknown>)=>{
     for(let offset=from;offset<remote.size;){
       const chunk=await readRunnerClaudeTranscriptChunk({runner:machine.runner,account:machine.account,sessionUuid,cwd,offset,maxBytes:256*1024,
