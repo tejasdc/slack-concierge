@@ -543,15 +543,13 @@ function remoteTranscriptPaths(sessionUuid:string,cwd:string,machine:HistoryMach
 async function continuesCopy(path:string,size:number,remote:{sourceIdentity:string;size:number},
   machine:HistoryMachine,sessionUuid:string,cwd:string):Promise<boolean> {
   const probe=Math.min(4096,size);
-  try {
-    const chunk=await readRunnerClaudeTranscriptChunk({runner:machine.runner,account:machine.account,sessionUuid,cwd,
-      offset:size-probe,maxBytes:probe,source:{sourceIdentity:remote.sourceIdentity,snapshotSize:remote.size}});
-    if(!chunk.source||chunk.source.sourceIdentity!==remote.sourceIdentity||chunk.bytes.length!==probe)return false;
-    const local=Buffer.alloc(probe);
-    const file=await openFile(path,'r');
-    try{if((await file.read(local,0,probe,size-probe)).bytesRead!==probe)return false;}finally{await file.close();}
-    return Buffer.compare(local,Buffer.from(chunk.bytes))===0;
-  } catch { return false; }
+  const chunk=await readRunnerClaudeTranscriptChunk({runner:machine.runner,account:machine.account,sessionUuid,cwd,
+    offset:size-probe,maxBytes:probe,source:{sourceIdentity:remote.sourceIdentity,snapshotSize:remote.size}});
+  if(!chunk.source||chunk.source.sourceIdentity!==remote.sourceIdentity||chunk.bytes.length!==probe)return false;
+  const local=Buffer.alloc(probe);
+  const file=await openFile(path,'r');
+  try{if((await file.read(local,0,probe,size-probe)).bytesRead!==probe)return false;}finally{await file.close();}
+  return Buffer.compare(local,Buffer.from(chunk.bytes))===0;
 }
 
 async function materializeRunnerTranscript(sessionUuid:string,cwd:string,machine:HistoryMachine){
