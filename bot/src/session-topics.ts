@@ -3,7 +3,7 @@ import {acceptedInputAuthor,sessionAuthor,withCurrentAuthors} from './session-me
 import {questionDisplay} from './topic-display-rules';
 import {topicReplyTargets,type ReplyTargets} from './reply-target-rules';
 import {answerLine,fragmentReason} from './answer-line';
-import {messageAlreadyNotified,notifyAgentPost,settleThreadReplyNotification,threadRangThisRun} from './thread-notifications';
+import {messageAlreadyNotified,notifyAgentPost,settleThreadObligationNotification,settleThreadReplyNotification,threadRangThisRun} from './thread-notifications';
 import {createHash,randomUUID} from 'node:crypto';
 import {localSessionNumber,receiveSessionFromPeer} from './peer-identity';
 import {db,getSessionById,type SessionRow} from './state';
@@ -535,12 +535,14 @@ export function topicOfRoot(rootInputId:string):string|null {
  * being replayed. Every event carries the full record of everything it changed, so the
  * projection can never disagree with the ledger.
  */
-export function applyTopicChange(kind:string,payload:any) {
+export function applyTopicChange(kind:string,payload:any,eventId?:string) {
   projectTopicChange(kind,payload);
   if((kind==='topic_question'||kind==='topic_request')&&typeof payload.topicId==='string')
     for(const row of db.query("SELECT * FROM inbox_questions WHERE topic_id=? AND kind='asked' AND state IN ('open','partial')").all(payload.topicId) as any[])
       requireAskedAnswer(db,toStoredQuestion(row));
   if(kind!=='area')keepThreadOpenOrClosed(payload);
+  if(eventId&&kind==='topic_request'&&payload.change==='request_closed'&&payload.request?.disposition==='completed')
+    settleThreadObligationNotification(payload.topic.sessionId,payload.topicId,payload.request.requestId,eventId);
   if(kind==='topic'&&MEANING_CHANGES.has(payload?.change)&&typeof payload.topicId==='string')threadChanges.changed(payload.topicId);
 }
 /** Topic changes after which a thread's meaning is compared with the areas again. */
@@ -600,7 +602,7 @@ function record(sessionId:number,inputId:string,turnId:number|null,change:Change
       return !row||!awaitingHim(toStoredQuestion(row));
     }):[];
   recordSessionEvent({eventId:`topic-change:${inputId}`,sessionId,inputId,turnId:turnId??null,kind:change.kind,payload:change.payload});
-  applyTopicChange(change.kind,change.payload);
+  applyTopicChange(change.kind,change.payload,`topic-change:${inputId}`);
   if(newlyWaiting.length) {
     const session=inboxSession();
     if(!session)return;
@@ -3574,11 +3576,11 @@ export function postAgentAnswer(answer:Parameters<typeof postForwardedThreadAnsw
   // after both, below, so it never closes and reopens around one answer.
   upkeepDepth++;
   try {
-    if(!answer.stalled)settleThreadReplyNotification(answer.inboxSessionId,{eventId:answer.eventId,
-      requestId:answer.requestId,root:answer.root,postId:post});
     fileAgentAnswer({inboxSessionId:answer.inboxSessionId,root:answer.root,postId:post,eventId:answer.eventId,dispatchRequestId:answer.requestId,
       respondingSessionId:answer.respondingSessionId,respondingTitle:answer.respondingTitle??null,disposition,text:filedText,summary:answer.summary??null,quiet,notify:answer.notify,
-      askedInRun:answer.answerSource?.runId??null,answerSource:answer.answerSource,todoId:answer.todoId??null});
+      askedInRun:answer.answerSource?.runId??null,answerSource:answer.answerSource,todoId:answer.todoId??null},
+      answer.stalled?undefined:()=>settleThreadReplyNotification(answer.inboxSessionId,{eventId:answer.eventId,
+        requestId:answer.requestId,root:answer.root,postId:post}));
   } catch(error) {
     // The event remains pending so the same post identity can finish filing on retry.
     log('error','inbox_answer_filing_failed',{request_id:answer.requestId,thread:answer.root,post,message:error instanceof Error?error.message:String(error)});
@@ -3640,10 +3642,11 @@ function mirrorLinkedAnswer(answer:{inboxSessionId:number;sourceRoot:string;sour
       stalled:false,final:true,workDisposition:answer.disposition,closingLine:answer.closingLine,
       answerGroup:answer.sourcePostId,quiet:answer.quiet});
     if(!post)continue;
-    settleThreadReplyNotification(answer.inboxSessionId,{eventId:answer.eventId,requestId:answer.dispatchRequestId,root,postId:post});
     fileAgentAnswer({inboxSessionId:answer.inboxSessionId,root,postId:post,eventId,dispatchRequestId:answer.dispatchRequestId,
       respondingSessionId:answer.respondingSessionId,respondingTitle:answer.respondingTitle,disposition:answer.disposition,
-      text:answer.text,summary:answer.summary,quiet:answer.quiet});
+      text:answer.text,summary:answer.summary,quiet:answer.quiet},
+      ()=>settleThreadReplyNotification(answer.inboxSessionId,{eventId:answer.eventId,
+        requestId:answer.dispatchRequestId,root,postId:post}));
     keepThreadOpenOrClosed({topicId});
     mirrored++;
   }
@@ -3935,7 +3938,8 @@ export function notifyFiledAgentAnswer(answer:{checkedCompletionEventId?:string;
     answer.askedInRun??source?.runId??null,answer.checkedCompletionEventId);
 }
 
-function fileAgentAnswer(answer:{resolutionInputId?:string;inboxSessionId:number;root:string;postId:string;eventId:string;dispatchRequestId:string;respondingSessionId:string;respondingTitle:string|null;disposition:string|null;text:string;summary?:string|null;quiet?:string|null;notify?:boolean;askedInRun?:string|null;answerSource?:{inputId:string;runId:string}|null;todoId?:string|null}) {
+function fileAgentAnswer(answer:{resolutionInputId?:string;inboxSessionId:number;root:string;postId:string;eventId:string;dispatchRequestId:string;respondingSessionId:string;respondingTitle:string|null;disposition:string|null;text:string;summary?:string|null;quiet?:string|null;notify?:boolean;askedInRun?:string|null;answerSource?:{inputId:string;runId:string}|null;todoId?:string|null},
+  settleRequestedOutcome?:()=>void) {
   const session=getSessionById(answer.inboxSessionId);
   if(!session||!sessionMetadata(session).inbox)return;
   refreshRootMemo();
@@ -3963,6 +3967,7 @@ function fileAgentAnswer(answer:{resolutionInputId?:string;inboxSessionId:number
         applyTopicChange('topic_request',payload);
       }
     }
+    settleRequestedOutcome?.();
     const filedId=`topic-answer:${answer.eventId}`;
     if(seen(filedId))return;
     // Quiet controls unsolicited attention. Human result notices are settled separately.
@@ -4099,7 +4104,7 @@ function workRunningIn(topicId:string):boolean {
 function recordOwnerTopicChange(sessionId:number,eventId:string,kind:string,payload:any):boolean {
   if(db.query('SELECT 1 FROM session_owner_events WHERE event_id=?').get(eventId))return false;
   recordSessionEvent({eventId,sessionId,kind,payload});
-  applyTopicChange(kind,payload);
+  applyTopicChange(kind,payload,eventId);
   return true;
 }
 

@@ -3691,6 +3691,13 @@ export class SessionCommunicationCoordinator {
             const eventId = randomUUID();
             if (input.final && inferred)
                 db.query('UPDATE session_communication_events SET superseded_by_event_id=? WHERE event_id=?').run(eventId, inferred.event_id);
+            if (input.final) {
+                // Thread filing consults the canonical disposition when it closes the Inbox
+                // obligation. The reply event and the disposition commit together below.
+                const outcome=input.workDisposition==='failed'?'failed':input.workDisposition==='needs_decision'?'decision_needed':input.workDisposition==='completed'?'answered':requestedEffect==='work'?'undetermined':'answered';
+                db.query('UPDATE session_communication_requests SET outcome=?,status=?,result_json=? WHERE request_id=?')
+                    .run(outcome,'settled',JSON.stringify({...payload,event_id:eventId}),request.request_id);
+            }
             const id = this.event(request, input.final ? 'final' : 'progress', payload, key, eventId);
             if(requestPayload.promptAnswer&&(input.final||input.answers_question)) {
                 this.healthyRechecks.delete(request.request_id);
@@ -3703,11 +3710,6 @@ export class SessionCommunicationCoordinator {
                 db.query('UPDATE session_inputs SET receipt_json=? WHERE id=?').run(JSON.stringify({state:'completed',eventId:id}),operation.id);
             }
             if (input.final) {
-                // Declared completion settles when it is written. Waiting for the answering run to end
-                // held answers for hours in a session that takes new requests by steering.
-                const outcome=input.workDisposition==='failed'?'failed':input.workDisposition==='needs_decision'?'decision_needed':input.workDisposition==='completed'?'answered':requestedEffect==='work'?'undetermined':'answered';
-                db.query('UPDATE session_communication_requests SET outcome=?,status=?,result_json=? WHERE request_id=?')
-                    .run(outcome,'settled',JSON.stringify({ ...payload, event_id: id }),request.request_id);
                 // A final reply declares this turn's outcome until the turn's own structured
                 // answer supersedes it. An unclassified work answer declares nothing.
                 const declared=input.workDisposition==='completed'?'done':input.workDisposition==='failed'?'failed'

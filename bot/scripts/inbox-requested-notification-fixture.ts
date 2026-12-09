@@ -30,8 +30,8 @@ try{
  const finishRouting=(inputId:string)=>recordTurnOutcome({eventId:`outcome:routed:${inputId}`,
    sessionId:inboxId,turnId:router.actor.turnId,inputId,outcome:'done',text:null});
  const area=topicsCommand(router.actor,{verb:'area.create',action_id:'area',name:'Question notification checks'}).area;
- const capture=(text:string,origin:'human'|'agent'='human')=>{
-  const id=randomUUID();retainSessionInput({id,sessionId:inboxId,scope:'surface:thinkering',actionId:id,kind:'input',origin,payload:{text}});
+ const capture=(text:string,origin:'human'|'agent'='human',replyToMessage?:object)=>{
+  const id=randomUUID();retainSessionInput({id,sessionId:inboxId,scope:'surface:thinkering',actionId:id,kind:'input',origin,payload:{text,replyToMessage}});
   recordSessionEvent({eventId:`admitted:${id}`,sessionId:inboxId,inputId:id,kind:'inbox_capture',payload:{}});return id;
  };
  const root=capture('Notify me when the answer is ready.');
@@ -248,6 +248,183 @@ try{
  assert.equal(rings().length,beforeRecovery+1);
  assert.equal(rings().at(-1).question,'The report was recovered from the other copy.');
 
+ const scheduleFailures:string[]=[];
+ const checkSchedule=(label:string,verify:()=>void)=>{
+   try{verify();}catch(error){scheduleFailures.push(`${label}: ${String(error)}`);}
+ };
+ const newTopic=(key:string,root:string)=>topicsCommand(router.actor,{verb:'create',action_id:`topic:${key}`,
+   title:key,roots:[root],area_ids:[area.id]}).topic.topicId as string;
+ const obligation=(key:string,topicId:string,sources:string[])=>topicsCommand(router.actor,{verb:'request.add',topic_id:topicId,
+   action_id:`obligation:${key}`,title:key,brief:'Complete this exact retained obligation.',sources}).request;
+ const link=(key:string,id:string,dispatch:string)=>topicsCommand(router.actor,{verb:'request.link',request_id:id,
+   action_id:`link:${key}`,dispatch});
+ const askAbout=async(key:string,root:string)=>{
+   const dispatch=await communication.ask({source:router.source,address:target.session.address,action_id:`ask-${key.toLowerCase().replaceAll(' ','-')}`,
+     thread:root,text:'Complete this exact retained obligation.',summary:key,requestedEffect:'work'});
+   await communication.idle();
+   return dispatch.request_id as string;
+ };
+ const spentBy=(inputId:string)=>db.query('SELECT consumed_by_message_id FROM inbox_thread_notifications WHERE input_id=?')
+   .get(inputId).consumed_by_message_id;
+
+ const split=capture('Notify me when both independent obligations are done.');
+ const splitTopic=newTopic('Split obligations',split);
+ const firstObligation=obligation('Restore the original',splitTopic,[split]);
+ const secondObligation=obligation('Verify the copy',splitTopic,[split]);
+ const originalAttempt=await askAbout('Original archive',split);
+ const independent=await askAbout('Independent copy',split);
+ link('original-archive',firstObligation.requestId,originalAttempt);
+ link('independent-copy',secondObligation.requestId,independent);
+ finishRouting(split);
+ const beforeSplit=rings().length;
+ communication.reply({source:worker.source,request_id:originalAttempt,action_id:'lost-original-archive',final:true,workDisposition:'failed',
+   summary:'Original archive unavailable',text:'The first archive is unavailable.'});await communication.idle();
+ completeCheck(independent,'confirm-independent-copy','The independent check is complete.');await communication.idle();
+ checkSchedule('a successful sibling leaves the separate failed obligation pending',()=>{
+   assert.equal(rings().length,beforeSplit);
+   assert.equal(spentBy(split),null);
+ });
+ const restored=await askAbout('Replacement archive',split);
+ link('replacement-archive',firstObligation.requestId,restored);
+ const shadow=capture('Keep the restored archive in this thread too.');
+ const shadowTopic=newTopic('Retained recovery copy',shadow);
+ const shadowRequest=obligation('Retain the recovered copy',shadowTopic,[shadow]);
+ link('mirror-restored-archive',shadowRequest.requestId,restored);
+ completeCheck(restored,'finish-replacement-archive','The restored archive finishes the remaining obligation.');await communication.idle();
+ assert.equal(rings().length,beforeSplit,'Shared recovery still waits for the owner to close the first obligation');
+ const recoveryRepeat=capture('Please notify me when that archive is restored.');
+ topicsCommand(router.actor,{verb:'place',topic_id:splitTopic,action_id:'place-recovery-repeat',roots:[recoveryRepeat]});
+ topicsCommand(router.actor,{verb:'request.amend',request_id:firstObligation.requestId,action_id:'link-recovery-repeat',
+   reason:'Both messages request this recovery result.',sources:[split,recoveryRepeat]});
+ finishRouting(recoveryRepeat);
+ assert.equal(rings().length,beforeSplit);
+ const restoredFinal=communication.inspect(restored).result.event_id;
+ topicsCommand(router.actor,{verb:'request.close',request_id:firstObligation.requestId,action_id:'close-exact-recovery',
+   disposition:'completed',reason:'The checked archive settles this obligation.',evidence:[restoredFinal]});
+ checkSchedule('the actual recovery fulfills the pending notification',()=>{
+   assert.equal(rings().length,beforeSplit+1);
+   assert.equal(rings().at(-1).question,'The restored archive finishes the remaining obligation.');
+   assert.equal(spentBy(split),rings().at(-1).postId);
+   assert.equal(spentBy(recoveryRepeat),rings().at(-1).postId);
+   assert.equal(rings().at(-1).outcomeEventId,restoredFinal);
+   assert.match(rings().at(-1).settlementEventId,/^topic-change:/);
+ });
+
+ const early=capture('Notify me after the exact checks.');
+ const earlyTopic=newTopic('Child ready before routing',early);
+ const earlyObligation=obligation('Complete the early check',earlyTopic,[early]);
+ const earlyDispatch=await askAbout('Early check',early);
+ link('early-check',earlyObligation.requestId,earlyDispatch);
+ const beforeEarly=rings().length;
+ completeCheck(earlyDispatch,'early-final','Here is the retained early result.');await communication.idle();
+ assert.equal(rings().length,beforeEarly,'The early final needs the routing seal');
+ const lateRepeat=capture('Please notify me when that same result is ready.');
+ topicsCommand(router.actor,{verb:'place',topic_id:earlyTopic,action_id:'place-late-repeat',roots:[lateRepeat]});
+ topicsCommand(router.actor,{verb:'request.amend',request_id:earlyObligation.requestId,action_id:'link-late-repeat',
+   reason:'Both messages request the same pending result.',sources:[early,lateRepeat]});
+ finishRouting(early);finishRouting(lateRepeat);
+ checkSchedule('a repeat after the final but before routing closure shares the outcome',()=>{
+   assert.equal(rings().length,beforeEarly+1);
+   assert.equal(spentBy(early),rings().at(-1).postId);
+   assert.equal(spentBy(lateRepeat),rings().at(-1).postId);
+ });
+
+ const mainCopy=capture('Check this shared result.');
+ const linkedCopy=capture('Notify me when the shared result is ready.');
+ const mainTopic=newTopic('Shared result primary',mainCopy);
+ const linkedTopic=newTopic('Shared result mirror',linkedCopy);
+ const mainObligation=obligation('Main shared check',mainTopic,[mainCopy]);
+ const linkedObligation=obligation('Mirrored shared check',linkedTopic,[linkedCopy]);
+ const shared=await askAbout('Shared check',mainCopy);
+ link('main-shared-check',mainObligation.requestId,shared);
+ link('mirrored-shared-check',linkedObligation.requestId,shared);
+ const beforeMirror=rings().length;
+ completeCheck(shared,'shared-final','This is the result for both linked topics.');await communication.idle();
+ const sharedFinal=communication.inspect(shared).result.event_id;
+ const mirrorPost=`post:forward:shared:${sharedFinal}:${linkedTopic}`;
+ assert.ok(db.query("SELECT 1 FROM session_owner_events WHERE event_id=? AND kind='post'").get(mirrorPost));
+ assert.equal(rings().length,beforeMirror,'The mirror is retained while its routing is open');
+ finishRouting(linkedCopy);
+ checkSchedule('the delayed seal uses the exact topic-specific mirror',()=>{
+   assert.equal(rings().length,beforeMirror+1);
+   assert.equal(rings().at(-1).postId,mirrorPost);
+   assert.equal(spentBy(linkedCopy),mirrorPost);
+ });
+ assert.deepEqual(scheduleFailures,[]);
+
+ const reopened=capture('Notify me when the reopened check is complete.');
+ const reopenedTopic=newTopic('Reopened result',reopened);
+ const reopenedRequest=obligation('Check the archived result',reopenedTopic,[reopened]);
+ const previousCheck=await askAbout('Previous check',reopened);
+ link('previous-check',reopenedRequest.requestId,previousCheck);
+ const beforeReopen=rings().length;
+ completeCheck(previousCheck,'previous-final','That prior revision passed.');await communication.idle();
+ topicsCommand(router.actor,{verb:'request.reopen',request_id:reopenedRequest.requestId,action_id:'reopen-check',reason:'The artifact changed after the first check.'});
+ finishRouting(reopened);
+ assert.equal(rings().length,beforeReopen,'A final for a prior revision cannot spend the open promise');
+ const revisedCheck=await askAbout('Revised check',reopened);
+ link('revised-check',reopenedRequest.requestId,revisedCheck);
+ completeCheck(revisedCheck,'revised-final','The revised artifact is now checked.');await communication.idle();
+ assert.equal(rings().length,beforeReopen+1);
+ assert.equal(rings().at(-1).question,'The revised artifact is now checked.');
+
+ const legacyRoot=capture('Find the retained file.');
+ const legacyTopic=newTopic('Legacy followup',legacyRoot);
+ const legacyPost=communication.post({source:router.source,action_id:'legacy-first-post',thread:legacyRoot,
+   text:'I will look for the file.',keep_working:true}).post;
+ const legacyInput=capture('Notify me when that file is found.','human',
+   {kind:'message',sessionId:`concierge:${inboxId}`,messageId:legacyPost.messageId});
+ const {inboxThreadRoot}=await import('../src/session-inbox');
+ assert.equal(inboxThreadRoot(inboxId,legacyInput),legacyRoot);
+ const legacyObligation=obligation('Find the retained file',legacyTopic,[legacyInput]);
+ const legacyDispatch=await askAbout('Legacy file',legacyInput);
+ link('legacy-file',legacyObligation.requestId,legacyDispatch);
+ const legacyOutcome=(sourceInputId:string)=>{
+   const actionId=randomUUID();
+   retainSessionInput({id:actionId,sessionId:inboxId,scope:'agent:fixture',actionId,origin:'agent',kind:'action',
+     sourceInputId,sourceRunId:router.source.run_id,payload:{kind:'turn-outcome',outcome:'done'}});
+   const eventId=`turn_outcome:action:${actionId}`;
+   recordSessionEvent({eventId,sessionId:inboxId,turnId:router.actor.turnId,inputId:legacyRoot,kind:'turn_outcome',
+     payload:{inputId:legacyRoot,outcome:'done',runId:router.source.run_id}});
+   return eventId;
+ };
+ legacyOutcome(legacyInput);
+ const unrelatedLegacyOutcome=legacyOutcome(legacyRoot);
+ const beforeLegacy=rings().length;
+ completeCheck(legacyDispatch,'legacy-final','The retained file is here.');await communication.idle();
+ assert.equal(rings().length,beforeLegacy+1);
+ assert.equal(rings().at(-1).question,'The retained file is here.');
+ assert.notEqual(rings().at(-1).settlementEventId,unrelatedLegacyOutcome);
+
+ const {SessionPeers}=await import('../src/session-peers');
+ const peers=new SessionPeers({self:'cloud',clients:new Map(),owner,isOwnerAlive:()=>true,onError:error=>errors.push(error)});
+ const peerRoot=capture('Notify me about the result from the Mac.');
+ const peerTopic=newTopic('Peer-carried result',peerRoot);
+ const peerRequest=obligation('Verify on the Mac',peerTopic,[peerRoot]);
+ const peerId=randomUUID(),remoteSession='concierge:92';
+ db.query(`INSERT INTO session_peer_requests(request_id,peer,source_session_id,source_turn_id,source_input_id,thread_root_input_id,
+   action_id,payload_json,payload_hash,remote_session_id,remote_address,remote_operation_id,status,due_at_ms,created_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+   .run(peerId,'mac',inboxId,router.actor.turnId,peerRoot,peerRoot,'peer-check',JSON.stringify({requestedEffect:'work'}),peerId,
+     remoteSession,remoteSession,`request:${peerId}`,'admitted',Date.now()+60_000,Date.now());
+ link('peer-carried-result',peerRequest.requestId,peerId);
+ finishRouting(peerRoot);
+ const beforePeer=rings().length;
+ const responder={peer:'mac',sessionId:remoteSession,inputId:'fixture-remote-input',runId:'fixture-remote-run'};
+ const peerPrompt={eventId:'fixture-peer-prompt',kind:'progress',text:'The retained Mac result is seven.',answersQuestion:true,responder};
+ assert.equal(peers.receiveReply(peerId,peerPrompt).recorded,'recorded');
+ assert.equal(peers.receiveReply(peerId,{...peerPrompt,eventId:'fixture-peer-progress',text:'I am adding details.',answersQuestion:false}).recorded,'recorded');
+ const peerClosingLine='Completed · Checked on the real system: The Mac result was verified.';
+ const peerFinal={eventId:'fixture-peer-final',kind:'final',text:peerClosingLine,replyBody:'',workDisposition:'completed',
+   closingLine:peerClosingLine,responder};
+ assert.throws(()=>db.transaction(()=>{peers.receiveReply(peerId,peerFinal);throw new Error('test peer rollback');})(),/peer rollback/);
+ assert.equal(db.query('SELECT outcome FROM session_peer_requests WHERE request_id=?').get(peerId).outcome,null);
+ assert.equal(rings().length,beforePeer);
+ assert.equal(peers.receiveReply(peerId,peerFinal).recorded,'recorded');
+ assert.equal(peers.receiveReply(peerId,peerFinal).recorded,'duplicate');
+ assert.equal(rings().length,beforePeer+1);
+ assert.equal(rings().at(-1).postId,'post:forward:fixture-peer-prompt');
+ assert.equal(rings().at(-1).question,peerPrompt.text);
+
  const crossSessionRoot=randomUUID();
  retainSessionInput({id:crossSessionRoot,sessionId:worker.actor.sessionId,scope:'surface:thinkering',
    actionId:crossSessionRoot,kind:'input',origin:'human',payload:{text:'A discussion started in another session.'}});
@@ -296,6 +473,8 @@ try{
      explicitUncheckedWork:receipt(results[informationRings+2]),armedQuietWork:receipt(results[2]),armedQuietRouter:receipt(results[5]),
      completedAfterPrompt:receipt(results[1]),terminalFailure:receipt(results[afterFailedFinal-1]),lastDispatch:receipt(results[afterFailedFinal]),
      bodylessAfterRollback:receipt(results[beforeCarried]),completedRecovery:receipt(results[beforeRecovery]),
+     splitRecovery:receipt(results[beforeSplit]),lateRepeat:receipt(results[beforeEarly]),topicMirror:receipt(results[beforeMirror]),
+     reopened:receipt(results[beforeReopen]),legacy:receipt(results[beforeLegacy]),peerAfterRollback:receipt(results[beforePeer]),
      progressAndFailure:{requestId:failed.request_id,acceptedEvents:failureEvents,armedInputId:failed.root,armPending:hasPendingThreadNotification(inboxId,failed.root),
        requestedEventsFromProgress:afterFailureProgress-(informationRings+3),requestedEventsFromFailure:afterFailedFinal-afterFailureProgress},
      quietUnrequested:{requestId:quietUnarmed.request_id,requestedEvents:0}}}));

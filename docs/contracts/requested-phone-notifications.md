@@ -60,9 +60,13 @@ share its outcome post and one notification. A later unrelated request has its
 own promise even when it is in the same topic. The final disposition, retained
 post and notification intent commit at the owner boundary. When routing seals
 after an already retained final, that transaction records the selected post
-and the notification intent. The intent carries the actual answer's words and
-post ID. thnkr.ing records delivery separately. Previously spent promises
-remain in history.
+and the notification intent. A pending recovery waits for the exact obligation
+to close, even if another obligation on the same message already succeeded.
+A follow-up for that same work can join the promise until routing and any
+required recovery have settled. The intent names the settling event and the
+outcome it selected. When that outcome is shared across topics, it carries the
+words and post ID from the topic where the promise belongs. thnkr.ing records
+delivery separately. Previously spent promises remain in history.
 
 An agent may explicitly request one push for its own message with `sessions
 post --notify` or `sessions reply --notify`. The owner requires a new message
@@ -187,6 +191,8 @@ explicit human arming, unmarked questions and notes staying unarmed, progress an
 acknowledgements staying quiet, prompt-answer partials with and without `--notify`, bodyless
 final closure, same-post coalescing of explicit and outcome notices, linked repeat requests,
 quiet and informational finals, terminal failure versus work still owned for
-recovery, routing that completes after a child, multiple dispatches, bodyless final
-carry and rollback, and direct router outcomes. It creates no production inputs and proves owner events, not
-physical phone receipt. Existing blocking-question delivery remains independent.
+recovery, routing that completes after a child, multiple dispatches and
+obligations, repeats during delayed recovery, reopened work, topic-specific
+copies, exact legacy routing, local and peer bodyless carry and rollback, and
+direct router outcomes. It uses a private ledger and proves owner events.
+Existing blocking-question delivery remains independent.
