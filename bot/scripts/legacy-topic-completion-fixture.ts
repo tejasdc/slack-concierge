@@ -280,7 +280,7 @@ try {
     action_id:'reopened-late-exact-final',disposition:'completed',evidence:[latePost],reason:'Checked the new exact final from the already accepted dispatch.'});
   assert.equal(lateClosed.request.state,'closed');
   assert.deepEqual(errors,[]);
-  async function continueDecision(label:string,answerQuestion:boolean,check:{checked:string}|{not_checked:string},staleReview=false) {
+  async function continueDecision(label:string,answerQuestion:boolean,check:{checked:string}|{not_checked:string},staleReview=false,shared=false) {
     const message=(text:string,replyTo?:string,review?:{id:string;revision:number})=>{
       const input=retainSessionInput({sessionId:successorId,scope:'surface:thinkering',actionId:`${label}:${text}`,kind:'input',
         origin:'human',payload:{text,...(replyTo?{replyToMessage:{messageId:replyTo,sessionId:successor.session.id}}:{}),
@@ -312,6 +312,14 @@ try {
     const continuation=communication.forwardReply({inbox:getSessionById(successorId)!,inputId:reply,text:'Use the newer copy.',
       target:{sessionId:nextWorker.session.id,local:Number(nextWorker.session.id.slice(10)),peer:null,title:null,topicId:topic,root}});
     if(!answerQuestion)command('request.link',{action_id:`${label}-link-continuation`,request_id:request,dispatch:continuation});
+    if(shared){
+      // Sharing the answer keeps the closure decision with each linked Inbox request.
+      const relatedRoot=message('Keep the checked copy with this request too.');
+      const relatedTopic=command('create',{action_id:`${label}-related-topic`,title:'Related copy',roots:[relatedRoot],area_ids:[area.id]}).topic.topicId;
+      const relatedRequest=command('request.add',{action_id:`${label}-related-request`,topic_id:relatedTopic,title:'Check the related copy',
+        sources:[relatedRoot],brief:'Use the separately checked copy here too.'}).request.requestId;
+      command('request.link',{action_id:`${label}-link-related`,request_id:relatedRequest,dispatch:continuation});
+    }
     await communication.idle();
     const resumed=run();
     const completed=communication.reply({source:resumed.source,action_id:`final-${label}`,request_id:continuation,
@@ -321,11 +329,14 @@ try {
     const close=()=>command('request.close',{request_id:request,disposition:'completed',evidence:[final],reason:'The checked continuation finished the work.'});
     const state=()=>db.query('SELECT state,answer_json FROM inbox_questions WHERE question_id=?').get(questionId) as
       {state:string;answer_json:string|null};
-    return {request,reply,final,continuation,questionId,close,state};
+    const requestState=()=>db.query('SELECT state,disposition FROM inbox_requests WHERE request_id=?').get(request) as
+      {state:string;disposition:string|null};
+    return {request,reply,final,continuation,questionId,close,state,requestState};
   }
 
   const checked={checked:'I opened the newer copy and confirmed the result.'};
-  const manual=await continueDecision('manual',true,checked);
+  const manual=await continueDecision('manual',true,checked,false,true);
+  assert.deepEqual(manual.requestState(),{state:'open',disposition:null});
   manual.close();
   assert.equal(manual.state().state,'answered');
   assert.equal(JSON.parse(manual.state().answer_json!).inputId,manual.reply);
@@ -333,11 +344,15 @@ try {
   await communication.idle();
 
   const automatic=await continueDecision('upkeep',true,checked);
+  assert.deepEqual(automatic.requestState(),{state:'closed',disposition:'completed'});
+  assert.equal(automatic.state().state,'answered');
+  assert.equal(JSON.parse(automatic.state().answer_json!).inputId,automatic.reply);
+  assert.equal(JSON.parse(automatic.state().answer_json!).finalEventId,automatic.final);
   const recoveries:{requestId:string;text:string}[]=[];
   for(let pass=0;pass<2;pass++)await keepThreadsCurrent(input=>recoveries.push(input));
   await communication.idle();
   assert.equal(automatic.state().state,'answered');
-  assert.equal((db.query('SELECT disposition FROM inbox_requests WHERE request_id=?').get(automatic.request) as {disposition:string}).disposition,'completed');
+  assert.deepEqual(automatic.requestState(),{state:'closed',disposition:'completed'});
   assert.equal(recoveries.some(input=>input.requestId===automatic.request),false);
   assert.equal((db.query("SELECT count(*) AS n FROM session_owner_events WHERE kind='post' AND json_extract(payload_json,'$.requestId')=?")
     .get(automatic.continuation) as {n:number}).n,1);
