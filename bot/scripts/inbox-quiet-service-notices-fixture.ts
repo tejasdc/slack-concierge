@@ -12,9 +12,9 @@ process.env.CONCIERGE_TEST_MODE='1';
 process.env.CONCIERGE_TEST_AUTHORIZATION=INBOX_QUIET_SERVICE_TEST_AUTHORIZATION;
 const [{db,claimNextQueuedTurn,finishTurn,getSessionById,markTurnProviderAdmissionIntended,acknowledgeTurnProviderInput},
   {SessionOwner},{SessionCommunicationCoordinator},{nativeRunId,updateSessionMetadata,retainSessionInput,enqueueSessionInput},
-  {topicsCommand},{threadOwedByTurn,relayUnpostedAnswer,inboxThreadRoot}]=await Promise.all([
+  {topicsCommand},{threadOwedByTurn,relayUnpostedAnswer,inboxThreadRoot},{undeliveredReturnRows}]=await Promise.all([
   import('../src/state'),import('../src/session-owner'),import('../src/session-communication'),
-  import('../src/session-inputs'),import('../src/session-topics'),import('../src/session-inbox')]);
+  import('../src/session-inputs'),import('../src/session-topics'),import('../src/session-inbox'),import('../src/session-return-audit')]);
 const owner=new SessionOwner({available:()=>true,wake:()=>{},stop:async()=>false,steer:()=>false},scratch);
 const communication=new SessionCommunicationCoordinator({owner,isOwnerAlive:()=>true,onError:error=>{throw error;}});
 owner.communication=communication;
@@ -87,6 +87,26 @@ try{
   }
   assert.throws(()=>owner.admit({sessionId,inputId:'untrusted-waiver',origin:'agent',sourceInputId:root,
     sourceRunId:first.source.run_id,requestId:'untrusted',text:'Question',threadReplyNotRequired:true}),/Only a service input/);
+  db.query("UPDATE session_communication_requests SET source_input_id=? WHERE request_id='local-request'").run(root);
+  for(const [table,requestId,cancellationText] of [
+    ['session_communication','local-request','The requesting session canceled this request. The worker is told to stop.'],
+    ['session_peer','peer-request','The requesting session canceled this request. The worker on the peer is told to stop.'],
+  ] as const){
+    const eventId=`${table}-final`;
+    for(const [payload,expected] of [
+      [{outcome:'canceled',output:null,text:cancellationText},false],
+      [{outcome:'canceled',output:null,text:'Agent, which now holds the requester\'s place, canceled this request. The worker is told to stop.'},false],
+      [{outcome:'canceled',output:{stoppedBy:'not-tejas'},text:cancellationText},true],
+      [{outcome:'failed',output:null,text:cancellationText},true],
+      [{outcome:'answered',text:'The requested answer.'},true],
+    ] as const){
+      db.query(`UPDATE ${table}_requests SET outcome=?,status='settled' WHERE request_id=?`).run(payload.outcome,requestId);
+      db.query(`UPDATE ${table}_events SET payload_json=?,status='recorded' WHERE event_id=?`).run(JSON.stringify(payload),eventId);
+      for(const rows of [undeliveredReturnRows(600_001),undeliveredReturnRows(600_001,30)])
+        assert.equal(rows.some(row=>row.event_id===eventId),expected,`${table}: ${JSON.stringify(payload)}`);
+    }
+  }
+  console.log('The return audit and stuck-work watch ignore requester cancellation receipts while tracking owed results.');
   console.log('Quiet service notices close without posts or relay; human silence, agent questions and genuine service returns retain their guards.');
 }finally{
   await communication.stop();db.close();rmSync(scratch,{recursive:true,force:true});

@@ -10,12 +10,24 @@ import {threadOnlyReturnInputSql} from './inbox-request-root';
  * been dropped somewhere. This audit makes that loud: one `session_return_undelivered` error per result.
  * A requester that is paused or archived holds its result on purpose and is not reported, and an
  * answer the owner posted straight into an Inbox thread (`received` with no return input) has
- * reached its destination.
+ * reached its destination. An explicit requester cancellation is a control receipt,
+ * not a worker answer the requester is waiting for.
  */
 const GRACE_MS = 10 * 60 * 1000;
-const UNDELIVERED = (events: string, requests: string, extra: string, cursor = false) => `SELECT ${cursor?'e.rowid AS reconciliation_rowid,':''}e.event_id, e.request_id, e.status, e.created_at_ms, r.source_session_id
+// Local and peer cancel commands retain these owner-generated finals with null output.
+// A worker turn that ended canceled has execution output and still owes its normal handling.
+const REQUESTER_CANCELLATION = `e.kind='final' AND r.outcome IS 'canceled'
+    AND coalesce(json_extract(e.payload_json,'$.outcome'),'')='canceled'
+    AND coalesce(json_type(e.payload_json,'$.output'),'')='null'
+    AND (coalesce(json_extract(e.payload_json,'$.text'),'') IN (
+        'The requesting session canceled this request. The worker is told to stop.',
+        'The requesting session canceled this request. The worker on the peer is told to stop.')
+      OR coalesce(json_extract(e.payload_json,'$.text'),'') GLOB
+        '*, which now holds the requester''s place, canceled this request. The worker is told to stop.')`;
+const UNDELIVERED = (events: string, requests: string, extra: string) => `SELECT e.event_id, e.request_id, e.status, e.created_at_ms, r.source_session_id
     FROM ${events} e JOIN ${requests} r ON r.request_id=e.request_id
     WHERE (e.kind='final' AND r.outcome IS NOT NULL OR json_extract(e.payload_json,'$.stalled')=1) AND e.accepted_input_id IS NULL
+      AND NOT (${REQUESTER_CANCELLATION})
       AND e.status NOT IN ('held','retained','received') AND e.created_at_ms<=? ${extra}`;
 export type UndeliveredReturnRow={event_id:string;request_id:string;status:string;created_at_ms:number;source_session_id:number;peer:boolean};
 /** The audit and the stuck-work watch read one definition; the watch supplies a hard bound. */
