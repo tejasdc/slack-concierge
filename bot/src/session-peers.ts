@@ -1258,13 +1258,16 @@ export class SessionPeers {
         ...(typeof input.handBack==='string'&&input.handBack?{handBack:input.handBack}:{}),
         ...(disposition==='completed'&&typeof input.quiet==='string'&&input.quiet.trim()?{quiet:input.quiet.trim().slice(0,2000)}:{})};
       if(final&&inferred)db.query('UPDATE session_peer_events SET superseded_by_event_id=? WHERE event_id=?').run(input.eventId,inferred.event_id);
-      const id=this.event(row,final?'final':'progress',payload,input.eventId);
+      if(final){
+        // Thread filing reads this disposition inside the origin's own transaction.
+        const outcome=disposition==='failed'?'failed':disposition==='needs_decision'?'decision_needed':disposition==='completed'?'answered':requestedEffect==='work'?'undetermined':'answered';
+        db.query('UPDATE session_peer_requests SET outcome=?,status=?,result_json=? WHERE request_id=?')
+          .run(outcome,'settled',JSON.stringify({...payload,event_id:input.eventId}),requestId);
+      }
+      this.event(row,final?'final':'progress',payload,input.eventId);
       if(promptAnswer&&(final||input.answersQuestion))db.query('UPDATE session_peer_requests SET prompt_answered_at_ms=?,due_at_ms=? WHERE request_id=? AND prompt_answered_at_ms IS NULL')
         .run(this.now(),this.now()+STILL_WAITING_AFTER_MS,requestId);
       if(final){
-        // Declared completion settles when the reply arrives, not when the peer's run ends.
-        const outcome=disposition==='failed'?'failed':disposition==='needs_decision'?'decision_needed':disposition==='completed'?'answered':requestedEffect==='work'?'undetermined':'answered';
-        db.query('UPDATE session_peer_requests SET outcome=?,status=?,result_json=? WHERE request_id=?').run(outcome,'settled',JSON.stringify({...payload,event_id:id}),requestId);
         // As for a server agent: its final reply ends the questions it asked for this work.
         if(disposition)expireQuestionsForFinalReply({workerSessionId:payload.responding_session_id,requestId,disposition,reason:String(input.text).trim().slice(0,200)});
       }

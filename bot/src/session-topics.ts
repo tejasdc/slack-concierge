@@ -3,7 +3,7 @@ import {acceptedInputAuthor,sessionAuthor,withCurrentAuthors} from './session-me
 import {questionDisplay} from './topic-display-rules';
 import {topicReplyTargets,type ReplyTargets} from './reply-target-rules';
 import {answerLine,fragmentReason} from './answer-line';
-import {consumeThreadNotification,hasPendingThreadNotification,messageAlreadyNotified,notifyAgentPost,threadRangThisRun} from './thread-notifications';
+import {messageAlreadyNotified,notifyAgentPost,settleThreadObligationNotification,settleThreadReplyNotification,threadRangThisRun} from './thread-notifications';
 import {createHash,randomUUID} from 'node:crypto';
 import {localSessionNumber,receiveSessionFromPeer} from './peer-identity';
 import {db,getSessionById,type SessionRow} from './state';
@@ -535,12 +535,14 @@ export function topicOfRoot(rootInputId:string):string|null {
  * being replayed. Every event carries the full record of everything it changed, so the
  * projection can never disagree with the ledger.
  */
-export function applyTopicChange(kind:string,payload:any) {
+export function applyTopicChange(kind:string,payload:any,eventId?:string) {
   projectTopicChange(kind,payload);
   if((kind==='topic_question'||kind==='topic_request')&&typeof payload.topicId==='string')
     for(const row of db.query("SELECT * FROM inbox_questions WHERE topic_id=? AND kind='asked' AND state IN ('open','partial')").all(payload.topicId) as any[])
       requireAskedAnswer(db,toStoredQuestion(row));
   if(kind!=='area')keepThreadOpenOrClosed(payload);
+  if(eventId&&kind==='topic_request'&&payload.change==='request_closed'&&payload.request?.disposition==='completed')
+    settleThreadObligationNotification(payload.topic.sessionId,payload.topicId,payload.request.requestId,eventId);
   if(kind==='topic'&&MEANING_CHANGES.has(payload?.change)&&typeof payload.topicId==='string')threadChanges.changed(payload.topicId);
 }
 /** Topic changes after which a thread's meaning is compared with the areas again. */
@@ -600,7 +602,7 @@ function record(sessionId:number,inputId:string,turnId:number|null,change:Change
       return !row||!awaitingHim(toStoredQuestion(row));
     }):[];
   recordSessionEvent({eventId:`topic-change:${inputId}`,sessionId,inputId,turnId:turnId??null,kind:change.kind,payload:change.payload});
-  applyTopicChange(change.kind,change.payload);
+  applyTopicChange(change.kind,change.payload,`topic-change:${inputId}`);
   if(newlyWaiting.length) {
     const session=inboxSession();
     if(!session)return;
@@ -613,15 +615,13 @@ function record(sessionId:number,inputId:string,turnId:number|null,change:Change
       // The same turn already rang him in this thread (its post with --notify, or another question).
       if(threadRangThisRun(session.id,root,change.payload.by?.runId))continue;
       const author=typeof question.owner?.sessionId==='string'?sessionAuthor(question.owner.sessionId):null;
-      const notificationInputId=postId?consumeThreadNotification(session.id,root,postId):null;
       const generation=session.id===sessionId?question.generation:raiseGeneration(session);
       recordSessionEvent({eventId:`needs_you:question:${question.questionId}`,sessionId:session.id,inputId:root,kind:'needs_you',
-        payload:{outcome:notificationInputId?'response':'needs_you',question:String(question.brief.decision).slice(0,2000),inputId:root,
+        payload:{outcome:'needs_you',question:String(question.brief.decision).slice(0,2000),inputId:root,
           generation,topicId:question.topicId,questionId:question.questionId,
           ...(linkedTodoId(question)?{todoId:linkedTodoId(question)}:{}),
           runId:change.payload.by?.runId??null,blockingNotification:true,
           ...(author?.agentName?{agentName:author.agentName}:{}),...(author?.title?{taskTitle:author.title}:{}),
-          ...(notificationInputId?{notificationInputId,requestedNotification:true}:{}),
           ...(postId?{postId}:{})}});
     }
   }
@@ -3537,12 +3537,13 @@ export function wakeDeferredQuestions(now=Date.now(),admit?:(input:{sessionId:nu
  * reading item otherwise (its answer, or that it could not finish) — and, when it answered as done,
  * the thread's request it was linked to closes completed by the same rule the router is held to
  * (`refuseUnfinishedCompletion`). A partial that answers his question is posted; a
- * progress-only partial stays on the Work receipt. A substantive prompt answer consumes an
- * explicit human notification arm or honors its own explicit notification. Server and Mac agents both arrive here
+ * progress-only partial stays on the Work receipt. A prompt answer can carry its own explicit
+ * notice. The human's notification request waits for the settled outcome. Server and Mac agents both arrive here
  * [decision: mac-sessions-have-parity] [decision: thread-replies-go-to-the-working-agent].
  */
 export function postAgentAnswer(answer:Parameters<typeof postForwardedThreadAnswer>[0]&{respondingTitle?:string|null;informational?:boolean;notify?:boolean;summary?:string|null;todoId?:string|null;reconcileNotification?:boolean}):string|null {
   if(!answer.final&&!answer.stalled&&!answer.answersQuestion&&!answer.notify)return null;
+  return db.transaction(()=>{
   const upkeepEventId=`answer-upkeep:${answer.eventId}`;
   if(answer.final){
     const completed=db.query('SELECT payload_json FROM session_owner_events WHERE event_id=?').get(upkeepEventId) as {payload_json:string}|null;
@@ -3557,9 +3558,9 @@ export function postAgentAnswer(answer:Parameters<typeof postForwardedThreadAnsw
   }
   answer={...answer,root:inboxRequestRoot(db,answer.requestId,answer.root)??answer.root};
   const post=postForwardedThreadAnswer(answer);
-  if(post&&!answer.final&&(answer.answersQuestion||answer.notify)){
+  if(post&&!answer.final&&answer.notify){
     const row=db.query('SELECT payload_json FROM session_owner_events WHERE event_id=?').get(post) as {payload_json:string}|null;
-    notifyAgentPost(answer.inboxSessionId,answer.root,post,String(row?JSON.parse(row.payload_json).text??'':answer.text),answer.notify===true,answer.answerSource?.runId??null);
+    notifyAgentPost(answer.inboxSessionId,answer.root,post,String(row?JSON.parse(row.payload_json).text??'':answer.text),true,answer.answerSource?.runId??null);
   }
   if(!post||!answer.final)return post;
   if(answer.stalled&&answer.quiet){
@@ -3577,7 +3578,9 @@ export function postAgentAnswer(answer:Parameters<typeof postForwardedThreadAnsw
   try {
     fileAgentAnswer({inboxSessionId:answer.inboxSessionId,root:answer.root,postId:post,eventId:answer.eventId,dispatchRequestId:answer.requestId,
       respondingSessionId:answer.respondingSessionId,respondingTitle:answer.respondingTitle??null,disposition,text:filedText,summary:answer.summary??null,quiet,notify:answer.notify,
-      askedInRun:answer.answerSource?.runId??null,answerSource:answer.answerSource,todoId:answer.todoId??null});
+      askedInRun:answer.answerSource?.runId??null,answerSource:answer.answerSource,todoId:answer.todoId??null},
+      answer.stalled?undefined:()=>settleThreadReplyNotification(answer.inboxSessionId,{eventId:answer.eventId,
+        requestId:answer.requestId,root:answer.root,postId:post}));
   } catch(error) {
     // The event remains pending so the same post identity can finish filing on retry.
     log('error','inbox_answer_filing_failed',{request_id:answer.requestId,thread:answer.root,post,message:error instanceof Error?error.message:String(error)});
@@ -3603,6 +3606,7 @@ export function postAgentAnswer(answer:Parameters<typeof postForwardedThreadAnsw
   // linked copies and upkeep must all finish before that retry can skip this work.
   recordSessionEvent({eventId:upkeepEventId,sessionId:answer.inboxSessionId,kind:'answer_upkeep',payload:{postId:post}});
   return post;
+  })();
 }
 
 /** One dispatch may advance requests in several threads; its answer is copied once to each
@@ -3640,7 +3644,9 @@ function mirrorLinkedAnswer(answer:{inboxSessionId:number;sourceRoot:string;sour
     if(!post)continue;
     fileAgentAnswer({inboxSessionId:answer.inboxSessionId,root,postId:post,eventId,dispatchRequestId:answer.dispatchRequestId,
       respondingSessionId:answer.respondingSessionId,respondingTitle:answer.respondingTitle,disposition:answer.disposition,
-      text:answer.text,summary:answer.summary,quiet:answer.quiet});
+      text:answer.text,summary:answer.summary,quiet:answer.quiet},
+      ()=>settleThreadReplyNotification(answer.inboxSessionId,{eventId:answer.eventId,
+        requestId:answer.dispatchRequestId,root,postId:post}));
     keepThreadOpenOrClosed({topicId});
     mirrored++;
   }
@@ -3932,7 +3938,8 @@ export function notifyFiledAgentAnswer(answer:{checkedCompletionEventId?:string;
     answer.askedInRun??source?.runId??null,answer.checkedCompletionEventId);
 }
 
-function fileAgentAnswer(answer:{resolutionInputId?:string;inboxSessionId:number;root:string;postId:string;eventId:string;dispatchRequestId:string;respondingSessionId:string;respondingTitle:string|null;disposition:string|null;text:string;summary?:string|null;quiet?:string|null;notify?:boolean;askedInRun?:string|null;answerSource?:{inputId:string;runId:string}|null;todoId?:string|null}) {
+function fileAgentAnswer(answer:{resolutionInputId?:string;inboxSessionId:number;root:string;postId:string;eventId:string;dispatchRequestId:string;respondingSessionId:string;respondingTitle:string|null;disposition:string|null;text:string;summary?:string|null;quiet?:string|null;notify?:boolean;askedInRun?:string|null;answerSource?:{inputId:string;runId:string}|null;todoId?:string|null},
+  settleRequestedOutcome?:()=>void) {
   const session=getSessionById(answer.inboxSessionId);
   if(!session||!sessionMetadata(session).inbox)return;
   refreshRootMemo();
@@ -3960,11 +3967,12 @@ function fileAgentAnswer(answer:{resolutionInputId?:string;inboxSessionId:number
         applyTopicChange('topic_request',payload);
       }
     }
+    settleRequestedOutcome?.();
     const filedId=`topic-answer:${answer.eventId}`;
     if(seen(filedId))return;
-    // Quiet controls unsolicited attention. An explicit request still rides on this exact post.
+    // Quiet controls unsolicited attention. Human result notices are settled separately.
     if(answer.quiet&&answer.disposition==='completed'){
-      if(answer.text.trim()&&(answer.notify||hasPendingThreadNotification(session.id,answer.root)))
+      if(answer.text.trim()&&answer.notify)
         notifyFiledAgentAnswer(answer);
       return;
     }
@@ -3972,7 +3980,7 @@ function fileAgentAnswer(answer:{resolutionInputId?:string;inboxSessionId:number
     const open=topicQuestions(topicId).filter(question=>OPEN_QUESTION_STATES.includes(question.state));
     // One answer posted once is filed once, however many requests it closed.
     if(!decision&&open.some(question=>question.kind==='reading'&&Array.isArray(question.brief?.reads)&&question.brief.reads.includes(answer.postId))){
-      if(answer.disposition!=='failed'&&answer.text.trim()&&(answer.notify||hasPendingThreadNotification(session.id,answer.root)))notifyFiledAgentAnswer(answer);
+      if(answer.disposition!=='failed'&&answer.text.trim()&&answer.notify)notifyFiledAgentAnswer(answer);
       return;
     }
     // What he reads first, on his Lock Screen and in Needs you, is the agent's own one-line summary:
@@ -3988,13 +3996,12 @@ function fileAgentAnswer(answer:{resolutionInputId?:string;inboxSessionId:number
         why:{text:'',sources:[answer.postId]},known:'',choices:[],uncertain:[],answerable:'',reads:[answer.postId]};
     if(decision&&open.some(question=>answer.resolutionInputId?question.owner?.heldResolutionInputId===answer.resolutionInputId:
       decisionKey(question.brief?.decision??'')===decisionKey(brief.decision)||sameAsk(question,answer.respondingSessionId,answer.askedInRun??null))){
-      if(words&&(answer.notify||hasPendingThreadNotification(session.id,answer.root)))notifyFiledAgentAnswer(answer);
+      if(words&&answer.notify)notifyFiledAgentAnswer(answer);
       return;
     }
     const rang=threadRangThisRun(session.id,answer.root,answer.askedInRun);
     const eligibleResult=answer.disposition!=='failed'&&!!words;
-    const notificationInputId=eligibleResult?consumeThreadNotification(session.id,answer.root,answer.postId,answer.askedInRun??null):null;
-    const requestedResult=!!notificationInputId||eligibleResult&&!rang&&!!answer.notify&&!messageAlreadyNotified(session.id,answer.postId);
+    const requestedResult=eligibleResult&&!rang&&!!answer.notify&&!messageAlreadyNotified(session.id,answer.postId);
     const at=nowIso(),generation=raiseGeneration(session);
     const question:StoredQuestion={questionId:`q:${randomUUID()}`,topicId,revision:1,state:'open',blocking:decision,optional:false,context:'ready',brief,
       // A decision belongs to the agent that asked, so its later final reply or the request's closure ends it;
@@ -4013,9 +4020,9 @@ function fileAgentAnswer(answer:{resolutionInputId?:string;inboxSessionId:number
         inputId:answer.root,generation,topicId,questionId:question.questionId,postId:answer.postId,
         ...(decision&&answer.todoId&&answer.todoId!=='none'?{todoId:answer.todoId}:{}),
         ...(answer.askedInRun?{runId:answer.askedInRun}:{}),
-        ...(decision&&(!rang||notificationInputId)?{blockingNotification:true,agentName:sessionAuthor(answer.respondingSessionId)?.agentName??null,
+        ...(decision&&!rang?{blockingNotification:true,agentName:sessionAuthor(answer.respondingSessionId)?.agentName??null,
           taskTitle:answer.respondingTitle??sessionAuthor(answer.respondingSessionId)?.title??null}:{}),
-        ...(requestedResult?{requestedNotification:true}:{}),...(notificationInputId?{notificationInputId}:{})}});
+        ...(requestedResult?{requestedNotification:true}:{})}});
   })();
 }
 
@@ -4097,7 +4104,7 @@ function workRunningIn(topicId:string):boolean {
 function recordOwnerTopicChange(sessionId:number,eventId:string,kind:string,payload:any):boolean {
   if(db.query('SELECT 1 FROM session_owner_events WHERE event_id=?').get(eventId))return false;
   recordSessionEvent({eventId,sessionId,kind,payload});
-  applyTopicChange(kind,payload);
+  applyTopicChange(kind,payload,eventId);
   return true;
 }
 

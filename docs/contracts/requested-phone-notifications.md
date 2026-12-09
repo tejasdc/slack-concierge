@@ -36,38 +36,43 @@ This receipt proves classifier execution at the owner, not human admission or ph
 delivery. The direct `test-capture --path monologue` entrance exposes this receipt;
 public capture drop-off acceptance alone does not synchronously prove owner admission.
 
-A `result` input arms its Inbox topic. The owner retains the exact human input
-that armed it. The first substantive agent answer for that input consumes its pending arm
-and emits one requested notification whose `postId` names that answer. The push
-body is the agent's posted words, carried as the event's `question`; it cannot
-be fabricated from Tejas's request. A later answer is quiet. A later explicitly marked
-human input inserts a new arm, so a later exchange can request another push.
-The arm and notification event commit in one ledger transaction. An answer
-filed by a local or Mac worker uses the same path. A router response counts only
-when its turn did not dispatch work from that asking input; the router's post or
-result must supply the actual message ID and words. An acknowledgement of work
-in progress leaves the arm for the dispatched answer.
-A substantive `--partial --answers-question` reply is an answer even while its work
-continues: it consumes the explicit human arm and pushes its own posted words. An ordinary
-progress partial stays quiet and does not consume the arm, even with `--notify`. A later
-final answer may consume an arm that no prompt answer has consumed. Direct router posts
-and response outcomes use this same retained arm without depending on the router remembering
-`--notify`; posts marked `--keep-working` and acknowledgements with dispatched work outstanding
-leave it pending. Dispatch matching uses the asking input, thread address and explicit
-source-to-request links, so another request in the same topic cannot consume it.
-A completed informational or quiet answer uses the same exact-message notification path.
-Its quiet filing controls unsolicited reading items. A matching human arm is consumed only
-with a requested notification for the posted answer. A failed final stays in the thread and
-leaves the arm for a substantive answer.
-If an answer also asks for Tejas's decision, its topic question remains a
-decision; the requested phone event uses the `response` outcome required by
-thnkr.ing's one-shot requested-result path.
+A `result` input starts a pending notification for that exact human message.
+Its promise is fulfilled by an outcome after routing is finished. A router-only
+answer uses the reply retained for the router's terminal outcome. A router post
+alone leaves routing open. If the message dispatched work, the owner waits for
+the last settling reply among its exact linked dispatches. A fast child may
+finish even before routing has declared its outcome. An empty set of currently
+open dispatches does not seal routing.
+
+A prompt answer (`--partial --answers-question`) is posted as soon as the agent
+can answer. Processing it never spends the outcome promise. Ordinary progress
+stays on the work receipt. A bodyless final uses the exact prompt post carried
+by the final; it does not select a later progress item. Informational and quiet
+completed replies still fulfill a matching promise. A failed final without a
+remaining recovery obligation also fulfills it, carrying the agent's reason.
+A failed attempt that returns for recovery, a handback, and a needs-decision
+reply leave the outcome promise pending. Blocking questions retain their own
+notification path.
+
+The owner resolves dispatches by the exact source or an explicit source-to-work
+link. Several marked messages joined to the same pending Inbox obligation
+share its outcome post and one notification. A later unrelated request has its
+own promise even when it is in the same topic. The final disposition, retained
+post and notification intent commit at the owner boundary. When routing seals
+after an already retained final, that transaction records the selected post
+and the notification intent. A pending recovery waits for the exact obligation
+to close, even if another obligation on the same message already succeeded.
+A follow-up for that same work can join the promise until routing and any
+required recovery have settled. The intent names the settling event and the
+outcome it selected. When that outcome is shared across topics, it carries the
+words and post ID from the topic where the promise belongs. thnkr.ing records
+delivery separately. Previously spent promises remain in history.
 
 An agent may explicitly request one push for its own message with `sessions
 post --notify` or `sessions reply --notify`. The owner requires a new message
 with words, names that message in the event, and emits
-`requestedNotification:true`. This also consumes an open topic arm, so the
-same answer never creates a second requested push. On a reply the flag is honored
+`requestedNotification:true`. This does not spend the human's pending outcome promise. If both requests
+name the same retained post, the owner records one push intent for that post. On a reply the flag is honored
 for a substantive partial `--answers-question` reply or a completed final with new words.
 A final informational reply is complete on receipt. A completed work reply records
 verification status independently of its requested delivery. A new notified progress partial
@@ -85,12 +90,11 @@ when it first becomes ready; a later turn outcome for that same run and thread
 does not emit another. A reply already produces the thread's single attention
 event. When the same posted message has already used `--notify` or consumed a
 human notification arm, the blocking question remains visible without another
-push. One agent turn rings at most once per Inbox thread unless a later explicit human notification
-request arrives after its first push: once a question or a
-`--notify` post from a run has produced a push event for a thread, a later
-question, `--notify` post or `needs_you` turn outcome from the same run in that
-thread is recorded and shown without one (`threadRangThisRun`). An older pending arm cannot bypass that guard; a later accepted explicit human request can.
-A skipped post leaves his own "notify me" request unconsumed for a later answer. On 2026-11-12 the Inbox agent filed an
+push. For unsolicited or agent-requested notices, once a question or a `--notify`
+post from a run has produced a push event for a thread, a later such notice
+from the same run is recorded without another push (`threadRangThisRun`).
+The requested work outcome is independently eligible, even if an intermediate
+explicit notice from the same run was already sent. On 2026-11-12 the Inbox agent filed an
 approval question and then posted the same choice in plain words with
 `--notify`, and Tejas's devices rang twice eight seconds apart for one decision
 ("I literally got 2 different notifications"). Agent issue reports never create
@@ -185,7 +189,10 @@ which owns that repeat.
 `bot/scripts/inbox-requested-notification-fixture.ts` exercises a disposable owner ledger:
 explicit human arming, unmarked questions and notes staying unarmed, progress and dispatched
 acknowledgements staying quiet, prompt-answer partials with and without `--notify`, bodyless
-final closure, same-run duplicate suppression, later explicit rearming, quiet and informational
-answers honoring exact arms, explicit notification on informational and unchecked work finals,
-and direct router answers. It creates no production inputs and proves owner events, not
-physical phone receipt. Existing blocking-question delivery remains independent.
+final closure, same-post coalescing of explicit and outcome notices, linked repeat requests,
+quiet and informational finals, terminal failure versus work still owned for
+recovery, routing that completes after a child, multiple dispatches and
+obligations, repeats during delayed recovery, reopened work, topic-specific
+copies, exact legacy routing, local and peer bodyless carry and rollback, and
+direct router outcomes. It uses a private ledger and proves owner events.
+Existing blocking-question delivery remains independent.

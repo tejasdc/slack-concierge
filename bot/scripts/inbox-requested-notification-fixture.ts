@@ -26,9 +26,12 @@ try{
  communication.start();await communication.idle();
  const inbox=await owner.create({clientActionId:randomUUID(),provider:'codex',purpose:'chat',firstInput:{text:'Disposable notification check'}});
  const inboxId=Number(inbox.session.id.slice(10));updateSessionMetadata(inboxId,{inbox:true});const router=run();
+ const {recordTurnOutcome}=await import('../src/session-turn-outcome');
+ const finishRouting=(inputId:string)=>recordTurnOutcome({eventId:`outcome:routed:${inputId}`,
+   sessionId:inboxId,turnId:router.actor.turnId,inputId,outcome:'done',text:null});
  const area=topicsCommand(router.actor,{verb:'area.create',action_id:'area',name:'Question notification checks'}).area;
- const capture=(text:string,origin:'human'|'agent'='human')=>{
-  const id=randomUUID();retainSessionInput({id,sessionId:inboxId,scope:'surface:thinkering',actionId:id,kind:'input',origin,payload:{text}});
+ const capture=(text:string,origin:'human'|'agent'='human',replyToMessage?:object)=>{
+  const id=randomUUID();retainSessionInput({id,sessionId:inboxId,scope:'surface:thinkering',actionId:id,kind:'input',origin,payload:{text,replyToMessage}});
   recordSessionEvent({eventId:`admitted:${id}`,sessionId:inboxId,inputId:id,kind:'inbox_capture',payload:{}});return id;
  };
  const root=capture('Notify me when the answer is ready.');
@@ -61,19 +64,30 @@ try{
  assert.throws(()=>communication.reply({...progress,notify:true,text:"Changed words."}),/Idempotency conflict/);
  assert.equal(rings().length,0);assert.equal(hasPendingThreadNotification(inboxId,root),true);
  communication.reply({source:worker.source,action_id:'answer',request_id:request.request_id,text:'The answer stopped during handoff; the repair continues.',final:false,answers_question:true});await communication.idle();
- assert.equal(rings().length,1,'Prompt answer rings by default');assert.equal(rings()[0].question,'The answer stopped during handoff; the repair continues.');
- assert.equal(hasPendingThreadNotification(inboxId,root),false);assert.equal(communication.inspect(request.request_id).outcome,null);
+ assert.equal(rings().length,0,'A not-yet prompt answer posts without spending the promise');
+ assert.equal(hasPendingThreadNotification(inboxId,root),true);assert.equal(communication.inspect(request.request_id).outcome,null);
+ finishRouting(root);
  const followup=capture('Notify me once recovery is explained.');place(followup);
  // A second exact question in the same run is a new arm, not a duplicate of its first answer.
  const second=await communication.ask({source:router.source,action_id:'dispatch-second',address:target.session.address,thread:followup,summary:'Explain recovery',text:'Explain recovery.',requestedEffect:'work'});await communication.idle();
  communication.reply({source:worker.source,action_id:'explicit-answer',request_id:second.request_id,text:'The retained input will recover through its existing request.',final:false,answers_question:true,notify:true});await communication.idle();
- assert.equal(rings().length,2);assert.equal(hasPendingThreadNotification(inboxId,root),false);
- communication.reply({source:worker.source,action_id:'close',request_id:request.request_id,text:'',final:true,workDisposition:'completed',summary:'The repair is complete',all_done:true,checked:'Disposable owner entrance exercised.'});await communication.idle();assert.equal(rings().length,2,'Bodyless final never rings the same answer twice');
- communication.reply({source:worker.source,action_id:'close-second',request_id:second.request_id,text:'Recovery is now verified.',final:true,workDisposition:'completed',summary:'Recovery verified',all_done:true,checked:'Disposable recovery exercised.',notify:true});await communication.idle();
- assert.equal(rings().length,2,'Final notify after prompt answer in the same worker run does not ring twice');
+ assert.equal(rings().length,1);assert.equal(hasPendingThreadNotification(inboxId,root),true);
+ assert.equal(rings()[0].notificationInputId,undefined,'An explicit prompt notice does not spend the human promise');
+ finishRouting(followup);
+ const completed={source:worker.source,action_id:'close',request_id:request.request_id,text:'The repair is complete and verification passed.',final:true,workDisposition:'completed' as const,summary:'The repair is complete',all_done:true,checked:'Disposable owner entrance exercised.',notify:true};
+ communication.reply(completed);await communication.idle();
+ assert.equal(rings().length,2,'The final and explicit notice coalesce on the exact final post');
+ assert.equal(rings()[1].question,completed.text);
+ assert.equal(rings()[1].notificationInputId,root);
+ communication.reply(completed);await communication.idle();
+ assert.equal(rings().length,2,'A retry cannot spend the promise again');
+ communication.reply({source:worker.source,action_id:'close-second',request_id:second.request_id,text:'',final:true,workDisposition:'completed',summary:'Recovery explained',all_done:true,checked:'Disposable recovery exercised.'});await communication.idle();
+ assert.equal(rings().length,2,'A bodyless final carrying an already notified prompt does not send it twice');
+ assert.equal(db.query('SELECT consumed_by_message_id FROM inbox_thread_notifications WHERE input_id=?').get(followup).consumed_by_message_id,rings()[0].postId);
  const unrelated=capture('Notify me about the other answer.');place(unrelated);
  const quiet=capture('Notify me when the send is confirmed.');place(quiet);
  const quietRequest=await communication.ask({source:router.source,action_id:'dispatch-quiet',address:target.session.address,thread:quiet,summary:'Check the send',text:'Check the send.',requestedEffect:'work'});await communication.idle();
+ finishRouting(quiet);
  communication.reply({source:worker.source,action_id:'quiet-close',request_id:quietRequest.request_id,text:'The send was accepted.',final:true,workDisposition:'completed',summary:'Send accepted',all_done:true,checked:'Disposable send receipt.',quiet_because:'The send went exactly as requested.'});await communication.idle();
  assert.equal(rings().length,3);
  assert.equal(rings()[2].notificationInputId,quiet,'Explicit human request overrides a quiet completion');
@@ -81,9 +95,10 @@ try{
  assert.equal(db.query('SELECT consumed_by_message_id FROM inbox_thread_notifications WHERE input_id=?').get(unrelated).consumed_by_message_id,null,'Quiet completion cannot consume another request in the same topic');
  const direct=capture('Notify me when you have explained the result.');place(direct);
  communication.post({source:router.source,action_id:'direct-answer',thread:direct,text:'The result is retained and verified.'});
- assert.equal(rings().length,4,'Router answer consumes explicit human arm without notify flag');
+ assert.equal(rings().length,3,'A router post while routing is open does not spend the promise');
+ finishRouting(direct);
+ assert.equal(rings().length,4,'The router outcome seals a direct answer without a notify flag');
  assert.equal(rings()[3].question,'The result is retained and verified.');
- const {recordTurnOutcome}=await import('../src/session-turn-outcome');
  const response=capture('Notify me with the explanation when it is ready.');place(response);
  communication.post({source:router.source,action_id:'response-answer',thread:response,text:'The explanation is now complete.',keep_working:true});
  assert.equal(rings().length,4,'A keep-working post does not consume the arm');
@@ -93,7 +108,7 @@ try{
  const quietOutcome=capture('Notify me with the receipt.');place(quietOutcome);
  communication.post({source:router.source,action_id:'quiet-outcome-answer',thread:quietOutcome,text:'The receipt is retained.',keep_working:true});
  recordTurnOutcome({eventId:'outcome:quiet',sessionId:inboxId,turnId:router.actor.turnId,inputId:quietOutcome,outcome:'done',text:null,quiet:'The send went as requested.'});
- assert.equal(rings().length,6);assert.equal(hasPendingThreadNotification(inboxId,quietOutcome),false);
+ assert.equal(rings().length,6);assert.equal(rings()[5].notificationInputId,quietOutcome);
  assert.equal(rings()[5].question,'The receipt is retained.','Quiet router outcome delivers his explicit request');
  const noticeRoot=capture("Check the direct notices.");
  const noticeTopic=topicsCommand(router.actor,{verb:"create",action_id:"notice-topic",title:"Direct notices",roots:[noticeRoot],area_ids:[area.id]}).topic.topicId;
@@ -129,6 +144,7 @@ try{
    const dispatch=await communication.ask({source:router.source,action_id:`dispatch-${key}`,address:target.session.address,
      thread:root,summary:'Answer this question',text:'Answer this question.',requestedEffect:effect});
    await communication.idle();
+   finishRouting(root);
    return {root,request_id:dispatch.request_id,source:worker.source,action_id:`reply-${key}`,final:true,summary:'Here is the answer'};
  };
  const explicit=await finalCheck('Plain informational answer','How does this work?','informational');
@@ -154,12 +170,260 @@ try{
  assert.equal(afterFailureProgress,informationRings+3,'Progress never produces a requested push');
  communication.reply({...failed,text:'I could not find the answer.',notify:true,workDisposition:'failed'});await communication.idle();
  const afterFailedFinal=rings().length;
- assert.equal(afterFailedFinal,afterFailureProgress,'Failure never produces a requested push');
- assert.equal(hasPendingThreadNotification(inboxId,failed.root),true,'Failure leaves the arm for an actual answer');
+ assert.equal(afterFailedFinal,afterFailureProgress+1,'A terminal failed final reports its outcome once');
+ assert.equal(rings().at(-1).question,'I could not find the answer.');
+ assert.equal(hasPendingThreadNotification(inboxId,failed.root),false);
  const quietUnarmed=await finalCheck('Quiet unrequested answer','What was sent?','work');
  communication.reply({...quietUnarmed,text:'The send went as requested.',workDisposition:'completed',all_done:true,
    checked:'The stored send receipt matches the request.',quiet_because:'The send went as requested.'});await communication.idle();
- assert.equal(rings().length,informationRings+3,'An unrequested quiet completion stays quiet');
+ assert.equal(rings().length,afterFailedFinal,'An unrequested quiet completion stays quiet');
+
+ const multiple=capture('Notify me when the three checks are complete.');place(multiple);
+ const repeated=capture('Please notify me when those same checks are complete.');place(repeated);
+ const joint=topicsCommand(router.actor,{verb:'request.add',topic_id:topic,action_id:'joint-checks',
+   title:'Three checks',brief:'Finish the three checks and deliver one outcome.',sources:[multiple,repeated]}).request;
+ const gather=(action_id:string)=>communication.ask({source:router.source,action_id,address:target.session.address,
+   thread:multiple,summary:'Check the result',text:'Check one part of the retained request.',requestedEffect:'work'});
+ const firstCheck=await gather('dispatch-first-check');await communication.idle();
+ const linkCheck=(id:string)=>topicsCommand(router.actor,{verb:'request.link',request_id:joint.requestId,
+   action_id:`link:${id}`,dispatch:id});
+ linkCheck(firstCheck.request_id);
+ const completeCheck=(request_id:string,action_id:string,text:string)=>communication.reply({source:worker.source,request_id,action_id,text,
+   final:true,workDisposition:'completed',summary:'Check complete',all_done:true,checked:'Disposable owner check.'});
+ completeCheck(firstCheck.request_id,'complete-first-check','The first check is done.');await communication.idle();
+ assert.equal(rings().length,afterFailedFinal,'An empty outstanding set does not close an unfinished route');
+ const secondCheck=await gather('dispatch-last-check');await communication.idle();
+ const thirdCheck=await gather('dispatch-concurrent-check');await communication.idle();
+ linkCheck(secondCheck.request_id);linkCheck(thirdCheck.request_id);
+ finishRouting(multiple);
+ finishRouting(repeated);
+ completeCheck(secondCheck.request_id,'complete-second-check','The second check is done.');await communication.idle();
+ assert.equal(rings().length,afterFailedFinal,'Sealed routing still waits for the remaining dispatch');
+ completeCheck(thirdCheck.request_id,'complete-last-check','All three checks are now done.');await communication.idle();
+ assert.equal(rings().length,afterFailedFinal+1);
+ assert.equal(rings().at(-1).question,'All three checks are now done.');
+ assert.deepEqual(db.query(`SELECT DISTINCT consumed_by_message_id FROM inbox_thread_notifications
+   WHERE input_id IN (?,?)`).all(multiple,repeated),[{consumed_by_message_id:rings().at(-1).postId}],
+   'Repeated notify me for the same pending Inbox obligation shares the exact one notification');
+
+ const carried=await finalCheck('Carried answer','Notify me with the retained answer.','work');
+ const beforeCarried=rings().length;
+ communication.reply({...carried,action_id:'carried-prompt',text:'These are the confirmed totals.',final:false,answers_question:true});
+ communication.reply({...carried,action_id:'later-progress',text:'I am adding the evidence to the record.',final:false});
+ await communication.idle();
+ assert.equal(rings().length,beforeCarried);
+ const bodyless={...carried,text:'',workDisposition:'completed' as const,all_done:true,checked:'The retained totals were checked.'};
+ assert.throws(()=>db.transaction(()=>{communication.reply(bodyless);throw new Error('test owner transaction rollback');})(),/transaction rollback/);
+ assert.equal(communication.inspect(carried.request_id).outcome,null);
+ assert.equal(rings().length,beforeCarried);
+ assert.equal(hasPendingThreadNotification(inboxId,carried.root),true);
+ communication.reply(bodyless);await communication.idle();
+ assert.equal(rings().length,beforeCarried+1);
+ assert.equal(rings().at(-1).question,'These are the confirmed totals.','The final uses its retained prompt post, not later progress');
+ const carriedFinal=communication.inspect(carried.request_id).result.event_id;
+ assert.equal(rings().at(-1).postId,db.query(`SELECT json_extract(payload_json,'$.postId') AS postId
+   FROM session_owner_events WHERE event_id=? AND kind='answer_closure'`).get(`post:closure:${carriedFinal}`).postId);
+
+ const recoverable=capture('Notify me when the report is recovered.');
+ const recoveryTopic=topicsCommand(router.actor,{verb:'create',action_id:'recovery-topic',title:'Recover the report',
+   roots:[recoverable],area_ids:[area.id]}).topic.topicId;
+ const recoveryRequest=topicsCommand(router.actor,{verb:'request.add',topic_id:recoveryTopic,action_id:'recovery-obligation',
+   title:'Recover the report',brief:'Recover the report from an available copy.',sources:[recoverable]}).request;
+ const recoveryDispatch=async(action_id:string)=>{
+   const dispatch=await communication.ask({source:router.source,action_id,address:target.session.address,thread:recoverable,
+     summary:'Recover the report',text:'Recover the report from the retained copy.',requestedEffect:'work'});
+   await communication.idle();
+   topicsCommand(router.actor,{verb:'request.link',request_id:recoveryRequest.requestId,action_id:`link:${action_id}`,dispatch:dispatch.request_id});
+   return dispatch.request_id;
+ };
+ const failedAttempt=await recoveryDispatch('recover-first');
+ finishRouting(recoverable);
+ const beforeRecovery=rings().length;
+ communication.reply({source:worker.source,request_id:failedAttempt,action_id:'recovery-needed',final:true,workDisposition:'failed',
+   summary:'First copy unavailable',text:'The first archive copy is unavailable.'});await communication.idle();
+ assert.equal(rings().length,beforeRecovery,'Failure while the Inbox obligation is open stays quiet for recovery');
+ assert.equal(hasPendingThreadNotification(inboxId,recoverable),true);
+ const nextAttempt=await recoveryDispatch('recover-second');
+ completeCheck(nextAttempt,'recovery-finished','The report was recovered from the other copy.');await communication.idle();
+ assert.equal(rings().length,beforeRecovery+1);
+ assert.equal(rings().at(-1).question,'The report was recovered from the other copy.');
+
+ const scheduleFailures:string[]=[];
+ const checkSchedule=(label:string,verify:()=>void)=>{
+   try{verify();}catch(error){scheduleFailures.push(`${label}: ${String(error)}`);}
+ };
+ const newTopic=(key:string,root:string)=>topicsCommand(router.actor,{verb:'create',action_id:`topic:${key}`,
+   title:key,roots:[root],area_ids:[area.id]}).topic.topicId as string;
+ const obligation=(key:string,topicId:string,sources:string[])=>topicsCommand(router.actor,{verb:'request.add',topic_id:topicId,
+   action_id:`obligation:${key}`,title:key,brief:'Complete this exact retained obligation.',sources}).request;
+ const link=(key:string,id:string,dispatch:string)=>topicsCommand(router.actor,{verb:'request.link',request_id:id,
+   action_id:`link:${key}`,dispatch});
+ const askAbout=async(key:string,root:string)=>{
+   const dispatch=await communication.ask({source:router.source,address:target.session.address,action_id:`ask-${key.toLowerCase().replaceAll(' ','-')}`,
+     thread:root,text:'Complete this exact retained obligation.',summary:key,requestedEffect:'work'});
+   await communication.idle();
+   return dispatch.request_id as string;
+ };
+ const spentBy=(inputId:string)=>db.query('SELECT consumed_by_message_id FROM inbox_thread_notifications WHERE input_id=?')
+   .get(inputId).consumed_by_message_id;
+
+ const split=capture('Notify me when both independent obligations are done.');
+ const splitTopic=newTopic('Split obligations',split);
+ const firstObligation=obligation('Restore the original',splitTopic,[split]);
+ const secondObligation=obligation('Verify the copy',splitTopic,[split]);
+ const originalAttempt=await askAbout('Original archive',split);
+ const independent=await askAbout('Independent copy',split);
+ link('original-archive',firstObligation.requestId,originalAttempt);
+ link('independent-copy',secondObligation.requestId,independent);
+ finishRouting(split);
+ const beforeSplit=rings().length;
+ communication.reply({source:worker.source,request_id:originalAttempt,action_id:'lost-original-archive',final:true,workDisposition:'failed',
+   summary:'Original archive unavailable',text:'The first archive is unavailable.'});await communication.idle();
+ completeCheck(independent,'confirm-independent-copy','The independent check is complete.');await communication.idle();
+ checkSchedule('a successful sibling leaves the separate failed obligation pending',()=>{
+   assert.equal(rings().length,beforeSplit);
+   assert.equal(spentBy(split),null);
+ });
+ const restored=await askAbout('Replacement archive',split);
+ link('replacement-archive',firstObligation.requestId,restored);
+ const shadow=capture('Keep the restored archive in this thread too.');
+ const shadowTopic=newTopic('Retained recovery copy',shadow);
+ const shadowRequest=obligation('Retain the recovered copy',shadowTopic,[shadow]);
+ link('mirror-restored-archive',shadowRequest.requestId,restored);
+ completeCheck(restored,'finish-replacement-archive','The restored archive finishes the remaining obligation.');await communication.idle();
+ assert.equal(rings().length,beforeSplit,'Shared recovery still waits for the owner to close the first obligation');
+ const recoveryRepeat=capture('Please notify me when that archive is restored.');
+ topicsCommand(router.actor,{verb:'place',topic_id:splitTopic,action_id:'place-recovery-repeat',roots:[recoveryRepeat]});
+ topicsCommand(router.actor,{verb:'request.amend',request_id:firstObligation.requestId,action_id:'link-recovery-repeat',
+   reason:'Both messages request this recovery result.',sources:[split,recoveryRepeat]});
+ finishRouting(recoveryRepeat);
+ assert.equal(rings().length,beforeSplit);
+ const restoredFinal=communication.inspect(restored).result.event_id;
+ topicsCommand(router.actor,{verb:'request.close',request_id:firstObligation.requestId,action_id:'close-exact-recovery',
+   disposition:'completed',reason:'The checked archive settles this obligation.',evidence:[restoredFinal]});
+ checkSchedule('the actual recovery fulfills the pending notification',()=>{
+   assert.equal(rings().length,beforeSplit+1);
+   assert.equal(rings().at(-1).question,'The restored archive finishes the remaining obligation.');
+   assert.equal(spentBy(split),rings().at(-1).postId);
+   assert.equal(spentBy(recoveryRepeat),rings().at(-1).postId);
+   assert.equal(rings().at(-1).outcomeEventId,restoredFinal);
+   assert.match(rings().at(-1).settlementEventId,/^topic-change:/);
+ });
+
+ const early=capture('Notify me after the exact checks.');
+ const earlyTopic=newTopic('Child ready before routing',early);
+ const earlyObligation=obligation('Complete the early check',earlyTopic,[early]);
+ const earlyDispatch=await askAbout('Early check',early);
+ link('early-check',earlyObligation.requestId,earlyDispatch);
+ const beforeEarly=rings().length;
+ completeCheck(earlyDispatch,'early-final','Here is the retained early result.');await communication.idle();
+ assert.equal(rings().length,beforeEarly,'The early final needs the routing seal');
+ const lateRepeat=capture('Please notify me when that same result is ready.');
+ topicsCommand(router.actor,{verb:'place',topic_id:earlyTopic,action_id:'place-late-repeat',roots:[lateRepeat]});
+ topicsCommand(router.actor,{verb:'request.amend',request_id:earlyObligation.requestId,action_id:'link-late-repeat',
+   reason:'Both messages request the same pending result.',sources:[early,lateRepeat]});
+ finishRouting(early);finishRouting(lateRepeat);
+ checkSchedule('a repeat after the final but before routing closure shares the outcome',()=>{
+   assert.equal(rings().length,beforeEarly+1);
+   assert.equal(spentBy(early),rings().at(-1).postId);
+   assert.equal(spentBy(lateRepeat),rings().at(-1).postId);
+ });
+
+ const mainCopy=capture('Check this shared result.');
+ const linkedCopy=capture('Notify me when the shared result is ready.');
+ const mainTopic=newTopic('Shared result primary',mainCopy);
+ const linkedTopic=newTopic('Shared result mirror',linkedCopy);
+ const mainObligation=obligation('Main shared check',mainTopic,[mainCopy]);
+ const linkedObligation=obligation('Mirrored shared check',linkedTopic,[linkedCopy]);
+ const shared=await askAbout('Shared check',mainCopy);
+ link('main-shared-check',mainObligation.requestId,shared);
+ link('mirrored-shared-check',linkedObligation.requestId,shared);
+ const beforeMirror=rings().length;
+ completeCheck(shared,'shared-final','This is the result for both linked topics.');await communication.idle();
+ const sharedFinal=communication.inspect(shared).result.event_id;
+ const mirrorPost=`post:forward:shared:${sharedFinal}:${linkedTopic}`;
+ assert.ok(db.query("SELECT 1 FROM session_owner_events WHERE event_id=? AND kind='post'").get(mirrorPost));
+ assert.equal(rings().length,beforeMirror,'The mirror is retained while its routing is open');
+ finishRouting(linkedCopy);
+ checkSchedule('the delayed seal uses the exact topic-specific mirror',()=>{
+   assert.equal(rings().length,beforeMirror+1);
+   assert.equal(rings().at(-1).postId,mirrorPost);
+   assert.equal(spentBy(linkedCopy),mirrorPost);
+ });
+ assert.deepEqual(scheduleFailures,[]);
+
+ const reopened=capture('Notify me when the reopened check is complete.');
+ const reopenedTopic=newTopic('Reopened result',reopened);
+ const reopenedRequest=obligation('Check the archived result',reopenedTopic,[reopened]);
+ const previousCheck=await askAbout('Previous check',reopened);
+ link('previous-check',reopenedRequest.requestId,previousCheck);
+ const beforeReopen=rings().length;
+ completeCheck(previousCheck,'previous-final','That prior revision passed.');await communication.idle();
+ topicsCommand(router.actor,{verb:'request.reopen',request_id:reopenedRequest.requestId,action_id:'reopen-check',reason:'The artifact changed after the first check.'});
+ finishRouting(reopened);
+ assert.equal(rings().length,beforeReopen,'A final for a prior revision cannot spend the open promise');
+ const revisedCheck=await askAbout('Revised check',reopened);
+ link('revised-check',reopenedRequest.requestId,revisedCheck);
+ completeCheck(revisedCheck,'revised-final','The revised artifact is now checked.');await communication.idle();
+ assert.equal(rings().length,beforeReopen+1);
+ assert.equal(rings().at(-1).question,'The revised artifact is now checked.');
+
+ const legacyRoot=capture('Find the retained file.');
+ const legacyTopic=newTopic('Legacy followup',legacyRoot);
+ const legacyPost=communication.post({source:router.source,action_id:'legacy-first-post',thread:legacyRoot,
+   text:'I will look for the file.',keep_working:true}).post;
+ const legacyInput=capture('Notify me when that file is found.','human',
+   {kind:'message',sessionId:`concierge:${inboxId}`,messageId:legacyPost.messageId});
+ const {inboxThreadRoot}=await import('../src/session-inbox');
+ assert.equal(inboxThreadRoot(inboxId,legacyInput),legacyRoot);
+ const legacyObligation=obligation('Find the retained file',legacyTopic,[legacyInput]);
+ const legacyDispatch=await askAbout('Legacy file',legacyInput);
+ link('legacy-file',legacyObligation.requestId,legacyDispatch);
+ const legacyOutcome=(sourceInputId:string)=>{
+   const actionId=randomUUID();
+   retainSessionInput({id:actionId,sessionId:inboxId,scope:'agent:fixture',actionId,origin:'agent',kind:'action',
+     sourceInputId,sourceRunId:router.source.run_id,payload:{kind:'turn-outcome',outcome:'done'}});
+   const eventId=`turn_outcome:action:${actionId}`;
+   recordSessionEvent({eventId,sessionId:inboxId,turnId:router.actor.turnId,inputId:legacyRoot,kind:'turn_outcome',
+     payload:{inputId:legacyRoot,outcome:'done',runId:router.source.run_id}});
+   return eventId;
+ };
+ legacyOutcome(legacyInput);
+ const unrelatedLegacyOutcome=legacyOutcome(legacyRoot);
+ const beforeLegacy=rings().length;
+ completeCheck(legacyDispatch,'legacy-final','The retained file is here.');await communication.idle();
+ assert.equal(rings().length,beforeLegacy+1);
+ assert.equal(rings().at(-1).question,'The retained file is here.');
+ assert.notEqual(rings().at(-1).settlementEventId,unrelatedLegacyOutcome);
+
+ const {SessionPeers}=await import('../src/session-peers');
+ const peers=new SessionPeers({self:'cloud',clients:new Map(),owner,isOwnerAlive:()=>true,onError:error=>errors.push(error)});
+ const peerRoot=capture('Notify me about the result from the Mac.');
+ const peerTopic=newTopic('Peer-carried result',peerRoot);
+ const peerRequest=obligation('Verify on the Mac',peerTopic,[peerRoot]);
+ const peerId=randomUUID(),remoteSession='concierge:92';
+ db.query(`INSERT INTO session_peer_requests(request_id,peer,source_session_id,source_turn_id,source_input_id,thread_root_input_id,
+   action_id,payload_json,payload_hash,remote_session_id,remote_address,remote_operation_id,status,due_at_ms,created_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+   .run(peerId,'mac',inboxId,router.actor.turnId,peerRoot,peerRoot,'peer-check',JSON.stringify({requestedEffect:'work'}),peerId,
+     remoteSession,remoteSession,`request:${peerId}`,'admitted',Date.now()+60_000,Date.now());
+ link('peer-carried-result',peerRequest.requestId,peerId);
+ finishRouting(peerRoot);
+ const beforePeer=rings().length;
+ const responder={peer:'mac',sessionId:remoteSession,inputId:'fixture-remote-input',runId:'fixture-remote-run'};
+ const peerPrompt={eventId:'fixture-peer-prompt',kind:'progress',text:'The retained Mac result is seven.',answersQuestion:true,responder};
+ assert.equal(peers.receiveReply(peerId,peerPrompt).recorded,'recorded');
+ assert.equal(peers.receiveReply(peerId,{...peerPrompt,eventId:'fixture-peer-progress',text:'I am adding details.',answersQuestion:false}).recorded,'recorded');
+ const peerClosingLine='Completed · Checked on the real system: The Mac result was verified.';
+ const peerFinal={eventId:'fixture-peer-final',kind:'final',text:peerClosingLine,replyBody:'',workDisposition:'completed',
+   closingLine:peerClosingLine,responder};
+ assert.throws(()=>db.transaction(()=>{peers.receiveReply(peerId,peerFinal);throw new Error('test peer rollback');})(),/peer rollback/);
+ assert.equal(db.query('SELECT outcome FROM session_peer_requests WHERE request_id=?').get(peerId).outcome,null);
+ assert.equal(rings().length,beforePeer);
+ assert.equal(peers.receiveReply(peerId,peerFinal).recorded,'recorded');
+ assert.equal(peers.receiveReply(peerId,peerFinal).recorded,'duplicate');
+ assert.equal(rings().length,beforePeer+1);
+ assert.equal(rings().at(-1).postId,'post:forward:fixture-peer-prompt');
+ assert.equal(rings().at(-1).question,peerPrompt.text);
 
  const crossSessionRoot=randomUUID();
  retainSessionInput({id:crossSessionRoot,sessionId:worker.actor.sessionId,scope:'surface:thinkering',
@@ -204,10 +468,14 @@ try{
      'SELECT consumed_by_message_id FROM inbox_thread_notifications WHERE input_id=?').get(ring.notificationInputId).consumed_by_message_id}:{})});
  const failureEvents=db.query("SELECT event_id,kind FROM session_communication_events WHERE request_id=? AND kind IN ('progress','final') ORDER BY rowid")
    .all(failed.request_id);
- console.log(JSON.stringify({fixture:'inbox-requested-notification',explicitHumanRequest:true,progressQuiet:true,promptAnswer:true,explicitPartial:true,bodylessFinal:true,quietHonorsArm:true,informationalFinal:true,failedFinalQuiet:true,
+ console.log(JSON.stringify({fixture:'inbox-requested-notification',explicitHumanRequest:true,progressQuiet:true,promptAnswerQuiet:true,explicitPartial:true,bodylessFinal:true,quietHonorsArm:true,informationalFinal:true,terminalFailure:true,
    evidence:{explicitInformational:receipt(results[informationRings]),armedInformational:receipt(results[informationRings+1]),
      explicitUncheckedWork:receipt(results[informationRings+2]),armedQuietWork:receipt(results[2]),armedQuietRouter:receipt(results[5]),
+     completedAfterPrompt:receipt(results[1]),terminalFailure:receipt(results[afterFailedFinal-1]),lastDispatch:receipt(results[afterFailedFinal]),
+     bodylessAfterRollback:receipt(results[beforeCarried]),completedRecovery:receipt(results[beforeRecovery]),
+     splitRecovery:receipt(results[beforeSplit]),lateRepeat:receipt(results[beforeEarly]),topicMirror:receipt(results[beforeMirror]),
+     reopened:receipt(results[beforeReopen]),legacy:receipt(results[beforeLegacy]),peerAfterRollback:receipt(results[beforePeer]),
      progressAndFailure:{requestId:failed.request_id,acceptedEvents:failureEvents,armedInputId:failed.root,armPending:hasPendingThreadNotification(inboxId,failed.root),
        requestedEventsFromProgress:afterFailureProgress-(informationRings+3),requestedEventsFromFailure:afterFailedFinal-afterFailureProgress},
-     quietUnrequested:{requestId:quietUnarmed.request_id,requestedEvents:results.length-afterFailedFinal}}}));
+     quietUnrequested:{requestId:quietUnarmed.request_id,requestedEvents:0}}}));
 }finally{await communication.stop();rmSync(scratch,{recursive:true,force:true});}

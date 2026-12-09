@@ -62,7 +62,7 @@ import {endSignInDrills,startSignInDrill} from './signin-hold';
 import {cancelWatch,listWatches,registerWatch} from './watches';
 import {inspectWatchPair,reconcileWatchPair} from './watch-custody';
 import {boardCommand,type BoardActor,type BoardInput} from './commons-board-service';
-import {notifyAgentPost,dispatchedFromInput,messageAlreadyNotified} from './thread-notifications';
+import {notifyAgentPost,messageAlreadyNotified} from './thread-notifications';
 import {acceptHandoff,handoffObligations,proposeHandoff,reconcileWithdrawnHandoffQueues,supersededAddress,supersededBy,withdrawHandoff,withdrawnSuccessor} from './session-handoff';
 import {askAsideOnce} from './session-asides';
 import {awaitingOutside} from './storage-observation';
@@ -1429,7 +1429,7 @@ export class SessionCommunicationCoordinator {
             recordSessionEvent({eventId:messageId,sessionId:session.id,inputId:rootInputId,...(router?{turnId:actor.turn}:{}),kind:'post',
                 payload:{text,...(!namedTopic?{replyToMessage:{kind:'message',sessionId:`concierge:${session.id}`,messageId:input.thread}}:{}),
                     postedBy:saved.input.id,...(router?{}:{postedBySession:`concierge:${own.id}`}),postSource:{inputId:sourceInputId,runId:nativeRunId(actor.turn)},...(attachments.length?{attachments}:{})}});
-            if(input.notify||router&&!input.keep_working&&!dispatchedFromInput(sourceInputId))notifyAgentPost(session.id,rootInputId,messageId,text,input.notify===true,nativeRunId(actor.turn));
+            if(input.notify)notifyAgentPost(session.id,rootInputId,messageId,text,true,nativeRunId(actor.turn));
             // Post and release: a deliberate reply ends the router's declared work on the
             // inputs it covers, unless it said it keeps working.
             if(!input.keep_working&&router)releaseFocusForPost(session,rootInputId,topicId);
@@ -3691,6 +3691,13 @@ export class SessionCommunicationCoordinator {
             const eventId = randomUUID();
             if (input.final && inferred)
                 db.query('UPDATE session_communication_events SET superseded_by_event_id=? WHERE event_id=?').run(eventId, inferred.event_id);
+            if (input.final) {
+                // Thread filing consults the canonical disposition when it closes the Inbox
+                // obligation. The reply event and the disposition commit together below.
+                const outcome=input.workDisposition==='failed'?'failed':input.workDisposition==='needs_decision'?'decision_needed':input.workDisposition==='completed'?'answered':requestedEffect==='work'?'undetermined':'answered';
+                db.query('UPDATE session_communication_requests SET outcome=?,status=?,result_json=? WHERE request_id=?')
+                    .run(outcome,'settled',JSON.stringify({...payload,event_id:eventId}),request.request_id);
+            }
             const id = this.event(request, input.final ? 'final' : 'progress', payload, key, eventId);
             if(requestPayload.promptAnswer&&(input.final||input.answers_question)) {
                 this.healthyRechecks.delete(request.request_id);
@@ -3703,11 +3710,6 @@ export class SessionCommunicationCoordinator {
                 db.query('UPDATE session_inputs SET receipt_json=? WHERE id=?').run(JSON.stringify({state:'completed',eventId:id}),operation.id);
             }
             if (input.final) {
-                // Declared completion settles when it is written. Waiting for the answering run to end
-                // held answers for hours in a session that takes new requests by steering.
-                const outcome=input.workDisposition==='failed'?'failed':input.workDisposition==='needs_decision'?'decision_needed':input.workDisposition==='completed'?'answered':requestedEffect==='work'?'undetermined':'answered';
-                db.query('UPDATE session_communication_requests SET outcome=?,status=?,result_json=? WHERE request_id=?')
-                    .run(outcome,'settled',JSON.stringify({ ...payload, event_id: id }),request.request_id);
                 // A final reply declares this turn's outcome until the turn's own structured
                 // answer supersedes it. An unclassified work answer declares nothing.
                 const declared=input.workDisposition==='completed'?'done':input.workDisposition==='failed'?'failed'
