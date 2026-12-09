@@ -42,7 +42,10 @@ builds a derived `.next.sqlite` transaction, closes it and atomically renames it
 the derived snapshot. The verification child opens both databases read-only and
 publishes only generation-bound `.verified.json` via temporary-file rename.
 Other projection writes are derived Codex windows/marks and runner transcript copies
-with source-identity metadata. The ledger and native provider transcripts remain
+with source-identity metadata. A runner copy of the same source grows in place: new
+bytes are written once at their own offsets (one write for updates up to 8 MB), since a
+source's bytes never change, and the full copy is rebuilt through a temporary file only
+when the source identity changes or the copy is shorter than its record. The ledger and native provider transcripts remain
 authoritative and are not written by these paths. SIGKILL may abandon a temporary
 file or interrupt a derived transaction/publication; it cannot interrupt an
 authoritative request/result commit. SQLite rollback and atomic publication retain

@@ -4,7 +4,7 @@ import { forkSession, getSessionMessages, type GetSessionMessagesOptions, type S
 import { Database } from "bun:sqlite";
 import {createHash,randomUUID} from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import {copyFile,mkdir,open as openFile,readFile,rename,rm,stat,utimes,writeFile} from "node:fs/promises";
+import {mkdir,open as openFile,readFile,rename,rm,stat,utimes,writeFile} from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { claudeQueuedMessages, withQueuedMessages } from "./claude-queued-messages";
@@ -546,30 +546,59 @@ async function materializeRunnerTranscript(sessionUuid:string,cwd:string,machine
   await mkdir(dirname(paths.path),{recursive:true,mode:0o700});
   let old:{sourceIdentity:string;size:number}|null=null,localSize=0;
   try{old=JSON.parse(await readFile(paths.meta,'utf8'));localSize=(await stat(paths.path)).size;
-    if(old?.sourceIdentity!==remote.sourceIdentity||!Number.isSafeInteger(old.size)||old.size!==localSize||localSize>remote.size){old=null;localSize=0;}
-    else if(localSize===remote.size&&old.size===remote.size){await utimes(paths.path,remote.mtimeMs/1000,remote.mtimeMs/1000);return {path:paths.path,configDir:paths.root,size:remote.size,mtimeMs:remote.mtimeMs,sourceIdentity:remote.sourceIdentity};}
+    // A copy may already hold more than its recorded size: another reader extended it and has
+    // not written the record yet. Those bytes are the same transcript's, so it still counts.
+    // A copy already covering this snapshot (another reader held a newer one) is used as it is.
+    if(old?.sourceIdentity!==remote.sourceIdentity||!Number.isSafeInteger(old.size)||localSize<old.size){old=null;localSize=0;}
+    else if(localSize>=remote.size&&old.size>=remote.size){if(localSize===remote.size)await utimes(paths.path,remote.mtimeMs/1000,remote.mtimeMs/1000);return {path:paths.path,configDir:paths.root,size:remote.size,mtimeMs:remote.mtimeMs,sourceIdentity:remote.sourceIdentity};}
   }catch{old=null;localSize=0;}
-  const temporary=`${paths.path}.${process.pid}.${randomUUID()}.next`;
-  try{
-    if(old&&localSize>0)await copyFile(paths.path,temporary);
-    const file=await openFile(temporary,old&&localSize>0?'a':'w',0o600);
-    try{
-      for(let offset=localSize;offset<remote.size;){
-        const chunk=await readRunnerClaudeTranscriptChunk({runner:machine.runner,account:machine.account,sessionUuid,cwd,offset,maxBytes:256*1024,
-          source:{sourceIdentity:remote.sourceIdentity,snapshotSize:remote.size}});
-        if(!chunk.source||chunk.source.sourceIdentity!==remote.sourceIdentity||chunk.source.snapshotSize!==remote.size
-          ||chunk.bytes.length===0||chunk.bytes.length>remote.size-offset||chunk.eof!==(offset+chunk.bytes.length>=remote.size))throw new Error('INVALID_PROVIDER_TRANSCRIPT_CHUNK');
-        await file.write(chunk.bytes);offset+=chunk.bytes.length;
-      }
-      await file.sync();
-    }finally{await file.close();}
-    const ready=await stat(temporary);if(ready.size!==remote.size)throw new Error('PROVIDER_TRANSCRIPT_SNAPSHOT_INCOMPLETE');
-    await utimes(temporary,remote.mtimeMs/1000,remote.mtimeMs/1000);
-    await rename(temporary,paths.path);
+  const chunks=async(from:number,write:(bytes:Uint8Array,offset:number)=>Promise<unknown>)=>{
+    for(let offset=from;offset<remote.size;){
+      const chunk=await readRunnerClaudeTranscriptChunk({runner:machine.runner,account:machine.account,sessionUuid,cwd,offset,maxBytes:256*1024,
+        source:{sourceIdentity:remote.sourceIdentity,snapshotSize:remote.size}});
+      if(!chunk.source||chunk.source.sourceIdentity!==remote.sourceIdentity||chunk.source.snapshotSize!==remote.size
+        ||chunk.bytes.length===0||chunk.bytes.length>remote.size-offset||chunk.eof!==(offset+chunk.bytes.length>=remote.size))throw new Error('INVALID_PROVIDER_TRANSCRIPT_CHUNK');
+      await write(chunk.bytes,offset);offset+=chunk.bytes.length;
+    }
+  };
+  const recorded=async()=>{
     const metadata=`${paths.meta}.${process.pid}.${randomUUID()}.next`;
     await writeFile(metadata,JSON.stringify({sourceIdentity:remote.sourceIdentity,size:remote.size}),{mode:0o600});
     await rename(metadata,paths.meta);
     return {path:paths.path,configDir:paths.root,size:remote.size,mtimeMs:remote.mtimeMs,sourceIdentity:remote.sourceIdentity};
+  };
+  if(old) {
+    // The same source only grows, and its bytes at an offset never change, so the new bytes are
+    // written at their own offsets in the existing copy. Readers racing here write identical bytes
+    // to identical places. Copying the whole copy (36 MB for concierge:11229) and syncing it on
+    // every history read of a live runner conversation took 300-1,700 ms per read on 2026-12-08.
+    // The verifier reads the copy up to its size and treats a cut line as uncovered, which forces a
+    // full reimport; the usual few-kilobyte update is therefore written in one call, not per chunk.
+    const file=await openFile(paths.path,'r+');
+    try{
+      if(remote.size-old.size<=8*1024*1024) {
+        const parts:Uint8Array[]=[];
+        await chunks(old.size,async bytes=>{parts.push(bytes);});
+        const update=Buffer.concat(parts);
+        if(update.length)await file.write(update,0,update.length,old.size);
+      } else await chunks(old.size,(bytes,offset)=>file.write(bytes,0,bytes.length,offset));
+      // The source's time goes on before the sync: a verifier reading during the sync would
+      // otherwise record the write's own time and force a full reimport.
+      await utimes(paths.path,remote.mtimeMs/1000,remote.mtimeMs/1000);
+      await file.sync();
+    }finally{await file.close();}
+    if((await stat(paths.path)).size<remote.size)throw new Error('PROVIDER_TRANSCRIPT_SNAPSHOT_INCOMPLETE');
+    return recorded();
+  }
+  const temporary=`${paths.path}.${process.pid}.${randomUUID()}.next`;
+  try{
+    const file=await openFile(temporary,'w',0o600);
+    try{await chunks(0,bytes=>file.write(bytes));await file.sync();}
+    finally{await file.close();}
+    const ready=await stat(temporary);if(ready.size!==remote.size)throw new Error('PROVIDER_TRANSCRIPT_SNAPSHOT_INCOMPLETE');
+    await utimes(temporary,remote.mtimeMs/1000,remote.mtimeMs/1000);
+    await rename(temporary,paths.path);
+    return recorded();
   }catch(error){await rm(temporary,{force:true}).catch(()=>{});throw error;}
 }
 
