@@ -582,10 +582,12 @@ async function materializeRunnerTranscript(sessionUuid:string,cwd:string,machine
         const update=Buffer.concat(parts);
         if(update.length)await file.write(update,0,update.length,old.size);
       } else await chunks(old.size,(bytes,offset)=>file.write(bytes,0,bytes.length,offset));
+      // The source's time goes on before the sync: a verifier reading during the sync would
+      // otherwise record the write's own time and force a full reimport.
+      await utimes(paths.path,remote.mtimeMs/1000,remote.mtimeMs/1000);
       await file.sync();
     }finally{await file.close();}
     if((await stat(paths.path)).size<remote.size)throw new Error('PROVIDER_TRANSCRIPT_SNAPSHOT_INCOMPLETE');
-    await utimes(paths.path,remote.mtimeMs/1000,remote.mtimeMs/1000);
     return recorded();
   }
   const temporary=`${paths.path}.${process.pid}.${randomUUID()}.next`;
