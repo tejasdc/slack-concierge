@@ -367,6 +367,10 @@ export class SessionCapabilityClient {
   readJournalEntry(rootId:string):Promise<unknown> {
     return awaitingOutside(()=>this.send(`/journal/entry?objectId=${encodeURIComponent(rootId)}`,undefined,undefined,"GET"));
   }
+  readInterests(maxBytes: number): Promise<unknown> {
+    return awaitingOutside(() => this.send("/interests", undefined, AbortSignal.timeout(1500), "GET", maxBytes));
+  }
+
   saveCaptureNote(input:{captureId:string;text:string;title:string;capturedAt:string;inboxMessage?:string;summary?:string;addTo?:string;person?:string;journal?:'entry'|'checkin'}) {
     return this.post('/captures/note',input);
   }
@@ -378,14 +382,21 @@ export class SessionCapabilityClient {
     return awaitingOutside(() => this.send<T>(path, body, signal));
   }
 
-  private send<T>(path: string, body: unknown, signal?: AbortSignal, method="POST"): Promise<T> {
+  private send<T>(path: string, body: unknown, signal?: AbortSignal, method="POST", maxBytes=Infinity): Promise<T> {
     return new Promise((resolve, reject) => {
       const bytes = body===undefined?"":JSON.stringify(body);
       let req: ReturnType<typeof thinkeringRequest>;
       try { req = thinkeringRequest(path, { method,
         headers: { "content-type": "application/json", "content-length": Buffer.byteLength(bytes), connection: "close" } }, res => {
         const chunks: Buffer[] = [];
-        res.on("data", chunk => chunks.push(Buffer.from(chunk)));
+        let received = 0;
+        res.on("data", chunk => {
+          received += chunk.length;
+          if (received > maxBytes) {
+            reject(new SessionCapabilityError("CAPABILITY_PROTOCOL_ERROR", "The private capability response exceeded its read bound."));
+            res.destroy();
+          } else chunks.push(Buffer.from(chunk));
+        });
         res.on("error", () => reject(new SessionCapabilityError("CAPABILITY_DISCONNECTED", "The private capability response disconnected; no retry was attempted.", null, true)));
         res.on("end", () => {
           const status = res.statusCode ?? 0;

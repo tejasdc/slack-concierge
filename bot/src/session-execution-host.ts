@@ -10,12 +10,13 @@ import {runnerMachineCall,RunnerUnreachableError} from './runner-machine-calls';
 import {resolveRunnerProjectLocation} from './runner-project-location';
 import {createHash,randomUUID} from 'node:crypto';
 import {ledgerDurable} from './ledger-durability-barrier';
+import {interestTurnContext} from "./interest-turn-context";
 import {thesaurusTurnContext} from './thesaurus-context';
 import {mkdtemp,writeFile,rm} from 'node:fs/promises';
 import {basename,join} from 'node:path';
 import {tmpdir,homedir} from 'node:os';
 import {db,getClaudePreferredModel,getSessionById,getChannel,markTurnSteeringMessageSending,markTurnSteeringMessageSent,markTurnSteeringMessageFailed,markTurnSteeringMessageAmbiguous,finalizeTurnSteeringMessageAmbiguity,updateTurnSteeringReplayText,markTurnProviderAdmissionIntended,failRunningTurnAndReleaseSession,interruptOrphanedTurn,cancelRunningTurnAndReleaseSession,claimNativeResultReconciliation,claimOrphanedDelivery,recordTurnProviderTurnId,markTurnResponseDelivered,finishDeliveredTurn,finishTurn,settleTurnDependencies,relinquishTurnDelivery,requeueProvenUnsentNativeChatGptTurn,requeueOrphanedPreAdmissionTurn,reserveCodexUnacknowledgedRecovery,codexUnacknowledgedRecovery,parseAdditionalPaths,type QueuedTurnClaimRow,type SessionRow} from './state';
-import {acceptedExecutionPayload,acceptedInputForTurn,adoptProviderConversationTitle,attachSessionSteering,bindSessionProvider,enqueueSessionInput,getAcceptedSessionInput,humanAuthored,nativeRunId,providerRunnerForSession,recordRecoveredResultAttention,recordSessionEvent,recordSessionInputAttention,recoverUnsentAntigravityInputs,recoverUnsentSteeredInput,releaseEarlierWaitingInputs,releaseWaitingInputs,sessionMetadata,steeringAttemptEventId,steeringMayHaveReachedProvider,withdrawUnstartedServiceInput,stablePayload,updateSessionMetadata,type AcceptedSessionInput} from './session-inputs';
+import {acceptedExecutionPayload,acceptedInputForTurn,adoptProviderConversationTitle,attachSessionSteering,bindSessionProvider,enqueueSessionInput,getAcceptedSessionInput,humanAuthored,nativeRunId,providerRunnerForSession,recordRecoveredResultAttention,recordSessionEvent,recordSessionInputAttention,recoverUnsentAntigravityInputs,recoverUnsentSteeredInput,releaseEarlierWaitingInputs,releaseWaitingInputs,sessionInputProvenance,sessionMetadata,steeringAttemptEventId,steeringMayHaveReachedProvider,withdrawUnstartedServiceInput,stablePayload,updateSessionMetadata,type AcceptedSessionInput} from './session-inputs';
 import {lastLaunchedConversationHome,nativeConversationHome} from './session-runner-home';
 import {assertClaudeConversationRetryStillOwned,executeAgentTurn,type NativeTurnResult} from './turn-execution';
 import {flushPendingProviderProgressEvents} from './session-projection';
@@ -1240,6 +1241,18 @@ export class SessionExecutionHost {
       if(event.kind==='message')recordSessionEvent({eventId:`provider:${input.id}:${event.eventId}`,sessionId:input.session_id,inputId:input.id,turnId,kind:'message',payload:event.payload});
     }
   }
+  private interestsFor(input: AcceptedSessionInput, text: unknown, turnId: number) {
+    if (humanAuthored(input)) return interestTurnContext(text,this.capabilityClient,turnId);
+    if (input.origin !== 'agent' || !input.request_id) return null;
+    const provenance = sessionInputProvenance(input);
+    if (!provenance?.originatingHuman || provenance.effectScope !== 'work') return null;
+    // The local delivery envelope can contain older work, other people’s words and requirement
+    // records. Scope the lookup to the exact ask, as the peer entrance already does.
+    const request = db.query(`SELECT json_extract(payload_json, '$.text') AS text FROM session_communication_requests
+      WHERE request_id=? AND target_input_id=? AND target_session_id=?`).get(input.request_id,input.id,input.session_id) as {text:unknown}|null;
+    if (request) return interestTurnContext(request.text,this.capabilityClient,turnId);
+    return provenance.source.peer ? interestTurnContext(text,this.capabilityClient,turnId) : null;
+  }
   private prompt(input:AcceptedSessionInput):string {
     const payload=acceptedExecutionPayload(input);
     let prompt=payload.preparedPrompt??payload.text;
@@ -1374,7 +1387,10 @@ export class SessionExecutionHost {
               if(!root)throw new Error('The active turn has no owned attachment root.');
               const transcripts=[];for(const attachment of attachments){const path=join(root,`${attachment.id}-${attachment.name}`);await writeFile(path,Buffer.from(attachment.base64,'base64'),{mode:0o600});text+=`\nAttached ${attachment.contentType} file ${JSON.stringify(attachment.name)}: ${path}`;if(attachment.contentType.startsWith('audio/')){if(attachment.transcriptText)transcripts.push({slackFileId:attachment.id,title:attachment.name,text:attachment.transcriptText,source:'local' as const});else{const heard=await attachedRecordingWords({slackFileId:attachment.id,title:attachment.name,path});if(heard.transcript)transcripts.push(heard.transcript);if(heard.note)text+=`\n${heard.note}`;}}}const transcript=transcriptionPrompt(transcripts.filter(item=>!body.text?.includes(item.text)));text+=transcript?`\n\n${transcript}`:'';
             }
-            if(sessionMetadata(session).interactionPolicy!=='consultation-only'&&session.provider_id!=='chatgpt'&&!canvasSpeechContext(attached))text=sessionInputEnvelope(attached,nativeRunId(target.turnId),text);
+            if(sessionMetadata(session).interactionPolicy!=='consultation-only'&&session.provider_id!=='chatgpt'&&!canvasSpeech) {
+              const interests=await this.interestsFor(attached,body.text,target.turnId);
+              text=[sessionInputEnvelope(attached,nativeRunId(target.turnId),text),interests].filter(Boolean).join('\n\n');
+            }
             updateTurnSteeringReplayText(steeringId,text,attachments.length);
             return text;
           },
@@ -1824,7 +1840,10 @@ export class SessionExecutionHost {
       if(nativeContext&&!adoption) {
         const runId=nativeRunId(claim.turn_id);
         // His meanings for his own terms in these words, so no agent guesses at one (thesaurus-context.ts).
-        const thesaurus=await (this.options.thesaurusContext??thesaurusTurnContext)(prompt,humanAuthored(input)?'human':'other');
+        const [thesaurus,interests]=await Promise.all([
+          (this.options.thesaurusContext??thesaurusTurnContext)(prompt,humanAuthored(input)?'human':'other'),
+          canvasSpeech || metadata.inbox ? null : this.interestsFor(input,payload.text,claim.turn_id),
+        ]);
         // On a machine configured for it (the Mac), a start while the machine is crowded says so, unless
         // the work is one he is waiting on. The notice comes at turn start; running turns are never steered.
         const crowdConfig=crowdingConfig(),crowding=crowdConfig?readCrowding(db,crowdConfig):null;
@@ -1835,8 +1854,8 @@ export class SessionExecutionHost {
           const turnContext=sessionTurnContext(input,runId,{unnamed:!metadata.title?.trim(),thesaurus,
             budget:session.provider_id==='codex'?budgetBriefWithProviderRoom('codex',Date.now()):null,
             notice:[crowdNotice,saved?.saved_kind==='banked'?'This work was banked to use spare allowance. Follow the same delivery and approval rules as daytime work. In your final answer, say what shipped and what remains. This run may stop at its allowance or a deployment boundary and resume later.':null].filter(Boolean).join('\n\n')||null});
-          if(successor)canvasApplicationContext=`${sessionInputIdentityContext(input,runId)}\n\n${turnContext}\n\n${prompt.slice(originalProviderPrompt.length)}`;
-          else prompt=sessionInputEnvelope(input,runId,[prompt,turnContext].filter(Boolean).join('\n\n'));
+          if(successor)canvasApplicationContext=[`${sessionInputIdentityContext(input,runId)}\n\n${turnContext}\n\n${prompt.slice(originalProviderPrompt.length)}`,interests].filter(Boolean).join('\n\n');
+          else prompt=[sessionInputEnvelope(input,runId,[prompt,turnContext].filter(Boolean).join('\n\n')),interests].filter(Boolean).join('\n\n');
         }
       }
       const replayPrompt=prompt,runAdditionalDirs=[...additionalDirs];

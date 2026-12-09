@@ -788,6 +788,28 @@ missing file fails that call instead of falling back to a socket another machine
 Tests and sandbox lanes that switch thnkr.ing off clear these variables too. Deploy refuses any
 unit whose `LoadCredential=` file is missing (it would never start). The Mac's owner keeps reaching thnkr.ing over `ssh remote-box`.
 
+### Private interest evidence
+
+When an accepted native message asks for a recommendation or writing, Concierge reads version 1
+of thnkr.ing's private `GET /interests` capability. The app owns the editable Interest graph and
+returns the standing cards with their source thread links. The owner uses its current private
+transport. A Mac owner without the network entrance uses the server's socket over its existing
+SSH route. A remote runner receives the selected context through normal provider dispatch.
+
+The lookup uses the authenticated human message or the exact delegated ask with retained human
+work provenance. A bounded lexical match selects up to three cards by title and description.
+This keeps the graph out of standing instructions and lets edits take effect on the next relevant
+turn. Each selection carries the card text, date, and source link. Agents should follow current
+explicit corrections and use the links to check the basis of past preferences. Follow-ups with
+no identifiable topic can use their conversation history.
+
+Selection runs for new and continued native turns and eligible steering inputs. Adoption follows
+the original prepared input. Consultation copies, ChatGPT browser requests, Canvas speech, and
+Inbox routing starts keep their existing context boundaries. A missing, slow, or invalid capability
+leaves the turn running with a brief agent-only explanation. Logs record the turn, timing and
+selection count or failure category. The lookup creates no Reader items or user notices
+[decision: agents-stay-out-of-sight].
+
 ## Provider history and transcript restores (runner calls)
 
 Provider histories stay in the provider account home on the runner. The owner keeps the parsed

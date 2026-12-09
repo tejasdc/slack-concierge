@@ -75,6 +75,8 @@ wording and Tejas's quoted reasons as dated evidence, not current operating auth
 - Claude Code resumed directly in the terminal retains a command source for its
   current prompt through the managed hooks. See
   [terminal Claude Code turns](docs/architecture/SESSION-OWNER.md#terminal-claude-code-turns).
+- The owner supplies task-matched [private interest evidence](docs/architecture/RUNNERS.md#private-interest-evidence)
+  to native recommendation and writing turns.
 
 ## Session and Inbox obligations
 
