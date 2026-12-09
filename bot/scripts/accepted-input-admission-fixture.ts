@@ -1,5 +1,5 @@
 import {strict as assert} from 'node:assert';
-import {mkdtemp,rm} from 'node:fs/promises';
+import {mkdir,mkdtemp,rm,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {runFixtureChild} from './fixture-child';
@@ -16,8 +16,8 @@ export async function checkAcceptedInputAdmission() {
 async function child() {
  const phase=(name:string)=>console.error(JSON.stringify({phase:name}));
  phase('starting');
- const [{db},{backfillHeldInputReceiptEvents,createNativeSession,retainSessionInput,enqueueSessionInput,nativeRunId},{SessionOwner,sessionAddress},{SessionCommunicationCoordinator},{recordForwardedThreadReply},{SessionPeers,PeerClient},{claimQueuedTurnWithSavedWork}]=await Promise.all([
-  import('../src/state'),import('../src/session-inputs'),import('../src/session-owner'),import('../src/session-communication'),import('../src/session-inbox'),import('../src/session-peers'),import('../src/saved-work')]);
+ const [{db},{backfillHeldInputReceiptEvents,createNativeSession,retainSessionInput,enqueueSessionInput,nativeRunId,getAcceptedSessionInput,acceptedExecutionPayload,interestRequestText},{SessionOwner,sessionAddress},{SessionCommunicationCoordinator},{recordForwardedThreadReply},{SessionPeers,PeerClient},{claimQueuedTurnWithSavedWork},{interestTurnContext}]=await Promise.all([
+  import('../src/state'),import('../src/session-inputs'),import('../src/session-owner'),import('../src/session-communication'),import('../src/session-inbox'),import('../src/session-peers'),import('../src/saved-work'),import('../src/interest-turn-context')]);
  phase('owner-loaded');
  const {requestApiHandler}=await import('../src/routed-request-api');
  const writes:string[]=[];
@@ -141,8 +141,60 @@ async function child() {
  phase('peer-forward-verified');
  assert.equal((db.query('SELECT count(*) AS n FROM session_peer_deliveries WHERE request_id=?').get(peerBody.requestId) as {n:number}).n,1);
  assert.equal((db.query('SELECT count(*) AS n FROM turns WHERE accepted_input_id=?').get(`request:${peerBody.requestId}`) as {n:number}).n,1);
+
+ // Replay the marked peer probe's shape in this isolated ledger. The historical
+ // text is synthetic and there is no provider or private capability connection.
+ const workspace=process.env.CONCIERGE_STATE_DIR!;
+ const project='interest-replay-fixture';
+ await mkdir(join(workspace,project,'.git'),{recursive:true});
+ await writeFile(join(workspace,project,'AGENTS.md'),'Synthetic request replay.');
+ const interestOwner=new SessionOwner({wake(){},steer(){return false;},async stop(){return false;},available(){return true;}},workspace);
+ const interestPeer=new SessionPeers({self:'mac',clients:new Map([['cloud',new PeerClient('cloud','http://127.0.0.1','fixture')]]),owner:interestOwner,
+  isOwnerAlive:()=>true,onError:error=>{throw error;}});
+ const originalRequestText='Draft an email about Ableton and live music.';
+ const text=[
+  'WHAT CAME BEFORE',
+  'Ceramic glazing classes for pottery firing. Documentary camera lenses for filmmaking. Sourdough bread baking with wheat.',
+  originalRequestText,
+ ].join('\n\n');
+ const origin={...peerBody.origin,effectScope:'work',originatingHuman:{sessionId:'concierge:12',inputId:'fixture-human',runId:'run:12'}};
+ const card=(id:string,title:string,gist:string)=>({id,title,gist,at:'2026-12-09T16:00:00Z',link:`https://thnkr.ing/thread?thread=${id}`});
+ const ableton=card('music','Ableton music','A live Ableton music class.');
+ const interests=[ableton,
+  card('ceramics','Ceramic glazing classes','Ceramic glazing classes for pottery firing.'),
+  card('film','Documentary camera lenses','Documentary camera lenses for filmmaking.'),
+  card('bread','Sourdough bread baking','Sourdough bread baking with wheat.'),
+ ];
+ let interestReads=0;
+ const interestClient={readInterests:async()=>{interestReads++;return {version:1,interests};}};
+ const contaminated=await interestTurnContext(text,interestClient,-1);
+ assert.ok(contaminated&&!contaminated.includes(ableton.link),'the prior expanded-text selector loses the target from its top three');
+ const peerAsk={origin,text,originalRequestText,requestedEffect:'work',machineNeed:{kind:'mac-app',why:'Isolated peer replay'}};
+ const fresh={...peerAsk,requestId:crypto.randomUUID(),provider:'codex',project};
+ const continued={...peerAsk,requestId:crypto.randomUUID(),address:sessionAddress(target)};
+ for(const envelope of [fresh,continued]) {
+  const receipt=await interestPeer.accept(envelope);
+  assert.deepEqual(await interestPeer.accept(envelope),receipt);
+  const received=getAcceptedSessionInput(receipt.operationId)!;
+  assert.equal(acceptedExecutionPayload(received).text,text);
+  const query=interestRequestText(received,text);
+  assert.equal(query,originalRequestText);
+  const context=await interestTurnContext(query,interestClient,-1);
+  assert.deepEqual(JSON.parse(context!.split('<interest-evidence>\n')[1]!.split('\n</interest-evidence>')[0]!),[ableton]);
+  // Even a changed request with matching suffix cannot replace the first acceptance.
+  await assert.rejects(()=>interestPeer.accept({...envelope,text:'Draft an email about baking.',originalRequestText:'Draft an email about baking.'}),/Idempotency conflict/);
+ }
+ const readsBeforeUnscoped=interestReads;
+ for(const fields of [{originalRequestText:undefined},{originalRequestText:'Draft an unrelated note.'},{origin:{...origin,originatingHuman:null}}]) {
+  const envelope={...continued,...fields,requestId:crypto.randomUUID()};
+  const receipt=await interestPeer.accept(envelope);
+  const received=getAcceptedSessionInput(receipt.operationId)!;
+  assert.equal(acceptedExecutionPayload(received).text,text);
+  assert.equal(await interestTurnContext(interestRequestText(received,text),interestClient,-1),null);
+ }
+ assert.equal(interestReads,readsBeforeUnscoped,'unproven peer text must never trigger the private capability read');
  console.log(JSON.stringify({fixture:'accepted-input-admission',rollback:true,duplicateOneTurn:true,payloadConflict:true,heldReceiptEvent:true,heldReceiptBackfillNoTurn:true,unprovenOrphanHeld:true,recoveredOneTurn:true,
-  forwardingRollback:true,forwardingRecoveryOneRequest:true,peerForwardingRecoveryOneRequest:true,peerPayloadConflict:true}));
+  forwardingRollback:true,forwardingRecoveryOneRequest:true,peerForwardingRecoveryOneRequest:true,peerPayloadConflict:true,peerInterestScope:true}));
 }
 
 if(import.meta.main){

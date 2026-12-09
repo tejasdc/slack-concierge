@@ -797,7 +797,10 @@ transport. A Mac owner without the network entrance uses the server's socket ove
 SSH route. A remote runner receives the selected context through normal provider dispatch.
 
 The lookup uses the authenticated human message or the exact delegated ask with retained human
-work provenance. A bounded lexical match selects up to three cards by title and description.
+work provenance. A peer can supply that ask separately from the delivery prompt under the
+[peer request contract](../contracts/session-owner-v1.md#peer-instances). Older or invalid
+deliveries without an exact ask continue without Interest context. A bounded lexical match
+selects up to three cards by title and description.
 This keeps the graph out of standing instructions and lets edits take effect on the next relevant
 turn. Each selection carries the card text, date, and source link. Agents should follow current
 explicit corrections and use the links to check the basis of past preferences. Follow-ups with
