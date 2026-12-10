@@ -16,21 +16,20 @@ and had sent him a half-done answer with an incorrect claim.
 ## Cause
 
 The reply was marked as a partial answer with an explicit notification request.
-The prior release kept the human's outcome promise pending, while allowing an
-agent to independently ring for an interim answer. The three-minute prompt
-instructions gave an agent no distinct way to post a research status without
-calling it an answer.
+The prior release kept the human's outcome promise pending while the working
+agent's request protocol explicitly recommended adding a notification to an
+interim answer. Concierge accepted the agent's announced partial with that flag.
 
 ## Fix
 
-The owner refuses requested delivery on partial replies and keeps the refusal
-on their request receipts. A research status can meet the prompt deadline quietly
-while the final carries the checked answer. A requested result notice requires the
-exact reply that settled the work.
+The request protocol tells agents to use quiet partials, state only what they
+already know reliably, and say what they are still checking. The owner refuses
+notification on any reply declared partial and retains the refusal on the request.
+The finished answer and any requested notification belong to the final reply.
 
 ## Acceptance scenario
 
 - **Seed:** An Inbox work request with a prompt timing obligation and a human outcome notification promise.
-- **Action:** Try to notify on a partial answer, send a status while research continues, then file a final.
-- **Expected:** The refusal and status leave the promise pending. The posted status satisfies the clock without answering the question. The final produces one requested notification carrying its own words.
-- **Replayable offline:** yes, use the asked-answer and requested-notification fixtures on a private ledger.
+- **Action:** Try to notify on a partial answer, post it quietly, then file the finished answer as a final.
+- **Expected:** The first action is refused and retained on the request. The posted partial preserves the promise. The final produces one requested notification carrying its own words.
+- **Replayable offline:** yes, use the requested-notification fixture on a private ledger.

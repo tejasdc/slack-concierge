@@ -604,10 +604,9 @@ own request sourced to the exact message; sharing a thread does not prove that t
 messages ask for the same work. This covers
 the November 4 failure in which an exact human reply went to an agent without being
 linked, while an earlier attempt's completion closed the only tracked task.
-An agent can use `sessions post --thread <message-id> --keep-working` to put an
-update in the Conversation under its own name. Updates about work in progress
-stay quiet. A required answer notification rides with the settled final, and a
-question only Tejas can answer uses the blocking-question path.
+An agent can use `sessions post --thread <message-id> --keep-working` to put a
+quiet update in the Conversation under its own name. An agent who needs Tejas to
+unblock the work can use the blocking-question path.
 A post that promises a future answer still needs an open request in that topic.
 Concierge follows the posting session’s open work and the retained chain of work
 it was delegated, so a return that woke the agent and a worker launched by that
@@ -622,11 +621,9 @@ peer request.
 
 For a real answer while work continues, use
 `sessions reply <request-id> --partial --answers-question` on the bound request.
-A quiet `--partial --status` can meet the three-minute deadline with the current
-work and rough ETA while research or a build continues. It leaves the question open.
 A plain `--partial` records progress without a Conversation post. The owner
-refuses every new `--partial --notify` before recording progress and retains the
-refusal on the request.
+refuses `--partial --notify`, including on a prompt answer. The refusal is
+recorded on the request before the partial is accepted.
 Exact historical replays remain readable. [decision: thread-requests-answer-in-their-thread]
 A post creates no request, closes no worker’s work, and starts no provider turn.
 A retry of an accepted post returns the original receipt even after the request

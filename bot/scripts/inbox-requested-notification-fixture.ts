@@ -91,9 +91,10 @@ try{
  assert.equal(rings()[1].question,secondPrompt.text);
  assert.equal(db.query('SELECT consumed_by_message_id FROM inbox_thread_notifications WHERE input_id=?').get(followup).consumed_by_message_id,rings()[1].postId);
  const {postAgentAnswer}=await import('../src/session-topics');
- const staleReply=communication.inspect(second.request_id).events.find(event=>event.kind==='progress')!;
- postAgentAnswer({inboxSessionId:inboxId,eventId:staleReply.event_id,requestId:second.request_id,root:followup,inboxInputId:followup,
-   respondingSessionId:`concierge:${worker.actor.sessionId}`,text:secondPrompt.text,attachments:[],stalled:false,final:false,answersQuestion:true,notify:true,workDisposition:null});
+ const staleReply=communication.inspect(request.request_id).events.find(event=>event.payload.answersQuestion)!;
+ assert.ok(!rings().some(ring=>ring.postId===`post:forward:${staleReply.event_id}`));
+ postAgentAnswer({inboxSessionId:inboxId,eventId:staleReply.event_id,requestId:request.request_id,root,inboxInputId:root,
+   respondingSessionId:`concierge:${worker.actor.sessionId}`,text:staleReply.payload.text,attachments:[],stalled:false,final:false,answersQuestion:true,notify:true,workDisposition:null});
  assert.equal(rings().length,2,'An obsolete notified prompt refiling stays silent even after final settlement');
  const unrelated=capture('Notify me about the other answer.');place(unrelated);
  const quiet=capture('Notify me when the send is confirmed.');place(quiet);
@@ -131,9 +132,7 @@ try{
  await communication.idle();const childRun=run();
  assert.equal(childRun.source.input_id,`request:${child.request_id}`);
  const notice={thread:noticeRoot,topic:noticeTopic,text:"Please check the test now. I will reply here.",keep_working:true};
- for(const [role,source] of [['router',router.source],['worker',parentRun.source],['delegated-worker',childRun.source]] as const)
-   for(const keep_working of [false,true])
-     assert.throws(()=>communication.post({...notice,source,action_id:`ring-${role}-${keep_working}`,keep_working,notify:true}),/work in progress never ring/);
+ assert.throws(()=>communication.post({...notice,source:parentRun.source,action_id:'keep-working-notice',notify:true}),/keep-working post stays quiet/);
  const parentPost=communication.post({...notice,source:parentRun.source,action_id:"parent-notice",promise_request:parent.request_id});
  assert.equal(parentPost.duplicate,false,"An exact linked dispatch ID is a valid promise reference");
  let usableRequest="";
@@ -202,9 +201,9 @@ try{
  const linkCheck=(id:string)=>topicsCommand(router.actor,{verb:'request.link',request_id:joint.requestId,
    action_id:`link:${id}`,dispatch:id});
  linkCheck(firstCheck.request_id);
- const completeCheck=(request_id:string,action_id:string,text:string,notify=false)=>communication.reply({source:worker.source,request_id,action_id,text,
-   final:true,workDisposition:'completed',summary:'Check complete',all_done:true,checked:'Disposable owner check.',notify});
- completeCheck(firstCheck.request_id,'complete-first-check','The first check is done.',true);await communication.idle();
+ const completeCheck=(request_id:string,action_id:string,text:string)=>communication.reply({source:worker.source,request_id,action_id,text,
+   final:true,workDisposition:'completed',summary:'Check complete',all_done:true,checked:'Disposable owner check.'});
+ completeCheck(firstCheck.request_id,'complete-first-check','The first check is done.');await communication.idle();
  assert.equal(rings().length,afterFailedFinal,'An empty outstanding set does not close an unfinished route');
  const secondCheck=await gather('dispatch-last-check');await communication.idle();
  const thirdCheck=await gather('dispatch-concurrent-check');await communication.idle();
@@ -293,7 +292,7 @@ try{
  const beforeSplit=rings().length;
  communication.reply({source:worker.source,request_id:originalAttempt,action_id:'lost-original-archive',final:true,workDisposition:'failed',
    summary:'Original archive unavailable',text:'The first archive is unavailable.'});await communication.idle();
- completeCheck(independent,'confirm-independent-copy','The independent check is complete.',true);await communication.idle();
+ completeCheck(independent,'confirm-independent-copy','The independent check is complete.');await communication.idle();
  checkSchedule('a successful sibling leaves the separate failed obligation pending',()=>{
    assert.equal(rings().length,beforeSplit);
    assert.equal(spentBy(split),null);
@@ -431,13 +430,9 @@ try{
  assert.match(peerRefused.reason??'',/Partial replies never ring/);
  assert.equal(db.query("SELECT 1 FROM session_owner_events WHERE kind='reply_refused' AND json_extract(payload_json,'$.actionId')='fixture-peer-refused'").get()!==null,true);
  assert.equal(peerTimer(),null);
- const peerStatus={eventId:'fixture-peer-status',kind:'progress',text:'I am checking the Mac, about three minutes.',promptStatus:true,responder};
- assert.equal(peers.receiveReply(peerId,peerStatus).recorded,'recorded');
- assert.equal(peers.receiveReply(peerId,peerStatus).recorded,'duplicate');
- assert.ok(peerTimer());
- assert.ok(db.query("SELECT 1 FROM session_owner_events WHERE event_id='post:forward:fixture-peer-status' AND json_extract(payload_json,'$.promptStatus')=1 AND json_extract(payload_json,'$.answersQuestion') IS NULL").get());
  assert.equal(rings().length,beforePeer);
  assert.equal(peers.receiveReply(peerId,peerPrompt).recorded,'recorded');
+ assert.ok(peerTimer(),'The quiet answer keeps its existing prompt timing credit');
  assert.equal(peers.receiveReply(peerId,{...peerPrompt,eventId:'fixture-peer-progress',text:'I am adding details.',answersQuestion:false}).recorded,'recorded');
  const peerClosingLine='Completed · Checked on the real system: The Mac result was verified.';
  const peerFinal={eventId:'fixture-peer-final',kind:'final',text:peerClosingLine,replyBody:'',workDisposition:'completed',
@@ -487,15 +482,6 @@ try{
      assert.equal((display?.author as {inputId?:string}|undefined)?.inputId,worker.source.input_id);
    }
  }
- const lateUnarmed=capture('Where is the independent receipt?');
- topicsCommand(router.actor,{verb:'place',topic_id:topic,action_id:'place-late-unarmed',roots:[lateUnarmed]});
- const lateUnarmedId=await askAbout('Independent unmarked receipt',lateUnarmed);
- const lateUnarmedBaseline=rings().length;
- completeCheck(lateUnarmedId,'late-unarmed-final','The independent receipt is retained.',true);
- assert.equal(rings().length,lateUnarmedBaseline,'An explicit final waits for routing even without a human arm');
- finishRouting(lateUnarmed);
- assert.equal(rings().length,lateUnarmedBaseline+1,'The exact settled final can ring despite other work in this topic');
- assert.equal(rings().at(-1).question,'The independent receipt is retained.');
  assert.deepEqual(errors,[]);
  const results=rings();
  const receipt=(ring:any)=>({eventId:ring.eventId,postId:ring.postId,createdAtUtc:ring.createdAtUtc,

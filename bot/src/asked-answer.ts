@@ -94,12 +94,8 @@ export function requireAskedAnswer(db:Database,question:Asked):boolean {
  const row=request(db,id);if(!row||row.outcome)return false;
  const payload=parse(row.payload_json);
  if(payload.promptAnswer)return false;
- const answer=db.query(`SELECT reply.created_at_ms FROM ${row.events} reply WHERE reply.request_id=? AND reply.superseded_by_event_id IS NULL
-  AND (reply.kind='final' OR json_extract(reply.payload_json,'$.answersQuestion')=1
-    OR EXISTS (SELECT 1 FROM session_owner_events post WHERE post.event_id='post:forward:' || reply.event_id
-      AND post.kind='post' AND json_extract(post.payload_json,'$.requestId')=reply.request_id
-      AND json_extract(post.payload_json,'$.promptStatus')=1))
-  ORDER BY reply.created_at_ms LIMIT 1`).get(id) as {created_at_ms:number}|null;
+ const answer=db.query(`SELECT created_at_ms FROM ${row.events} WHERE request_id=? AND superseded_by_event_id IS NULL
+  AND (kind='final' OR json_extract(payload_json,'$.answersQuestion')=1) ORDER BY created_at_ms LIMIT 1`).get(id) as {created_at_ms:number}|null;
  const questionId=question.questionId??question.id;if(!questionId)return false;
  db.query(`UPDATE ${row.table} SET payload_json=json_set(payload_json,'$.promptAnswer',1,
   '$.promptAnswerQuestionId',?,'$.promptAnswerRequiredAtMs',?),
@@ -151,6 +147,6 @@ export function askedAnswerStatus(db:Database,question:Asked,answered:boolean):{
  }
  if(row.stalled_at_ms!==null)return {text:'No answer has arrived; the original request needs recovery',delayed:true};
  if(row.overdue_at_ms!==null)return {text:'Answer delayed; the original request is still open',delayed:true};
- if(row.prompt_reminded_at_ms!==null&&row.prompt_answered_at_ms===null)return {text:'Waiting for an answer; the agent has been reminded',delayed:false};
+ if(row.prompt_reminded_at_ms!==null)return {text:'Waiting for an answer; the agent has been reminded',delayed:false};
  return {text:'Waiting for an answer',delayed:false};
 }

@@ -330,7 +330,7 @@ const peerRequestStatus=(value:unknown,expected:{requestId:string;sessionId?:str
       ||reply.sourceRunId!==null&&reply.sourceRunId!==undefined&&typeof reply.sourceRunId!=='string'
       ||!peerReplyDispositionAllowed(reply.kind,reply.workDisposition,expected.requestedEffect)
       ||reply.turnOutcome!==null&&reply.turnOutcome!==undefined&&reply.turnOutcome!=='needs_you'
-      ||['answersQuestion','promptStatus','notify','alsoMainThread'].some(key=>reply[key]!==undefined&&typeof reply[key]!=='boolean')
+      ||['answersQuestion','notify','alsoMainThread'].some(key=>reply[key]!==undefined&&typeof reply[key]!=='boolean')
       ||reply.completionTurnId!==null&&reply.completionTurnId!==undefined
         &&(!Number.isSafeInteger(reply.completionTurnId)||reply.completionTurnId<=0)
       ||reply.replyBody!==undefined&&typeof reply.replyBody!=='string'
@@ -1162,7 +1162,7 @@ export class SessionPeers {
       author=asserted;
     }
     if(input.turnOutcome==='needs_you'){
-      if(typeof input.eventId!=='string'||!input.eventId.startsWith('turn_outcome:action:')||input.kind!=='progress'||input.notify||input.promptStatus
+      if(typeof input.eventId!=='string'||!input.eventId.startsWith('turn_outcome:action:')||input.kind!=='progress'
         ||typeof input.text!=='string'||!input.text.trim()||input.files!==undefined
         ||input.responder?.sessionId!==recipient.sessionId||typeof input.responder?.runId!=='string'||!input.responder.runId
         ||typeof input.responder?.inputId!=='string'||!input.responder.inputId)
@@ -1181,6 +1181,13 @@ export class SessionPeers {
       ||!hasPeerReplyContent({kind:input.kind,text:input.text,fileCount:input.files?.length??0,replyBody:input.replyBody}))
       throw new SessionOwnerError('A reply needs an event ID, kind and either text or a file.');
     const final=input.kind==='final';
+    if(input.notify&&!final){
+      if(db.query('SELECT 1 FROM session_peer_events WHERE event_id=? AND request_id=?').get(input.eventId,requestId))
+        return {recorded:'duplicate'};
+      recordReplyRefusal({sessionId:row.source_session_id,requestId,actionId:input.eventId,inputId:row.source_input_id,
+        runId:input.responder?.runId,reason:PROGRESS_NOTIFICATION_REFUSAL});
+      return {recorded:'refused',reason:PROGRESS_NOTIFICATION_REFUSAL};
+    }
     const disposition:WorkDisposition|undefined=input.workDisposition;
     if(final&&JSON.parse(row.payload_json).answerGuaranteeVersion===1){
       const proof=input.settlementProof;
@@ -1198,15 +1205,6 @@ export class SessionPeers {
     }
     const requestPayload=JSON.parse(row.payload_json);
     const requestedEffect=requestPayload.requestedEffect;
-    if(input.notify&&!final){
-      if(db.query('SELECT 1 FROM session_peer_events WHERE event_id=? AND request_id=?').get(input.eventId,requestId))
-        return {recorded:'duplicate'};
-      recordReplyRefusal({sessionId:row.source_session_id,requestId,actionId:input.eventId,inputId:row.source_input_id,
-        runId:input.responder?.runId,reason:PROGRESS_NOTIFICATION_REFUSAL});
-      return {recorded:'refused',reason:PROGRESS_NOTIFICATION_REFUSAL};
-    }
-    if(input.promptStatus&&(final||input.answersQuestion||disposition||!input.text.trim()||!this.answersInThread(row)))
-      return {recorded:'refused',reason:'--status needs a separate partial reply with words in the bound Inbox thread.'};
     const macRenewal=final&&disposition==='failed'&&row.peer==='mac'&&requestedEffect==='work'
       &&isSignInRenewalAction(row.action_id)&&requestPayload.machineNeed?.kind==='provider-renewal';
     const safeRenewalError=macRenewal?sanitizePreauthError(input.replyBody??input.text):null;
@@ -1235,7 +1233,8 @@ export class SessionPeers {
       // origin dropped; the answer's words become the final's body so the requester still reads them.
       if(answer.marked!==1)input={...input,replyBody:String(answer.text??'')};
     }
-    // Drop a misplaced answer mark without losing the Mac agent's words.
+    // An answer is never refused for its mark: one that has no thread to answer in is kept as
+    // ordinary progress. Refusing it here would lose the Mac agent's reply altogether.
     let answerMarkDropped=false;
     if(input.answersQuestion&&(final||!input.text.trim()||!promptAnswer&&!this.answersInThread(row))){
       log('info','session_peer_answer_mark_dropped',{request_id:requestId,peer:row.peer,event_id:input.eventId});
@@ -1259,7 +1258,7 @@ export class SessionPeers {
       const payload={text:input.text,final,source:{peer:row.peer,input_id:input.responder?.inputId,run_id:input.responder?.runId},responding_session_id:this.presentedSession(row.peer,author),
         ...(final?{settlementProof:input.settlementProof}:{}),
         ...(input.replyBody!==undefined?{replyBody:input.replyBody}:{}),...(input.closingLine?{closingLine:input.closingLine}:{}),...(input.answerGroup?{answerGroup:input.answerGroup}:{}),
-        ...(input.answersQuestion?{answersQuestion:true}:{}),...(input.promptStatus?{promptStatus:true}:{}),...(answerMarkDropped?{answerMarkDropped:true}:{}),...(input.notify?{notify:true}:{}),...(input.alsoMainThread?{alsoMainThread:true}:{}),
+        ...(input.answersQuestion?{answersQuestion:true}:{}),...(answerMarkDropped?{answerMarkDropped:true}:{}),...(input.notify?{notify:true}:{}),...(input.alsoMainThread?{alsoMainThread:true}:{}),
         ...(silent?{silent:true}:{}),
         ...(attachments.length?{attachments}:{}),
         ...(disposition?{workDisposition:disposition,completionTurnId:input.completionTurnId??null}:{}),...(input.evidence?{evidence:input.evidence}:{}),
@@ -1274,12 +1273,8 @@ export class SessionPeers {
           .run(outcome,'settled',JSON.stringify({...payload,event_id:input.eventId}),requestId);
       }
       this.event(row,final?'final':'progress',payload,input.eventId);
-      if(promptAnswer&&(final||input.answersQuestion||input.promptStatus&&
-        db.query("SELECT 1 FROM session_owner_events WHERE event_id=? AND kind='post' AND json_extract(payload_json,'$.promptStatus')=1").get(`post:forward:${input.eventId}`))){
-        const {created_at_ms}=db.query('SELECT created_at_ms FROM session_peer_events WHERE event_id=?').get(input.eventId) as {created_at_ms:number};
-        db.query('UPDATE session_peer_requests SET prompt_answered_at_ms=?,due_at_ms=?,overdue_at_ms=NULL WHERE request_id=? AND prompt_answered_at_ms IS NULL')
-          .run(created_at_ms,created_at_ms+STILL_WAITING_AFTER_MS,requestId);
-      }
+      if(promptAnswer&&(final||input.answersQuestion))db.query('UPDATE session_peer_requests SET prompt_answered_at_ms=?,due_at_ms=? WHERE request_id=? AND prompt_answered_at_ms IS NULL')
+        .run(this.now(),this.now()+STILL_WAITING_AFTER_MS,requestId);
       if(final){
         // As for a server agent: its final reply ends the questions it asked for this work.
         if(disposition)expireQuestionsForFinalReply({workerSessionId:payload.responding_session_id,requestId,disposition,reason:String(input.text).trim().slice(0,200)});
@@ -1301,7 +1296,7 @@ export class SessionPeers {
     // A retained event keeps its author; only an older peer's status lacks it, and that peer
     // cannot have transferred custody, so its author is the current recipient.
     const responder={peer:row.peer,sessionId:typeof reply.responderSessionId==='string'?reply.responderSessionId:currentPeerRecipient(row).sessionId,inputId:reply.sourceInputId??null,runId:reply.sourceRunId??null};
-    if(!reply.files)return this.recordReply(this.row(row.request_id),{eventId:reply.eventId,kind:reply.kind,text:reply.text,turnOutcome:reply.turnOutcome,replyBody:reply.replyBody,closingLine:reply.closingLine,answerGroup:reply.answerGroup,answersQuestion:reply.answersQuestion??undefined,promptStatus:reply.promptStatus===true,notify:reply.notify===true,alsoMainThread:reply.alsoMainThread===true,workDisposition:reply.workDisposition??undefined,settlementProof:reply.settlementProof,completionTurnId:reply.completionTurnId??null,renewalDiagnostic:reply.renewalDiagnostic,handBack:reply.handBack??undefined,quiet:reply.quiet??undefined,responder});
+    if(!reply.files)return this.recordReply(this.row(row.request_id),{eventId:reply.eventId,kind:reply.kind,text:reply.text,turnOutcome:reply.turnOutcome,replyBody:reply.replyBody,closingLine:reply.closingLine,answerGroup:reply.answerGroup,answersQuestion:reply.answersQuestion??undefined,notify:reply.notify===true,alsoMainThread:reply.alsoMainThread===true,workDisposition:reply.workDisposition??undefined,settlementProof:reply.settlementProof,completionTurnId:reply.completionTurnId??null,renewalDiagnostic:reply.renewalDiagnostic,handBack:reply.handBack??undefined,quiet:reply.quiet??undefined,responder});
     let whole:any;
     try {whole=await client.request<any>('GET',`/sessions/v1/peers/requests/${encodeURIComponent(row.request_id)}/replies/${encodeURIComponent(reply.eventId)}`,undefined,OWNER_READ_RESPONSE_MS,true,this.peerReadController.signal);}
     catch(error) {
@@ -1849,7 +1844,7 @@ export class SessionPeers {
         respondingTitle:catalogue?JSON.parse(catalogue.view_json)?.title??null:null,text:String(declared.replyBody??declared.text??''),todoId:typeof declared.todoId==='string'?declared.todoId:null,
         attachments:Array.isArray(declared.attachments)?declared.attachments as string[]:[],
         stalled:event.kind==='overdue'||!!declared.stalled||(!declared.source&&declared.outcome!=='answered'),final:event.kind==='final',
-        answersQuestion:declared.answersQuestion===true,promptStatus:declared.promptStatus===true,workDisposition:declared.workDisposition??null,closingLine:declared.closingLine??null,
+        answersQuestion:declared.answersQuestion===true,workDisposition:declared.workDisposition??null,closingLine:declared.closingLine??null,
         answerGroup:declared.answerGroup??null,summary:typeof declared.summary==='string'?declared.summary:null,
         answerSource:declared.source?.input_id&&declared.source?.run_id
           ?{inputId:declared.source.input_id,runId:declared.source.run_id}:null,
@@ -2230,7 +2225,7 @@ export class SessionPeers {
           requestId,inputId:payload.source?.input_id,runId:payload.source?.run_id})
         :undefined;
       const completionTurn=payload.completionTurnId?db.query(`SELECT prerequisite.status,prerequisite.provider_input_acknowledged_at,prerequisite.stop_requested_at,(${SETTLED_EXECUTION_SQL}) AS settled FROM turns prerequisite WHERE id=?`).get(payload.completionTurnId) as any:null;
-      return {eventId:reply.event_id,kind:reply.kind,status:reply.status,text:payload.text,turnOutcome:payload.turnOutcome??null,replyBody:payload.replyBody,closingLine:payload.closingLine,answerGroup:payload.answerGroup,answersQuestion:payload.answersQuestion??false,promptStatus:payload.promptStatus===true,notify:payload.notify===true,alsoMainThread:payload.alsoMainThread===true,workDisposition:payload.workDisposition??null,settlementProof:payload.settlementProof??null,responderSessionId:typeof payload.responding_session_id==='string'?payload.responding_session_id:`concierge:${row.target_session_id}`,createdAtMs:reply.created_at_ms,files:payload.attachments?.length??0,
+      return {eventId:reply.event_id,kind:reply.kind,status:reply.status,text:payload.text,turnOutcome:payload.turnOutcome??null,replyBody:payload.replyBody,closingLine:payload.closingLine,answerGroup:payload.answerGroup,answersQuestion:payload.answersQuestion??false,notify:payload.notify===true,alsoMainThread:payload.alsoMainThread===true,workDisposition:payload.workDisposition??null,settlementProof:payload.settlementProof??null,responderSessionId:typeof payload.responding_session_id==='string'?payload.responding_session_id:`concierge:${row.target_session_id}`,createdAtMs:reply.created_at_ms,files:payload.attachments?.length??0,
         completionTurnId:payload.completionTurnId??null,sourceInputId:payload.source?.input_id??null,sourceRunId:payload.source?.run_id??null,...(payload.handBack?{handBack:payload.handBack}:{}),...(payload.quiet?{quiet:payload.quiet}:{}),
         ...(diagnostic?{renewalDiagnostic:diagnostic}:{}),
         completion:completionTurn?{settled:!!completionTurn.settled,status:completionTurn.status,completed:completionTurn.status==='done'&&!!completionTurn.provider_input_acknowledged_at&&!completionTurn.stop_requested_at}:null};
@@ -2259,7 +2254,7 @@ export class SessionPeers {
       target_session_id:status.sessionId,target_address:status.address,target_input_id:row.target_input_id,operation_id:row.target_input_id,routed_request_id:null,target_turn_id:status.execution?.turnId??null,
       due_at_ms:null,overdue_at_ms:null,result:null,execution:status.execution?{turn_id:status.execution.turnId,input_kind:status.execution.steeringStatus?'steering':'turn',input_status:status.execution.steeringStatus??status.execution.status,acknowledged_at:status.execution.acknowledgedAt,provider_turn_id:null}:null,
       replyRefusals:replyRefusals(row.target_session_id,row.request_id),
-      events:status.replies.map(reply=>({event_id:reply.eventId,kind:reply.kind,status:reply.status,error:null,payload:{text:reply.text,final:reply.kind==='final',workDisposition:reply.workDisposition,promptStatus:reply.promptStatus},routed_request_id:null}))};
+      events:status.replies.map(reply=>({event_id:reply.eventId,kind:reply.kind,status:reply.status,error:null,payload:{text:reply.text,final:reply.kind==='final',workDisposition:reply.workDisposition},routed_request_id:null}))};
   }
   /**
    * The worker lives on this instance, so this instance takes the stranded steps for it
@@ -2286,7 +2281,7 @@ export class SessionPeers {
     const files=payload.attachments?.length
       ?this.dependencies.owner.attachments(payload.attachments).map(({name,contentType,base64})=>({name,contentType,base64}))
       :null;
-    return {eventId:reply.event_id,kind:reply.kind,text:payload.text,turnOutcome:payload.turnOutcome,replyBody:payload.replyBody,closingLine:payload.closingLine,answerGroup:payload.answerGroup,answersQuestion:payload.answersQuestion??false,promptStatus:payload.promptStatus===true,notify:payload.notify===true,alsoMainThread:payload.alsoMainThread===true,workDisposition:payload.workDisposition,evidence:payload.evidence,completionTurnId:payload.completionTurnId??null,
+    return {eventId:reply.event_id,kind:reply.kind,text:payload.text,turnOutcome:payload.turnOutcome,replyBody:payload.replyBody,closingLine:payload.closingLine,answerGroup:payload.answerGroup,answersQuestion:payload.answersQuestion??false,notify:payload.notify===true,alsoMainThread:payload.alsoMainThread===true,workDisposition:payload.workDisposition,evidence:payload.evidence,completionTurnId:payload.completionTurnId??null,
       ...(payload.renewalDiagnostic?{renewalDiagnostic:payload.renewalDiagnostic}:{}),
       ...(payload.settlementProof?{settlementProof:payload.settlementProof}:{}),
       ...(payload.handBack?{handBack:payload.handBack}:{}),...(payload.quiet?{quiet:payload.quiet}:{}),...(files?{files}:{}),
@@ -2302,14 +2297,14 @@ export class SessionPeers {
   private remindPromptAnswer(row:DeliveryRow) {
     const provenance=JSON.parse(row.origin_provenance_json??'{}');
     if(row.closed_at_ms!==null||row.prompt_reminded_at_ms!==null||!(provenance.forwardedIntent?.promptAnswer||provenance.askedAnswer))return;
-    if(db.query("SELECT 1 FROM session_peer_replies WHERE request_id=? AND (kind='final' OR json_extract(payload_json,'$.answersQuestion')=1 OR status='forwarded' AND json_extract(payload_json,'$.promptStatus')=1) LIMIT 1").get(row.request_id)){
+    if(db.query("SELECT 1 FROM session_peer_replies WHERE request_id=? AND (kind='final' OR json_extract(payload_json,'$.answersQuestion')=1) LIMIT 1").get(row.request_id)){
       db.query('UPDATE session_peer_deliveries SET prompt_reminded_at_ms=? WHERE request_id=? AND prompt_reminded_at_ms IS NULL').run(this.now(),row.request_id);
       return;
     }
     const target=getAcceptedSessionInput(row.target_input_id);
     this.dependencies.owner.admit({sessionId:row.target_session_id,inputId:`question-reminder:${row.request_id}`,
       origin:'service',sourceInputId:row.target_input_id,sourceRunId:target?.turn_id?nativeRunId(target.turn_id):row.origin_run_id,requestId:row.request_id,
-      text:`${JSON.parse(row.origin_provenance_json??'{}').forwardedIntent?.forwardedReply?.authorKind==='agent'?'The marked agent test':'Tejas'} is still waiting for an answer to the question in request ${row.request_id}. Answer in the Inbox thread now with sessions reply ${row.request_id} --partial --answers-question --mine "<what of your work it is about>" if the answer is already checked. If research or building is still underway, use --partial --status with the same --mine and say what you are doing and roughly how long you expect. Leave findings for the final. If it is not your work, use --to-inbox -- "<why>".`});
+      text:`${JSON.parse(row.origin_provenance_json??'{}').forwardedIntent?.forwardedReply?.authorKind==='agent'?'The marked agent test':'Tejas'} is still waiting for an answer to the question in request ${row.request_id}. Answer in the Inbox thread now with sessions reply ${row.request_id} --partial --answers-question --mine "<what of your work it is about>" (or, when it is not your work, pass it on with --to-inbox -- "<why>"), even if the rest of the work continues. A progress-only reply does not answer it.`});
     db.query('UPDATE session_peer_deliveries SET prompt_reminded_at_ms=? WHERE request_id=? AND prompt_reminded_at_ms IS NULL').run(this.now(),row.request_id);
   }
   /** Adds a clock to an already accepted exact request; it never admits the task again. */
@@ -2379,7 +2374,7 @@ export class SessionPeers {
     recordReplyRefusal({sessionId:actor.session,requestId,actionId,inputId:actor.inputId,runId:nativeRunId(actor.turn),reason:PROGRESS_NOTIFICATION_REFUSAL});
     throw new Error(PROGRESS_NOTIFICATION_REFUSAL);
   }
-  reply(actor:PeerActor,input:{silent?:boolean;action_id:string;request_id:string;text:string;replyBody?:string;closingLine?:string;answerGroup?:string;final:boolean;answersQuestion?:boolean;promptStatus?:boolean;waitingOnWatch?:string;notify?:boolean;alsoMainThread?:boolean;workDisposition?:WorkDisposition;openChatGptIds?:string[];evidence?:unknown[];attachments?:string[];handBack?:string;quiet?:string},diagnostic?:RenewalDiagnostic) {
+  reply(actor:PeerActor,input:{silent?:boolean;action_id:string;request_id:string;text:string;replyBody?:string;closingLine?:string;answerGroup?:string;final:boolean;answersQuestion?:boolean;waitingOnWatch?:string;notify?:boolean;alsoMainThread?:boolean;workDisposition?:WorkDisposition;openChatGptIds?:string[];evidence?:unknown[];attachments?:string[];handBack?:string;quiet?:string},diagnostic?:RenewalDiagnostic) {
     if(this.stopped)throw new Error('Session communication is not accepting replies.');
     const row=this.delivery(input.request_id);
     if(row.target_session_id!==actor.session)throw new Error('Only the exact recipient session/conversation can reply.');
@@ -2405,7 +2400,7 @@ export class SessionPeers {
         targetSessionId:`concierge:${row.target_session_id}`,unresolvedObligations:openIds.length,
         ...(openIds.length?{openObligationIds:openIds}:{})}}:{}),
       ...(input.replyBody!==undefined?{replyBody:input.replyBody}:{}),...(input.closingLine?{closingLine:input.closingLine}:{}),...(input.answerGroup?{answerGroup:input.answerGroup}:{}),
-      ...(input.answersQuestion?{answersQuestion:true}:{}),...(input.promptStatus?{promptStatus:true}:{}),...(input.waitingOnWatch?{waitingOnWatch:input.waitingOnWatch}:{}),...(input.notify?{notify:true}:{}),...(input.alsoMainThread?{alsoMainThread:true}:{}),
+      ...(input.answersQuestion?{answersQuestion:true}:{}),...(input.waitingOnWatch?{waitingOnWatch:input.waitingOnWatch}:{}),...(input.notify?{notify:true}:{}),...(input.alsoMainThread?{alsoMainThread:true}:{}),
       // Custody on this instance; the forward reads these exact bytes for the origin.
       ...(input.attachments?.length?{attachments:input.attachments}:{}),
       ...(input.workDisposition?{workDisposition:input.workDisposition,completionTurnId:actor.turn}:{}),...(input.evidence?{evidence:input.evidence}:{}),
@@ -2417,8 +2412,6 @@ export class SessionPeers {
     const prior=db.query('SELECT * FROM session_peer_replies WHERE action_key=?').get(key) as ReplyRow|null;
     if(prior){if(prior.request_id!==row.request_id||prior.payload_json!==JSON.stringify(payload))throw new Error('Idempotency conflict: reply action has a different payload.');return this.deliveryReceipt(row);}
     if(input.notify&&!input.final)this.refuseNotifiedPartial(actor,row.request_id,input.action_id);
-    if(input.promptStatus&&(input.final||input.answersQuestion||input.workDisposition||!input.text.trim()))
-      throw new Error('--status needs a separate partial reply with words.');
     db.transaction(()=>{
       if(input.final)requireChatGptTaskDisposition({kind:'peer_delivery',id:`${row.peer}:${row.request_id}`},input.workDisposition,input.openChatGptIds??[]);
       if(input.final&&db.query("SELECT 1 FROM session_peer_replies WHERE request_id=? AND kind='final'").get(row.request_id))throw new Error('This request already has a final reply awaiting the peer’s confirmation.');

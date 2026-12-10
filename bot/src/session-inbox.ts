@@ -202,7 +202,6 @@ export function inboxMessage(row:any) {
     ...(routes.length?{routedTo:routes[0],routedToAll:routes}:{}),
     ...(typeof closingLine==='string'?{closingLine}:{}),
     ...(post&&eventPayload.answersQuestion===true?{answersQuestion:true}:{}),
-    ...(post&&eventPayload.promptStatus===true?{promptStatus:true}:{}),
     content:post?eventPayload.text??'':request?requestContent:result?eventPayload.text??row.agent_text??'':payload.text??'',tool:null,phase:null,
     ...(row.input_id?{inputId:request?row.event_id:displayedRoot}:{}),
     // A post is the router's unless the service itself wrote it (a notice's "running again").
@@ -534,7 +533,7 @@ export function forwardedReplyFraming(requestId:string,text:string,origin:'human
   // The judgment comes first and both answers are explicit, so passing a message on is as easy as
   // answering it; the owner refuses an answer that does not say it is this session's work.
   const fit=`First decide whether this message is about your own work in this thread. It reached you only because you work here; that does not make it yours. If it is not (a bug or question about Concierge, thnkr.ing or the system itself, or any other subject), do not answer it or act on it: pass it to the Inbox router, which routes it to whoever owns it, with sessions reply ${requestId} --to-inbox -- "<one line: what it is about and why it is not your work>". That one reply posts a line in the thread, settles the request and hands ${reader==='him'?'his':'the'} exact message to the router. If it is about your work, answer it, and say so on that answer with --mine "<what of your work here it is about>"; an answer without --mine or --to-inbox is refused.`;
-  return `Session request ${requestId}: ${author} inside the thnkr.ing Inbox thread you are working on. Requested effect: work within that thread's request.${nested} ${fit} Within three minutes, answer any question you can already answer reliably using sessions reply ${requestId} --partial --answers-question --mine "<what of your work it is about>" -- "<answer>". If research or building is still underway and a checked answer is unavailable, use --partial --status with the same --mine to say what you are doing and roughly how long you expect it to take. Do not include provisional findings. Deliver the checked result in your final reply. Both prompt replies appear quietly in the thread; ordinary progress does not meet the prompt deadline. Once you have answered, close the request with a final reply carrying disposition, summary and checked/not-checked facts but no repeated body. Those closing facts appear under your existing answer. A final body is posted as new words. A final reply without an earlier prompt answer must include the answer in its body. Write for ${reader} (TL;DR first, product language).${tracking} If the reply settles a question you asked in that thread, record it (sessions topics question settle). ${REQUEST_PROTOCOL_POINTER}\n\n${text}`;
+  return `Session request ${requestId}: ${author} inside the thnkr.ing Inbox thread you are working on. Requested effect: work within that thread's request.${nested} ${fit} Answer the question now, even while other work continues: within three minutes use sessions reply ${requestId} --partial --answers-question --mine "<what of your work it is about>" -- "<answer>". That posts your answer in the thread without closing the work. A progress-only partial does not settle this prompt-answer obligation. While work continues, state only what you already know reliably and what you are still checking. Do not use --notify on a partial. If you cannot know the answer yet, say exactly what is unknown and when ${reader} will hear more; the owner will still mark the question overdue until it receives an answer. Once you have answered, close the request with a final reply carrying disposition, summary and checked/not-checked facts but no repeated body. Those closing facts appear under your existing answer. A final body is posted as new words. If an earlier prompt reply only described what you were still checking, include the finished answer in the final reply. Any notification belongs with that final. Write for ${reader} (TL;DR first, product language).${tracking} If the reply settles a question you asked in that thread, record it (sessions topics question settle). ${REQUEST_PROTOCOL_POINTER}\n\n${text}`;
 }
 /**
  * An agent's answer, posted into the thread it was asked from as that agent's words the moment it
@@ -546,7 +545,7 @@ export function forwardedReplyFraming(requestId:string,text:string,origin:'human
  * nothing here wakes the router. A bodyless final refers to this request's earlier prompt-answer
  * post by request identity. Its closing facts are an append-only event projected beneath that post.
  */
-export function postForwardedThreadAnswer(answer:{inboxSessionId:number;eventId:string;requestId:string;root:string;inboxInputId:string;respondingSessionId:string;text:string;attachments:string[];stalled:boolean;final:boolean;answersQuestion?:boolean;promptStatus?:boolean;notify?:boolean;workDisposition:string|null;closingLine?:string|null;answerGroup?:string|null;answerSource?:{inputId:string;runId:string}|null;noticeGroup?:string|null;hisInputId?:string|null;quiet?:string|null;messageThreadRootId?:string|null;alsoMainThread?:boolean}):string|null {
+export function postForwardedThreadAnswer(answer:{inboxSessionId:number;eventId:string;requestId:string;root:string;inboxInputId:string;respondingSessionId:string;text:string;attachments:string[];stalled:boolean;final:boolean;answersQuestion?:boolean;notify?:boolean;workDisposition:string|null;closingLine?:string|null;answerGroup?:string|null;answerSource?:{inputId:string;runId:string}|null;noticeGroup?:string|null;hisInputId?:string|null;quiet?:string|null;messageThreadRootId?:string|null;alsoMainThread?:boolean}):string|null {
   const text=answer.text.trim();
   const postId=`post:forward:${answer.eventId}`;
   const answersQuestion=!answer.stalled&&(answer.final||answer.answersQuestion===true);
@@ -602,13 +601,11 @@ export function postForwardedThreadAnswer(answer:{inboxSessionId:number;eventId:
             ...(answer.messageThreadRootId?{messageThreadRootId:answer.messageThreadRootId}:{}),
             ...(answer.answerSource?{answerSource:answer.answerSource}:{}),
             ...(answer.noticeGroup?{noticeGroup:answer.noticeGroup}:{}),
-            replyKind:answer.final?'final':'partial',...(answersQuestion?{answersQuestion:true}:{}),
-            ...(!answer.final&&answer.promptStatus?{promptStatus:true}:{}),
-            ...(answer.final&&answer.notify?{requestedNotification:true}:{}),...(answer.final&&answer.workDisposition?{workDisposition:answer.workDisposition}:{}),
+            replyKind:answer.final?'final':'partial',...(answersQuestion?{answersQuestion:true}:{}),...(answer.final&&answer.notify?{requestedNotification:true}:{}),...(answer.final&&answer.workDisposition?{workDisposition:answer.workDisposition}:{}),
             ...(answer.final&&answer.workDisposition==='completed'&&answer.quiet?{quiet:answer.quiet}:{}),
             ...(answer.stalled?{postedBy:'service',postedBySession:answer.respondingSessionId}:{postedBy:'owner-forward',postedBySession:answer.respondingSessionId}),...(answer.attachments.length?{attachments:answer.attachments}:{})}});
         carriedBy=postId;
-        if(!answer.final&&answersQuestion&&carriedBy&&!db.query('SELECT 1 FROM session_owner_events WHERE event_id=?').get(`post:carry:${answer.eventId}`))
+        if(!answer.final&&carriedBy&&!db.query('SELECT 1 FROM session_owner_events WHERE event_id=?').get(`post:carry:${answer.eventId}`))
           recordSessionEvent({eventId:`post:carry:${answer.eventId}`,sessionId:answer.inboxSessionId,inputId:answer.root,kind:'answer_carry',
             payload:{postId:carriedBy,requestId:answer.requestId,answersQuestion}});
     }

@@ -1,7 +1,6 @@
 import {db} from './state';
 import {inboxThreadRoot} from './session-inbox';
 import {recordSessionEvent} from './session-inputs';
-import {inboxRequestRoot} from './inbox-request-root';
 
 // The old session promises are inert. This promise belongs to the exact human input.
 export function armThreadNotification(input:{id:string;sessionId:number;kind:string;origin:string;payload:any;mark:'result'|'scheduled'|null}) {
@@ -69,7 +68,7 @@ type Dispatch = {
   payload_json:string; action_id:string; created_at_ms:number; lane:'local'|'peer';
 };
 type Boundary = {eventId:string;sequence:number};
-type OutcomePost = Boundary&{postId:string;root:string;runId:string|null;createdAtMs:number;requestId:string;notify:boolean};
+type OutcomePost = Boundary&{postId:string;root:string;runId:string|null;createdAtMs:number};
 type SettlingReply = Pick<OutcomePost,'eventId'|'postId'|'root'>&{requestId:string};
 const dispatchColumns = 'request_id,source_input_id,source_turn_id,outcome,payload_json,action_id,created_at_ms';
 
@@ -115,42 +114,6 @@ function dispatchesForInput(sessionId:number,topicId:string,inputId:string) {
     return row.action_id.startsWith('follow:')||payload.follower||payload.responseMode==='context'?[]:[row];
   });
   return {work,parents};
-}
-
-/** A post cannot stand in for the final of the request that authorizes it. */
-export function postNeedsSettledReply(sessionId:number,topicId:string,sourceInputId:string,target:string,sourceRequestId:string|null) {
-  if(sourceRequestId){
-    const binding=db.query(`SELECT thread_root_input_id FROM session_communication_requests WHERE request_id=?
-      UNION ALL SELECT thread_root_input_id FROM session_peer_requests WHERE request_id=?`)
-      .get(sourceRequestId,sourceRequestId) as {thread_root_input_id:string|null}|null;
-    const root=inboxRequestRoot(db,sourceRequestId,binding?.thread_root_input_id??null);
-    if(root&&topic(sessionId,root)===topicId)return true;
-  }
-  return [sourceInputId,target].some(inputId=>{
-    const {work,parents}=dispatchesForInput(sessionId,topicId,inputId);
-    return work.length>0||parents.some(parent=>parent.state==='open');
-  });
-}
-
-function humanDispatchInputs(sessionId:number,topicId:string,requestId:string):string[] {
-  const dispatch=dispatchById(requestId);
-  if(!dispatch)return [];
-  const operation=db.query("SELECT payload_json FROM session_owner_events WHERE event_id=? AND kind='request'")
-    .get(`request:${requestId}`) as {payload_json:string}|null;
-  const payload=JSON.parse(dispatch.payload_json);
-  const named=operation?JSON.parse(operation.payload_json).threadSourceMessageId:null;
-  const parents=db.query(`SELECT sources_json FROM inbox_requests parent WHERE topic_id=?
-    AND EXISTS (SELECT 1 FROM json_each(parent.dispatches_json) dispatch WHERE json_extract(dispatch.value,'$.requestId')=?)`)
-    .all(topicId,requestId) as {sources_json:string}[];
-  const inputs=[named??payload.forwardedReply?.inboxInputId??dispatch.source_input_id,
-    ...parents.flatMap(parent=>(JSON.parse(parent.sources_json) as {inputId:string}[]).map(source=>source.inputId))];
-  return [...new Set<string>(inputs)].filter(inputId=>{
-    if(typeof inputId!=='string'||!db.query(`SELECT 1 FROM session_inputs input WHERE id=? AND origin='human'
-      AND NOT EXISTS (SELECT 1 FROM session_input_author_corrections WHERE input_id=input.id)`).get(inputId))return false;
-    const root=inboxThreadRoot(sessionId,inputId);
-    return !!root&&topic(sessionId,root)===topicId
-      &&dispatchesForInput(sessionId,topicId,inputId).work.some(item=>item?.request_id===requestId);
-  });
 }
 
 function routingBoundary(sessionId:number,inputId:string,work:Dispatch[]):Boundary|null {
@@ -234,7 +197,7 @@ function replyOutcome(sessionId:number,topicId:string,request:Dispatch,current?:
   if(!retained)return {terminal,post:null,failed};
   const post=filedOutcomePost(sessionId,topicId,request.request_id,event.event_id,current);
   if(!post)return {terminal,post:null,failed};
-  return {terminal,failed,post:{...post,eventId:event.event_id,requestId:request.request_id,runId:payload.source?.run_id??null,notify:!failed&&payload.notify===true,
+  return {terminal,failed,post:{...post,eventId:event.event_id,runId:payload.source?.run_id??null,
     sequence:retained.sequence,createdAtMs:event.created_at_ms}};
 }
 
@@ -253,7 +216,7 @@ function grantOutcomeNotification(sessionId:number,root:string,postId:string,inp
 }
 
 /** The final, forwarded post and promise consumption are inside the owner's transaction. */
-function dispatchSettlement(sessionId:number,topicId:string,inputId:string,current?:SettlingReply,
+function settleDispatchNotifications(sessionId:number,topicId:string,inputId:string,current?:SettlingReply,
   closure?:Boundary&{requestId:string}) {
   const {work,parents}=dispatchesForInput(sessionId,topicId,inputId);
   if(!work.length||!work.every((item):item is Dispatch=>item!==null))return;
@@ -283,28 +246,10 @@ function dispatchSettlement(sessionId:number,topicId:string,inputId:string,curre
   if(settledParents.some(parent=>!parent.settled))return;
   if(attempts.some(attempt=>!attempt.post&&attempt.dispatch.outcome!=='canceled'
       && !settledParents.some(parent=>parent.closed&&parent.linked.includes(attempt))))return;
+  const {root,postId,eventId,runId}=latest.post;
   const boundaries=settledParents.flatMap(parent=>parent.boundary?[parent.boundary]:[]);
   const boundary=[sealed,latest.post,...boundaries,...(closure?[closure]:[])].reduce((a,b)=>a.sequence>=b.sequence?a:b);
-  return {post:latest.post,boundary};
-}
-
-function settleDispatchNotifications(sessionId:number,topicId:string,inputId:string,current?:SettlingReply,
-  closure?:Boundary&{requestId:string}) {
-  const settlement=dispatchSettlement(sessionId,topicId,inputId,current,closure);
-  if(!settlement)return;
-  const {root,postId,eventId,runId,requestId,notify}=settlement.post;
-  grantOutcomeNotification(sessionId,root,postId,inputId,settlement.boundary.eventId,runId,eventId);
-  const post=notify?agentMessage(sessionId,root,postId):null;
-  if(post&&post.payload.replyKind==='final'&&!threadRangThisRun(sessionId,root,runId)
-    &&eligibleExplicitFinalNotification(sessionId,{root,postId,eventId,requestId}))
-    emitRequestedNotification(sessionId,root,postId,post.text,runId,{outcomeEventId:eventId,settlementEventId:settlement.boundary.eventId});
-}
-
-export function eligibleExplicitFinalNotification(sessionId:number,reply:SettlingReply):boolean {
-  const topicId=topic(sessionId,reply.root),dispatch=dispatchById(reply.requestId);
-  if(!topicId||!dispatch||!replyOutcome(sessionId,topicId,dispatch,reply).post?.notify)return false;
-  return humanDispatchInputs(sessionId,topicId,reply.requestId).every(inputId=>
-    dispatchSettlement(sessionId,topicId,inputId,reply)?.post.eventId===reply.eventId);
+  grantOutcomeNotification(sessionId,root,postId,inputId,boundary.eventId,runId,eventId);
 }
 
 function obligationClosure(sessionId:number,requestId:string):Boundary|null {
@@ -321,11 +266,7 @@ export function settleThreadObligationNotification(sessionId:number,topicId:stri
     .get(eventId,sessionId,requestId) as {sequence:number}|null;
   if(!event)return;
   db.transaction(()=>{
-    const parent=db.query('SELECT sources_json FROM inbox_requests WHERE request_id=? AND topic_id=?')
-      .get(requestId,topicId) as {sources_json:string}|null;
-    const sources=parent?(JSON.parse(parent.sources_json) as {inputId:string}[]).map(source=>source.inputId):[];
-    for(const inputId of new Set([...pendingInputs(sessionId,topicId),...sources.filter(inputId=>
-      db.query("SELECT 1 FROM session_inputs WHERE id=? AND origin='human'").get(inputId))]))
+    for(const inputId of pendingInputs(sessionId,topicId))
       settleDispatchNotifications(sessionId,topicId,inputId,undefined,{eventId,requestId,sequence:event.sequence});
   })();
 }
@@ -334,31 +275,23 @@ export function settleThreadReplyNotification(sessionId:number,reply:SettlingRep
   const topicId=topic(sessionId,reply.root);
   if(!topicId)return;
   db.transaction(()=>{
-    for(const inputId of new Set([...pendingInputs(sessionId,topicId),...humanDispatchInputs(sessionId,topicId,reply.requestId)]))
-      settleDispatchNotifications(sessionId,topicId,inputId,reply);
+    for(const inputId of pendingInputs(sessionId,topicId))settleDispatchNotifications(sessionId,topicId,inputId,reply);
   })();
 }
 
 export function settleRouterNotification(sessionId:number,inputId:string,root:string,postId:string|null,eventId:string,runId:string|null) {
   const topicId=topic(sessionId,root);
-  if(!topicId)return;
+  if(!topicId||!pendingInputs(sessionId,topicId).includes(inputId))return;
   db.transaction(()=>{
-    const {work}=dispatchesForInput(sessionId,topicId,inputId);
-    const pending=pendingInputs(sessionId,topicId).includes(inputId);
-    const post=postId?agentMessage(sessionId,root,postId):null;
-    const explicit=post?.payload.explicitOutcomeNotification===true
-      &&post.payload.postSource?.inputId===inputId&&post.payload.postSource?.runId===runId;
-    if(!work.length&&!pending&&!explicit)return;
     const routingEvent=`notification-routing:${inputId}`;
     if(!db.query('SELECT 1 FROM session_owner_events WHERE event_id=?').get(routingEvent))
       recordSessionEvent({eventId:routingEvent,sessionId,inputId,kind:'notification_routing_sealed',payload:{outcomeEventId:eventId}});
+    const {work}=dispatchesForInput(sessionId,topicId,inputId);
     if(work.length){
       settleDispatchNotifications(sessionId,topicId,inputId);
       return;
     }
     if(postId)grantOutcomeNotification(sessionId,root,postId,inputId,eventId,runId);
-    if(postId&&post&&explicit&&!threadRangThisRun(sessionId,root,runId))
-      emitRequestedNotification(sessionId,root,postId,post.text,runId,{outcomeEventId:eventId,settlementEventId:eventId});
   })();
 }
 
@@ -410,13 +343,11 @@ function emitRequestedNotification(sessionId:number,root:string,messageId:string
 /** An explicit agent notice is independent of the human's pending outcome request. */
 export function notifyAgentPost(sessionId:number,root:string,messageId:string,text:string,force=true,runId:string|null=null,checkedCompletionEventId?:string):void {
   if(!text.trim())throw new Error('--notify requires words in the message being posted.');
-  const post=agentMessage(sessionId,root,messageId);
-  if(post?.text!==text.trim())throw new Error('--notify requires the exact words of an existing agent post.');
+  if(agentMessage(sessionId,root,messageId)?.text!==text.trim())throw new Error('--notify requires the exact words of an existing agent post.');
   db.transaction(()=>{
     const completionRecovery=checkedCompletionEventId!==undefined
       ? force&&checkedCompletionRecovery(sessionId,root,messageId,runId,checkedCompletionEventId) : false;
     if(checkedCompletionEventId!==undefined&&!completionRecovery)throw new Error('Notification recovery requires the exact accepted checked final and post custody.');
-    if(post.payload.replyKind==='partial'&&!completionRecovery)return;
     if(!force||threadRangThisRun(sessionId,root,runId)&&!completionRecovery)return;
     emitRequestedNotification(sessionId,root,messageId,text,runId,completionRecovery?{completionReplyEventId:checkedCompletionEventId}:{});
   })();

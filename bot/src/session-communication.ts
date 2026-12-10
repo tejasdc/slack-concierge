@@ -62,7 +62,7 @@ import {endSignInDrills,startSignInDrill} from './signin-hold';
 import {cancelWatch,listWatches,registerWatch} from './watches';
 import {inspectWatchPair,reconcileWatchPair} from './watch-custody';
 import {boardCommand,type BoardActor,type BoardInput} from './commons-board-service';
-import {notifyAgentPost,messageAlreadyNotified,postNeedsSettledReply} from './thread-notifications';
+import {notifyAgentPost,messageAlreadyNotified} from './thread-notifications';
 import {acceptHandoff,handoffObligations,proposeHandoff,reconcileWithdrawnHandoffQueues,supersededAddress,supersededBy,withdrawHandoff,withdrawnSuccessor} from './session-handoff';
 import {askAsideOnce} from './session-asides';
 import {awaitingOutside} from './storage-observation';
@@ -1405,6 +1405,7 @@ export class SessionCommunicationCoordinator {
                     ...(input.topic?{topic:input.topic}:{}),...(input.promise_request?{promiseRequest:input.promise_request}:{}),
                     ...(input.keep_working?{keepWorking:true}:{}),...(input.notify?{notify:true}:{}),...(attachments.length?{attachments}:{})},sourceInputId,sourceRunId:nativeRunId(actor.turn)});
             if(saved.duplicate)return {post:JSON.parse(saved.input.receipt_json!).post,duplicate:true};
+            if(input.notify&&input.keep_working)throw new Error('A --keep-working post stays quiet. Retry without --notify.');
             if(input.targetSessionId!==undefined&&input.targetSessionId!==`concierge:${session.id}`)
                 throw new Error('The Inbox destination changed; nothing was posted.');
             const namedTopic=!publication&&input.thread.startsWith('topic:')?input.thread:null;
@@ -1414,12 +1415,6 @@ export class SessionCommunicationCoordinator {
             const topicId=namedTopic??topicOfRoot(rootInputId);
             if(input.topic&&input.topic!==topicId)
                 throw new Error(`That destination does not belong to thread ${input.topic}. Nothing was posted.`);
-            if(input.notify&&(input.keep_working||input.promise_request||topicId&&(
-                postNeedsSettledReply(session.id,topicId,sourceInputId,input.thread,getAcceptedSessionInput(sourceInputId)?.request_id??null)
-                ||resolveInboxPostPromise(topicId,sourceInputId,undefined,actor.session).accepted)))
-                throw new Error('Posts about work in progress never ring. Post without --notify or use --notify on the settled final reply.');
-            const awaitingRouting=input.notify&&router&&getAcceptedSessionInput(sourceInputId)?.origin==='human'
-                &&inboxThreadRoot(session.id,sourceInputId)===rootInputId;
             if(router){
                 const opening=getAcceptedSessionInput(sourceInputId);
                 if(opening?.origin==='service'&&JSON.parse(opening.payload_json).alreadyPostedInThread===true)
@@ -1442,9 +1437,8 @@ export class SessionCommunicationCoordinator {
                 {kind:'agent',sessionId:`concierge:${own.id}`,inputId:sourceInputId,runId:nativeRunId(actor.turn)},router?actor.turn:null);
             recordSessionEvent({eventId:messageId,sessionId:session.id,inputId:rootInputId,...(router?{turnId:actor.turn}:{}),kind:'post',
                 payload:{text,...(!namedTopic?{replyToMessage:{kind:'message',sessionId:`concierge:${session.id}`,messageId:input.thread}}:{}),
-                    postedBy:saved.input.id,...(router?{}:{postedBySession:`concierge:${own.id}`}),postSource:{inputId:sourceInputId,runId:nativeRunId(actor.turn)},
-                    ...(awaitingRouting?{explicitOutcomeNotification:true}:{}),...(attachments.length?{attachments}:{})}});
-            if(input.notify&&!awaitingRouting)notifyAgentPost(session.id,rootInputId,messageId,text,true,nativeRunId(actor.turn));
+                    postedBy:saved.input.id,...(router?{}:{postedBySession:`concierge:${own.id}`}),postSource:{inputId:sourceInputId,runId:nativeRunId(actor.turn)},...(attachments.length?{attachments}:{})}});
+            if(input.notify)notifyAgentPost(session.id,rootInputId,messageId,text,true,nativeRunId(actor.turn));
             // Post and release: a deliberate reply ends the router's declared work on the
             // inputs it covers, unless it said it keeps working.
             if(!input.keep_working&&router)releaseFocusForPost(session,rootInputId,topicId);
@@ -3123,7 +3117,7 @@ export class SessionCommunicationCoordinator {
             respondingTitle:responder?sessionMetadata(responder).title??null:null,text:String(declared.replyBody??declared.text??''),todoId:typeof declared.todoId==='string'?declared.todoId:null,
             attachments:Array.isArray(declared.attachments)?declared.attachments as string[]:[],
             stalled:event.kind==='overdue'||!!declared.stalled||(!declared.source&&declared.outcome!=='answered'),final:event.kind==='final',
-            answersQuestion:declared.answersQuestion===true,promptStatus:declared.promptStatus===true,workDisposition:declared.workDisposition??null,closingLine:declared.closingLine??null,
+            answersQuestion:declared.answersQuestion===true,workDisposition:declared.workDisposition??null,closingLine:declared.closingLine??null,
             answerGroup:declared.answerGroup??null,summary:typeof declared.summary==='string'?declared.summary:null,
             answerSource:declared.source?.input_id&&declared.source?.run_id
                 ?{inputId:declared.source.input_id,runId:declared.source.run_id}:null,
@@ -3352,7 +3346,6 @@ export class SessionCommunicationCoordinator {
         text: string;
         final: boolean;
         answers_question?: boolean;
-        prompt_status?: boolean;
         workDisposition?: WorkDisposition;
         openChatGptIds?:string[];
         evidence?:unknown[];
@@ -3424,7 +3417,7 @@ export class SessionCommunicationCoordinator {
             if(!this.followerRequest(input.request_id))
                 throw new Error('--silent closes only a request from a thread you follow (it carries his message to a follower). Nobody waits on a follower request, so it may close without a word; this request is not one, so close it with an ordinary final reply.');
             if(!input.final||toInbox||input.hand_back!==undefined||input.mine!==undefined||input.notify||input.workDisposition!==undefined
-              ||input.answers_question||input.prompt_status||input.also_main_thread||input.attachments?.length||input.files?.length)
+              ||input.answers_question||input.also_main_thread||input.attachments?.length||input.files?.length)
                 throw new Error('--silent is a final reply on its own with --summary: no --partial, --work-disposition, --to-inbox, --hand-back, --mine, --notify or files.');
             if(input.text.trim())throw new Error('--silent posts nothing in the thread; put the one line in --summary, or answer first with --partial --answers-question.');
             if(!input.summary?.trim())throw new Error('--silent needs --summary "<one line: what you answered, or why it is not about your work>".');
@@ -3435,7 +3428,7 @@ export class SessionCommunicationCoordinator {
                 throw new Error('--to-inbox is a final reply on its own: no --partial, --work-disposition, --hand-back or --mine.');
             if(!saysSomething(input.text))throw new Error('--to-inbox needs one line after -- saying what the message is about and why it is not your work.');
             input={...input,workDisposition:'completed',hand_back:TO_INBOX,summary:input.summary??'Passed to the Inbox: not about this thread\'s work'};
-        } else if(!silent&&forwardedThread&&(input.final||!input.notify&&(input.answers_question||input.prompt_status))&&!saysSomething(input.mine??'')
+        } else if(!silent&&forwardedThread&&(input.final||!input.notify&&input.answers_question)&&!saysSomething(input.mine??'')
             // A failure or a question to him is not an answer claimed as this session's own.
             &&!(input.final&&(input.workDisposition==='failed'||input.workDisposition==='needs_decision'))
             &&!this.answeredBefore(input.request_id)){
@@ -3496,13 +3489,11 @@ export class SessionCommunicationCoordinator {
             dropAnswerMark('--answers-question was ignored: a final reply already answers the request. Your reply was recorded.');
         else if(input.answers_question&&!input.text.trim())
             dropAnswerMark('--answers-question was ignored because the reply has no words. It was recorded as ordinary progress.');
-        // Keep the accepted form of old replies for exact retries. No new partial can notify.
+        // Preserve the stored form of old actions for exact retries. No new partial can notify.
         // A final answer can request delivery independently of its verification evidence.
         // An informational final is complete without a work disposition; work finals are
         // checked for a valid disposition at admission below.
-        const notifiedPartial=!input.final&&input.notify===true;
-        if(input.prompt_status&&!notifiedPartial&&(input.final||input.answers_question||input.workDisposition||input.only_he_can||!input.text.trim()))
-            throw new Error('--status needs a partial reply with words and cannot be combined with --answers-question or a disposition.');
+        const notifiedPartial=input.final===false&&input.notify===true;
         const completedFinal=input.final&&(input.workDisposition==='completed'||input.workDisposition===undefined);
         if(input.notify&&!((!input.final&&input.answers_question&&input.text.trim())||completedFinal)){
             input={...input,notify:false};
@@ -3550,8 +3541,6 @@ export class SessionCommunicationCoordinator {
             input={...input,reply_body:input.text,text:completionWithCheck({text:input.text,checked:input.checked,notChecked:input.not_checked,nothingChanged:input.nothing_changed,allDone:input.all_done})};
         if(input.final&&['failed','needs_decision'].includes(input.workDisposition??'')&&input.openChatGptIds?.length)
             input={...input,text:`${input.text}\n\nChatGPT answers still owed: ${input.openChatGptIds.join(', ')}. The exact questions remain open for recovery; this report does not close them.`};
-        if(outsideRequest&&input.prompt_status&&!notifiedPartial)
-            throw new Error('--status requires a reply that posts into an Inbox thread.');
         if(outsideRequest)
             return this.externalReply(input,notifiedPartial,diagnostic)!;
         const attached = !!(input.attachments?.length || files(input.files).length);
@@ -3572,10 +3561,11 @@ export class SessionCommunicationCoordinator {
             const attachments=attached?this.retainAttachments(peer.inputId,input.action_id,'reply-file',input):[];
             return noted(this.dependencies.peers.reply(peer, {...(silent?{silent:true}:{}),action_id:input.action_id,request_id:input.request_id,text:input.text,replyBody:input.reply_body,answerGroup:input.answer_group,
                 closingLine:input.final&&input.workDisposition?(toInbox?TO_INBOX_CLOSING:finalClosingLine(input.workDisposition,{checked:input.checked,notChecked:input.not_checked,nothingChanged:input.nothing_changed})):undefined,
-                final:input.final,answersQuestion:input.answers_question,promptStatus:input.prompt_status,waitingOnWatch:input.waiting_on_watch,workDisposition:input.workDisposition,openChatGptIds:input.openChatGptIds,evidence:input.evidence,...(todoId?{todoId}:{}),...(attachments.length?{attachments}:{}),...(input.hand_back?{handBack:input.hand_back}:{}),...(quiet?{quiet}:{}),...(input.notify?{notify:true}:{}),...(input.also_main_thread?{alsoMainThread:true}:{})},diagnostic));
+                final:input.final,answersQuestion:input.answers_question,waitingOnWatch:input.waiting_on_watch,workDisposition:input.workDisposition,openChatGptIds:input.openChatGptIds,evidence:input.evidence,...(todoId?{todoId}:{}),...(attachments.length?{attachments}:{}),...(input.hand_back?{handBack:input.hand_back}:{}),...(quiet?{quiet}:{}),...(input.notify?{notify:true}:{}),...(input.also_main_thread?{alsoMainThread:true}:{})},diagnostic));
         }
-        // The answer mark applies only to a bound thread. A refused notify flag is handled
-        // separately so exact historical retry identity can still be checked below.
+        // Any request whose replies post into an Inbox thread can carry the answer to his question
+        // there: a forwarded reply of his, and equally work the router sent for a question it
+        // recorded in that thread. Elsewhere there is no thread to answer in.
         if(input.answers_question){
             const candidate=db.query('SELECT * FROM session_communication_requests WHERE request_id=?').get(input.request_id) as RequestRow|null;
             if(candidate&&!JSON.parse(candidate.payload_json).promptAnswer&&!this.answerThread(candidate))
@@ -3597,7 +3587,6 @@ export class SessionCommunicationCoordinator {
                 const attachments = retained && [...(input.attachments ?? []), ...retained];
                 if (prior.request_id !== input.request_id || payload.text !== input.text || payload.final !== input.final
                     || payload.workDisposition !== input.workDisposition || payload.answersQuestion !== (input.answers_question || undefined)
-                    || payload.promptStatus !== (input.prompt_status || undefined)
                     || payload.replyBody !== input.reply_body || payload.summary !== input.summary
                     || payload.quiet !== (quiet||undefined) || payload.handBack !== input.hand_back
                     || payload.before !== input.before
@@ -3641,8 +3630,6 @@ export class SessionCommunicationCoordinator {
         if (typeof input.final !== 'boolean')
             throw new Error('Specify whether this is a final answer.');
         const requestPayload=JSON.parse(request.payload_json);
-        if(input.prompt_status&&!this.answerThread(request))
-            throw new Error('--status requires a reply that posts into an Inbox thread.');
         if(input.notify){
             const root=inboxRequestRoot(db,request.request_id,request.thread_root_input_id);
             const inbox=this.threadInbox(request);
@@ -3692,7 +3679,6 @@ export class SessionCommunicationCoordinator {
             ...(input.also_main_thread?{alsoMainThread:true}:{}),
             ...(silent?{silent:true}:{}),
             ...(input.answers_question?{answersQuestion:true}:{}),
-            ...(input.prompt_status?{promptStatus:true}:{}),
             ...(input.waiting_on_watch?{waitingOnWatch:input.waiting_on_watch}:{}),
             ...(todoId?{todoId}:{}),
             ...(attachments.length?{attachments}:{}),
@@ -3726,12 +3712,10 @@ export class SessionCommunicationCoordinator {
                     .run(outcome,'settled',JSON.stringify({...payload,event_id:eventId}),request.request_id);
             }
             const id = this.event(request, input.final ? 'final' : 'progress', payload, key, eventId);
-            if(requestPayload.promptAnswer&&(input.final||input.answers_question||input.prompt_status&&
-                db.query("SELECT 1 FROM session_owner_events WHERE event_id=? AND kind='post' AND json_extract(payload_json,'$.promptStatus')=1").get(`post:forward:${id}`))) {
+            if(requestPayload.promptAnswer&&(input.final||input.answers_question)) {
                 this.healthyRechecks.delete(request.request_id);
-                const {created_at_ms}=db.query('SELECT created_at_ms FROM session_communication_events WHERE event_id=?').get(id) as {created_at_ms:number};
-                db.query('UPDATE session_communication_requests SET prompt_answered_at_ms=?,due_at_ms=?,overdue_at_ms=NULL WHERE request_id=? AND prompt_answered_at_ms IS NULL')
-                    .run(created_at_ms,created_at_ms+STILL_WAITING_AFTER_MS,request.request_id);
+                db.query('UPDATE session_communication_requests SET prompt_answered_at_ms=?,due_at_ms=? WHERE request_id=? AND prompt_answered_at_ms IS NULL')
+                    .run(this.now(),this.now()+STILL_WAITING_AFTER_MS,request.request_id);
             }
             if(actor.inputId) {
                 const operation=retainSessionInput({sessionId:actor.session,scope:`communication:${actor.inputId}`,actionId:input.action_id,kind:'reply',origin:'agent',
@@ -4403,7 +4387,7 @@ export class SessionCommunicationCoordinator {
                         // makes a restart or reconciliation harmless.
                         this.dependencies.owner!.admit({sessionId:current.target_session_id,inputId:`question-reminder:${current.request_id}`,
                             origin:'service',threadReplyNotRequired:true,sourceInputId:current.source_input_id!,sourceRunId:nativeRunId(current.source_turn_id),requestId:current.request_id,
-                            text:`${asker} is still waiting for an answer to the question in request ${current.request_id}. Answer in the Inbox thread now with sessions reply ${current.request_id} --partial --answers-question --mine "<what of your work it is about>" if the answer is already checked. If research or building is still underway, use --partial --status with the same --mine and say what you are doing and roughly how long you expect. Leave findings for the final. If it is not your work, use --to-inbox -- "<why>".`});
+                            text:`${asker} is still waiting for an answer to the question in request ${current.request_id}. Answer in the Inbox thread now with sessions reply ${current.request_id} --partial --answers-question --mine "<what of your work it is about>" (or, when it is not your work, pass it on with --to-inbox -- "<why>"), even if the rest of the work continues. A progress-only reply does not answer it.`});
                         db.query('UPDATE session_communication_requests SET prompt_reminded_at_ms=?,due_at_ms=? WHERE request_id=?')
                             .run(now,current.created_at_ms+PROMPT_ANSWER_OVERDUE_MS,current.request_id);
                     } else {
