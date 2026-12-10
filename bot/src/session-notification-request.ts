@@ -28,6 +28,11 @@ export function notificationRequest(text:string):'result'|'scheduled'|null {
   for(const match of words.matchAll(explicit)){
     if(!excludedMention(words,match.index!))return 'result';
   }
+  // Asking to be handed the answer or the options is the same command as "notify me":
+  // "when I say give me the options, I mean notify me, because without a notification
+  // I won't see it" (Tejas, 2026-12-10). "Let me know how it works" stays an ordinary question.
+  const answerAsk=/\b(?:tell|give|send|bring) me (?:the|your|some|all the|a few|my) (?:answer|answers|options|choices|recommendation|recommendations|verdict)\b|\b(?:tell|give) me (?:the )?options\b|\blet me know(?=\s*(?:[.!]|$))/gim;
+  for(const match of words.matchAll(answerAsk))if(!excludedMention(words,match.index!))return 'result';
   for(const bare of words.matchAll(/\bnotify(?=[.!?\s]*$)/gi))
     if(!excludedMention(words,bare.index!))return 'result';
   return null;
