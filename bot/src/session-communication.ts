@@ -3544,25 +3544,31 @@ export class SessionCommunicationCoordinator {
         if(outsideRequest)
             return this.externalReply(input,notifiedPartial,diagnostic)!;
         const attached = !!(input.attachments?.length || files(input.files).length);
-        if (this.dependencies.peers && !this.local(input.request_id) && this.dependencies.peers.hasDelivery(input.request_id)) {
+        const peers=this.dependencies.peers;
+        if (peers && !this.local(input.request_id) && peers.hasDelivery(input.request_id)) {
             const reply={...(silent?{silent:true}:{}),action_id:input.action_id,request_id:input.request_id,text:input.text,replyBody:input.reply_body,answerGroup:input.answer_group,
                 closingLine:input.final&&input.workDisposition?(toInbox?TO_INBOX_CLOSING:finalClosingLine(input.workDisposition,{checked:input.checked,notChecked:input.not_checked,nothingChanged:input.nothing_changed})):undefined,
                 final:input.final,answersQuestion:input.answers_question,waitingOnWatch:input.waiting_on_watch,workDisposition:input.workDisposition,openChatGptIds:input.openChatGptIds,evidence:input.evidence,...(input.hand_back?{handBack:input.hand_back}:{}),...(quiet?{quiet}:{}),...(input.notify||notifiedPartial?{notify:true}:{}),...(input.also_main_thread?{alsoMainThread:true}:{})};
-            // A lost response can be retried after the run ends, with the original reply and files.
-            const retry=this.dependencies.peers.retryReply(input.source,reply,()=>{
-                const retained=this.retainedFileCustody(input.source.input_id!,input.action_id,"reply-file",files(input.files));
+            const retryFor=(inputId:string,runId?:string)=>peers.retryReply({input_id:inputId,run_id:runId},reply,()=>{
+                const retained=this.retainedFileCustody(inputId,input.action_id,"reply-file",files(input.files));
                 return retained&&[...(input.attachments??[]),...retained];
             });
+            // A lost response can be retried after the run ends, with the original reply and files.
+            const nativeSource=input.source.input_id;
+            const retry=nativeSource?retryFor(nativeSource,input.source.run_id):null;
             if(retry)return noted(retry);
             const actor=this.fenced(this.actor(input.source));
             action(input.action_id);
             const peer=this.peerActor(actor);
-            if(notifiedPartial)this.dependencies.peers.refuseNotifiedPartial(peer,input.request_id,input.action_id);
+            // Older source addresses only resolve to an accepted input during actor admission.
+            const resolvedRetry=nativeSource?null:retryFor(peer.inputId,nativeRunId(peer.turn));
+            if(resolvedRetry)return noted(resolvedRetry);
+            if(notifiedPartial)peers.refuseNotifiedPartial(peer,input.request_id,input.action_id);
             message(input.text,attached||!!(input.final&&!input.reply_body?.trim()));
             if(typeof input.final!=="boolean")throw new Error("Specify whether this is a final answer.");
             if(input.evidence!==undefined&&!Array.isArray(input.evidence))throw new Error("Evidence must be exact references.");
             const attachments=attached?this.retainAttachments(peer.inputId,input.action_id,"reply-file",input):[];
-            return noted(this.dependencies.peers.reply(peer,{...reply,attachments},diagnostic));
+            return noted(peers.reply(peer,{...reply,attachments},diagnostic));
         }
         // Any request whose replies post into an Inbox thread can carry the answer to his question
         // there: a forwarded reply of his, and equally work the router sent for a question it
