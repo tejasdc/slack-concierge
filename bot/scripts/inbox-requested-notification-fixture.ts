@@ -55,7 +55,7 @@ try{
  const progress={source:worker.source,action_id:"progress",request_id:request.request_id,text:"Still investigating.",final:false};
  const progressCount=()=>db.query("SELECT count(*) AS count FROM session_communication_events WHERE request_id=? AND kind='progress'").get(request.request_id).count;
  const beforeProgress=progressCount();
- assert.throws(()=>communication.reply({...progress,notify:true}),/Progress-only --partial --notify was refused/);
+ assert.throws(()=>communication.reply({...progress,notify:true}),/Partial replies never ring|Progress-only --partial --notify was refused/);
  assert.equal(progressCount(),beforeProgress,"Refusal leaves no progress event");
  communication.reply(progress);
  // Older releases normalized the notified partial to this same quiet event before retaining it.
@@ -70,20 +70,32 @@ try{
  const followup=capture('Notify me once recovery is explained.');place(followup);
  // A second exact question in the same run is a new arm, not a duplicate of its first answer.
  const second=await communication.ask({source:router.source,action_id:'dispatch-second',address:target.session.address,thread:followup,summary:'Explain recovery',text:'Explain recovery.',requestedEffect:'work'});await communication.idle();
- communication.reply({source:worker.source,action_id:'explicit-answer',request_id:second.request_id,text:'The retained input will recover through its existing request.',final:false,answers_question:true,notify:true});await communication.idle();
- assert.equal(rings().length,1);assert.equal(hasPendingThreadNotification(inboxId,root),true);
- assert.equal(rings()[0].notificationInputId,undefined,'An explicit prompt notice does not spend the human promise');
+ const secondPrompt={source:worker.source,action_id:'explicit-answer',request_id:second.request_id,text:'The retained input will recover through its existing request.',final:false,answers_question:true};
+ assert.throws(()=>communication.reply({...secondPrompt,notify:true}),/Partial replies never ring/);
+ const refusal=communication.inspect(second.request_id).replyRefusals.at(-1);
+ assert.equal(refusal.actionId,secondPrompt.action_id);
+ assert.match(refusal.reason,/settled final/);
+ assert.equal(communication.inspect(second.request_id).events.filter(event=>event.kind==='progress').length,0);
+ assert.equal(rings().length,0);assert.equal(hasPendingThreadNotification(inboxId,root),true);
+ communication.reply(secondPrompt);await communication.idle();
  finishRouting(followup);
  const completed={source:worker.source,action_id:'close',request_id:request.request_id,text:'The repair is complete and verification passed.',final:true,workDisposition:'completed' as const,summary:'The repair is complete',all_done:true,checked:'Disposable owner entrance exercised.',notify:true};
  communication.reply(completed);await communication.idle();
- assert.equal(rings().length,2,'The final and explicit notice coalesce on the exact final post');
- assert.equal(rings()[1].question,completed.text);
- assert.equal(rings()[1].notificationInputId,root);
+ assert.equal(rings().length,1,'The final and explicit notice coalesce on the exact final post');
+ assert.equal(rings()[0].question,completed.text);
+ assert.equal(rings()[0].notificationInputId,root);
  communication.reply(completed);await communication.idle();
- assert.equal(rings().length,2,'A retry cannot spend the promise again');
+ assert.equal(rings().length,1,'A retry cannot spend the promise again');
  communication.reply({source:worker.source,action_id:'close-second',request_id:second.request_id,text:'',final:true,workDisposition:'completed',summary:'Recovery explained',all_done:true,checked:'Disposable recovery exercised.'});await communication.idle();
- assert.equal(rings().length,2,'A bodyless final carrying an already notified prompt does not send it twice');
- assert.equal(db.query('SELECT consumed_by_message_id FROM inbox_thread_notifications WHERE input_id=?').get(followup).consumed_by_message_id,rings()[0].postId);
+ assert.equal(rings().length,2,'A bodyless final carries the exact previously silent prompt answer');
+ assert.equal(rings()[1].question,secondPrompt.text);
+ assert.equal(db.query('SELECT consumed_by_message_id FROM inbox_thread_notifications WHERE input_id=?').get(followup).consumed_by_message_id,rings()[1].postId);
+ const {postAgentAnswer}=await import('../src/session-topics');
+ const staleReply=communication.inspect(request.request_id).events.find(event=>event.payload.answersQuestion)!;
+ assert.ok(!rings().some(ring=>ring.postId===`post:forward:${staleReply.event_id}`));
+ postAgentAnswer({inboxSessionId:inboxId,eventId:staleReply.event_id,requestId:request.request_id,root,inboxInputId:root,
+   respondingSessionId:`concierge:${worker.actor.sessionId}`,text:staleReply.payload.text,attachments:[],stalled:false,final:false,answersQuestion:true,notify:true,workDisposition:null});
+ assert.equal(rings().length,2,'An obsolete notified prompt refiling stays silent even after final settlement');
  const unrelated=capture('Notify me about the other answer.');place(unrelated);
  const quiet=capture('Notify me when the send is confirmed.');place(quiet);
  const quietRequest=await communication.ask({source:router.source,action_id:'dispatch-quiet',address:target.session.address,thread:quiet,summary:'Check the send',text:'Check the send.',requestedEffect:'work'});await communication.idle();
@@ -119,7 +131,8 @@ try{
  const child=await communication.ask({source:parentRun.source,action_id:"delegate-notice-work",address:childTarget.session.address,summary:"Check a delegated notice",text:"Post and notify in the marked test thread.",requestedEffect:"work"});
  await communication.idle();const childRun=run();
  assert.equal(childRun.source.input_id,`request:${child.request_id}`);
- const notice={thread:noticeRoot,topic:noticeTopic,text:"Please check the test now. I will reply here.",keep_working:true,notify:true};
+ const notice={thread:noticeRoot,topic:noticeTopic,text:"Please check the test now. I will reply here.",keep_working:true};
+ assert.throws(()=>communication.post({...notice,source:parentRun.source,action_id:'keep-working-notice',notify:true}),/keep-working post stays quiet/);
  const parentPost=communication.post({...notice,source:parentRun.source,action_id:"parent-notice",promise_request:parent.request_id});
  assert.equal(parentPost.duplicate,false,"An exact linked dispatch ID is a valid promise reference");
  let usableRequest="";
@@ -133,7 +146,7 @@ try{
  assert.equal(childPost.duplicate,false,"A worker can post through its parent’s linked work");
  assert.equal(communication.post({...notice,source:childRun.source,action_id:"child-notice"}).duplicate,true);
  const directRings=rings().slice(6);
- assert.deepEqual(directRings.map(ring=>ring.postId),[parentPost.post.messageId,childPost.post.messageId]);
+ assert.deepEqual(directRings,[]);
  assert.throws(()=>communication.post({...notice,source:worker.source,action_id:"foreign-promise",promise_request:parent.request_id}),error=>/without a matching open Inbox request/.test(String(error))&&!String(error).includes(usableRequest));
  assert.equal(communication.inspect(parent.request_id).outcome,null);
  assert.equal(communication.inspect(child.request_id).outcome,null);
@@ -404,14 +417,22 @@ try{
  const peerId=randomUUID(),remoteSession='concierge:92';
  db.query(`INSERT INTO session_peer_requests(request_id,peer,source_session_id,source_turn_id,source_input_id,thread_root_input_id,
    action_id,payload_json,payload_hash,remote_session_id,remote_address,remote_operation_id,status,due_at_ms,created_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-   .run(peerId,'mac',inboxId,router.actor.turnId,peerRoot,peerRoot,'peer-check',JSON.stringify({requestedEffect:'work'}),peerId,
+   .run(peerId,'mac',inboxId,router.actor.turnId,peerRoot,peerRoot,'peer-check',JSON.stringify({requestedEffect:'work',promptAnswer:true}),peerId,
      remoteSession,remoteSession,`request:${peerId}`,'admitted',Date.now()+60_000,Date.now());
  link('peer-carried-result',peerRequest.requestId,peerId);
  finishRouting(peerRoot);
  const beforePeer=rings().length;
  const responder={peer:'mac',sessionId:remoteSession,inputId:'fixture-remote-input',runId:'fixture-remote-run'};
  const peerPrompt={eventId:'fixture-peer-prompt',kind:'progress',text:'The retained Mac result is seven.',answersQuestion:true,responder};
+ const peerTimer=()=>db.query('SELECT prompt_answered_at_ms FROM session_peer_requests WHERE request_id=?').get(peerId).prompt_answered_at_ms;
+ const peerRefused=peers.receiveReply(peerId,{...peerPrompt,eventId:'fixture-peer-refused',notify:true});
+ assert.equal(peerRefused.recorded,'refused');
+ assert.match(peerRefused.reason??'',/Partial replies never ring/);
+ assert.equal(db.query("SELECT 1 FROM session_owner_events WHERE kind='reply_refused' AND json_extract(payload_json,'$.actionId')='fixture-peer-refused'").get()!==null,true);
+ assert.equal(peerTimer(),null);
+ assert.equal(rings().length,beforePeer);
  assert.equal(peers.receiveReply(peerId,peerPrompt).recorded,'recorded');
+ assert.ok(peerTimer(),'The quiet answer keeps its existing prompt timing credit');
  assert.equal(peers.receiveReply(peerId,{...peerPrompt,eventId:'fixture-peer-progress',text:'I am adding details.',answersQuestion:false}).recorded,'recorded');
  const peerClosingLine='Completed · Checked on the real system: The Mac result was verified.';
  const peerFinal={eventId:'fixture-peer-final',kind:'final',text:peerClosingLine,replyBody:'',workDisposition:'completed',
@@ -468,10 +489,10 @@ try{
      'SELECT consumed_by_message_id FROM inbox_thread_notifications WHERE input_id=?').get(ring.notificationInputId).consumed_by_message_id}:{})});
  const failureEvents=db.query("SELECT event_id,kind FROM session_communication_events WHERE request_id=? AND kind IN ('progress','final') ORDER BY rowid")
    .all(failed.request_id);
- console.log(JSON.stringify({fixture:'inbox-requested-notification',explicitHumanRequest:true,progressQuiet:true,promptAnswerQuiet:true,explicitPartial:true,bodylessFinal:true,quietHonorsArm:true,informationalFinal:true,terminalFailure:true,
+ console.log(JSON.stringify({fixture:'inbox-requested-notification',explicitHumanRequest:true,progressQuiet:true,promptAnswerQuiet:true,explicitPartialRefused:true,bodylessFinal:true,quietHonorsArm:true,informationalFinal:true,terminalFailure:true,
    evidence:{explicitInformational:receipt(results[informationRings]),armedInformational:receipt(results[informationRings+1]),
      explicitUncheckedWork:receipt(results[informationRings+2]),armedQuietWork:receipt(results[2]),armedQuietRouter:receipt(results[5]),
-     completedAfterPrompt:receipt(results[1]),terminalFailure:receipt(results[afterFailedFinal-1]),lastDispatch:receipt(results[afterFailedFinal]),
+     refusedPrompt:refusal,completedAfterPrompt:receipt(results[0]),terminalFailure:receipt(results[afterFailedFinal-1]),lastDispatch:receipt(results[afterFailedFinal]),
      bodylessAfterRollback:receipt(results[beforeCarried]),completedRecovery:receipt(results[beforeRecovery]),
      splitRecovery:receipt(results[beforeSplit]),lateRepeat:receipt(results[beforeEarly]),topicMirror:receipt(results[beforeMirror]),
      reopened:receipt(results[beforeReopen]),legacy:receipt(results[beforeLegacy]),peerAfterRollback:receipt(results[beforePeer]),

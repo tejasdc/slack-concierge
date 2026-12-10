@@ -73,10 +73,15 @@ post --notify` or `sessions reply --notify`. The owner requires a new message
 with words, names that message in the event, and emits
 `requestedNotification:true`. This does not spend the human's pending outcome promise. If both requests
 name the same retained post, the owner records one push intent for that post. On a reply the flag is honored
-for a substantive partial `--answers-question` reply or a completed final with new words.
+for a completed final with new words.
 A final informational reply is complete on receipt. A completed work reply records
-verification status independently of its requested delivery. A new notified progress partial
-is refused, and an ineligible final drops the flag with a receipt notice. Tejas, 2026-11-02, after the think-aloud agent sent 14
+verification status independently of its requested delivery. The owner refuses a new
+`--notify` on any reply declared partial, including a prompt answer, and records the
+refusal on the request. Earlier partial replies stay quiet on replay or refiling.
+Posts explicitly marked `--keep-working` also stay quiet. Agents share what they
+know reliably and what they are still checking while work continues. The finished
+answer and any notice belong to the final. An ineligible final drops the flag with a receipt notice.
+Tejas, 2026-11-02, after the think-aloud agent sent 14
 partial-update alerts in two hours: "Why can't it wait until everything is deployed and
 tested and then let me know?" A bodyless final cannot use it. These commands are available on both local and
 peer sessions. The resulting push uses the answer's own words and the normal
@@ -188,7 +193,7 @@ which owns that repeat.
 
 `bot/scripts/inbox-requested-notification-fixture.ts` exercises a disposable owner ledger:
 explicit human arming, unmarked questions and notes staying unarmed, progress and dispatched
-acknowledgements staying quiet, prompt-answer partials with and without `--notify`, bodyless
+acknowledgements staying quiet, refusal and refiling of notified partials, quiet prompt answers, bodyless
 final closure, same-post coalescing of explicit and outcome notices, linked repeat requests,
 quiet and informational finals, terminal failure versus work still owned for
 recovery, routing that completes after a child, multiple dispatches and

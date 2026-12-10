@@ -11,6 +11,7 @@ import {parseProviderSelector,resolveProviderSelector,chatgptProjectThinking,CHA
 import {humanChoseChatGptEffort,humanChoseProvider,humanChoseThinkingModel} from './model-escalation-custody';
 import {AWAITING_INSPECTION,PROMPT_ANSWER_REMINDER_MS,PROMPT_ANSWER_OVERDUE_MS,REMINDERS_SINCE_MS,STILL_WAITING_AFTER_MS,STILL_WAITING_MINUTES,updateDraining,replyCommand,stalledNotice,strandedStep,tellWorkerCanceled,cancelQueuedWithdrawnRequest,waitingOnDependency,type OwedRequest} from './request-liveness';
 import {PROGRESS_NOTIFICATION_REFUSAL,REQUEST_PROTOCOL_POINTER} from './request-protocol';
+import {recordReplyRefusal,replyRefusals} from './reply-refusals';
 import {OWNER_READ_RESPONSE_MS} from './owner-transport-policy';
 import {awaitingOutside} from './storage-observation';
 import {db,getSessionById,SETTLED_EXECUTION_SQL,SETTLED_TURN_STATUSES} from './state';
@@ -989,6 +990,7 @@ export class SessionPeers {
           ...(remote.originStatusReadFailure.contentLength===undefined?{}:{contentLength:remote.originStatusReadFailure.contentLength})}}:{}),
         ...(remote.originStatusReadRecoveredAt?{statusReadRecoveredAt:remote.originStatusReadRecoveredAt}:{})}:null,
       execution:execution?{turn_id:execution.turnId,run_id:execution.runId,input_kind:execution.steeringStatus?'steering':'turn',input_status:execution.steeringStatus??execution.status,acknowledged_at:execution.acknowledgedAt??null,provider_turn_id:null,peer:row.peer}:null,
+      replyRefusals:replyRefusals(row.source_session_id,row.request_id),
       events:(db.query('SELECT * FROM session_peer_events WHERE request_id=? ORDER BY rowid').all(row.request_id) as PeerEventRow[])
         .map(event=>({event_id:event.event_id,kind:event.kind,status:event.status,error:event.error,created_at_ms:event.created_at_ms,payload:JSON.parse(event.payload_json),routed_request_id:null}))};
   }
@@ -1179,6 +1181,13 @@ export class SessionPeers {
       ||!hasPeerReplyContent({kind:input.kind,text:input.text,fileCount:input.files?.length??0,replyBody:input.replyBody}))
       throw new SessionOwnerError('A reply needs an event ID, kind and either text or a file.');
     const final=input.kind==='final';
+    if(input.notify&&!final){
+      if(db.query('SELECT 1 FROM session_peer_events WHERE event_id=? AND request_id=?').get(input.eventId,requestId))
+        return {recorded:'duplicate'};
+      recordReplyRefusal({sessionId:row.source_session_id,requestId,actionId:input.eventId,inputId:row.source_input_id,
+        runId:input.responder?.runId,reason:PROGRESS_NOTIFICATION_REFUSAL});
+      return {recorded:'refused',reason:PROGRESS_NOTIFICATION_REFUSAL};
+    }
     const disposition:WorkDisposition|undefined=input.workDisposition;
     if(final&&JSON.parse(row.payload_json).answerGuaranteeVersion===1){
       const proof=input.settlementProof;
@@ -1235,7 +1244,6 @@ export class SessionPeers {
     if(!peerReplyDispositionAllowed(input.kind,disposition,requestedEffect))throw new SessionOwnerError('A work disposition requires a final reply to a work request.');
     const result=db.transaction(():{recorded:'recorded'|'duplicate'|'refused';reason?:string}=>{
       if(db.query('SELECT 1 FROM session_peer_events WHERE event_id=?').get(input.eventId))return {recorded:'duplicate'};
-      if(input.notify&&!final&&!input.answersQuestion)throw new SessionOwnerError(PROGRESS_NOTIFICATION_REFUSAL);
       // The owner's own inference from a finished turn is not the recipient's word: a recipient
       // still working past it can answer, and that answer returns to the requester.
       const current=this.currentFinal(requestId);
@@ -2245,6 +2253,7 @@ export class SessionPeers {
     return {request_id:row.request_id,status:row.closed_at_ms?'settled':'delivered',outcome:null,peer:row.peer,role:'recipient',source_session_id:receiveSessionFromPeer(row.origin_session_id,row.peer,this.self),
       target_session_id:status.sessionId,target_address:status.address,target_input_id:row.target_input_id,operation_id:row.target_input_id,routed_request_id:null,target_turn_id:status.execution?.turnId??null,
       due_at_ms:null,overdue_at_ms:null,result:null,execution:status.execution?{turn_id:status.execution.turnId,input_kind:status.execution.steeringStatus?'steering':'turn',input_status:status.execution.steeringStatus??status.execution.status,acknowledged_at:status.execution.acknowledgedAt,provider_turn_id:null}:null,
+      replyRefusals:replyRefusals(row.target_session_id,row.request_id),
       events:status.replies.map(reply=>({event_id:reply.eventId,kind:reply.kind,status:reply.status,error:null,payload:{text:reply.text,final:reply.kind==='final',workDisposition:reply.workDisposition},routed_request_id:null}))};
   }
   /**
@@ -2359,6 +2368,12 @@ export class SessionPeers {
         source:{input_id:actor.inputId,run_id:nativeRunId(actor.turn)},responding_session_id:`concierge:${actor.session}`}),this.now());
     this.wake();
   }
+  refuseNotifiedPartial(actor:PeerActor,requestId:string,actionId:string):never {
+    const row=this.delivery(requestId);
+    if(row.target_session_id!==actor.session)throw new Error('Only the exact recipient session/conversation can reply.');
+    recordReplyRefusal({sessionId:actor.session,requestId,actionId,inputId:actor.inputId,runId:nativeRunId(actor.turn),reason:PROGRESS_NOTIFICATION_REFUSAL});
+    throw new Error(PROGRESS_NOTIFICATION_REFUSAL);
+  }
   reply(actor:PeerActor,input:{silent?:boolean;action_id:string;request_id:string;text:string;replyBody?:string;closingLine?:string;answerGroup?:string;final:boolean;answersQuestion?:boolean;waitingOnWatch?:string;notify?:boolean;alsoMainThread?:boolean;workDisposition?:WorkDisposition;openChatGptIds?:string[];evidence?:unknown[];attachments?:string[];handBack?:string;quiet?:string},diagnostic?:RenewalDiagnostic) {
     if(this.stopped)throw new Error('Session communication is not accepting replies.');
     const row=this.delivery(input.request_id);
@@ -2396,7 +2411,7 @@ export class SessionPeers {
       ...(input.quiet&&input.workDisposition==='completed'?{quiet:input.quiet}:{})};
     const prior=db.query('SELECT * FROM session_peer_replies WHERE action_key=?').get(key) as ReplyRow|null;
     if(prior){if(prior.request_id!==row.request_id||prior.payload_json!==JSON.stringify(payload))throw new Error('Idempotency conflict: reply action has a different payload.');return this.deliveryReceipt(row);}
-    if(input.notify&&!input.final&&!input.answersQuestion)throw new Error(PROGRESS_NOTIFICATION_REFUSAL);
+    if(input.notify&&!input.final)this.refuseNotifiedPartial(actor,row.request_id,input.action_id);
     db.transaction(()=>{
       if(input.final)requireChatGptTaskDisposition({kind:'peer_delivery',id:`${row.peer}:${row.request_id}`},input.workDisposition,input.openChatGptIds??[]);
       if(input.final&&db.query("SELECT 1 FROM session_peer_replies WHERE request_id=? AND kind='final'").get(row.request_id))throw new Error('This request already has a final reply awaiting the peer’s confirmation.');

@@ -121,7 +121,7 @@ wording and Tejas's quoted reasons as dated evidence, not current operating auth
   [native Inbox](docs/contracts/native-inbox.md),
   [filing before stopping](docs/contracts/native-inbox.md#filing-before-stopping),
   and [requested phone delivery](docs/contracts/requested-phone-notifications.md)
-  for explicit delivery when the originating work settles, including informational replies.
+  for quiet partial replies and explicit delivery when work settles.
 
 - The server owner keeps the standing Reader sorting watch armed. Late Reader
   shares retain their source and arrival times in the Inbox byline. See
