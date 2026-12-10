@@ -30,6 +30,9 @@ const results=[...notificationProbes,
  'You asked about the login bug, but notify me when it is fixed.',
  'You should notify me when it is done.', 'You must notify me when it is done.',
  'Please do not forget to notify me when done.', "Don't fail to ping me once done.",
+ "If there's no consensus, give me the options so I can decide.",
+ 'Hey, tell me the answer.', 'Research the two printers and give me your recommendation.',
+ 'Give me the options.', 'Look into why sync broke and let me know.',
 ];
 const mentions=[
  'Did you notify me?', 'Why the fuck did you not notify me?', 'Will you notify me?',
@@ -51,6 +54,8 @@ const mentions=[
  'We change that system to answer me or notify me whenever I ask for an answer.',
  "You don't know that you have to notify me, this system is broken.",
  'If you still need my help, send me a notification.', 'If you need my help then notify me.',
+ 'Why did you not give me the options?', 'Do not tell me the answer yet.',
+ 'He said give me the options.', 'Did you give me the options?',
  'What happened?', 'Let me know how it works.', 'Tell me when is the best time.',
  'Keep this note.\nComplete diagnostics JSON\n{"text":"notify me"}',
 ];

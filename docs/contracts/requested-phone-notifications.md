@@ -8,6 +8,14 @@ text, a negated request, and a routine request for explanation do not arm delive
 "If you still need my help, send me a notification" uses the blocking-question
 notification if help is needed; it does not arm the topic's next result.
 
+Asking to be handed the answer or the options counts the same as "notify me":
+“tell me the answer”, “give me the options”, “give me your recommendation” and a
+sentence-ending “let me know” select `result`. Tejas, 2026-12-10: “when I say give me
+the options, I mean notify me, because without a notification I won't see it”
+[decision: notify-me-is-the-command]. The same exclusions below apply, and like every
+`result` it rings once on the settling reply, never on a partial. “Let me know how it
+works” remains an ordinary question.
+
 An explicit notification instruction qualifies wherever it occurs in the current
 request: “Fix the login bug and notify me when it is done”, a comma in place of “and”,
 “Fix this, and send me a notification when done”, and “Fix it and ping me once done”
