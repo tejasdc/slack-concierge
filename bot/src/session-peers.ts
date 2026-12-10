@@ -1,3 +1,4 @@
+import {isDeepStrictEqual} from "node:util";
 import {contentReaderHeaders} from './lab-content-disclosure';
 import {outsideContentReader} from './content-reader-scope';
 import {createHash,randomUUID} from 'node:crypto';
@@ -275,6 +276,7 @@ export const offlineNote=(peer:string)=>`${peer} is offline — its sessions com
 type PeerEventRow={event_id:string;request_id:string;kind:'progress'|'final'|'overdue';payload_json:string;status:string;error:string|null;accepted_input_id:string|null;created_at_ms:number};
 type DeliveryRow={request_id:string;peer:string;origin_session_id:string;origin_input_id:string;origin_run_id:string;target_session_id:number;target_input_id:string;requested_effect:string;origin_provenance_json:string|null;notified_fingerprint:string|null;closed_at_ms:number|null;reminded_at_ms:number|null;reminded_via:string|null;prompt_reminded_at_ms:number|null;stalled_at_ms:number|null;stalled_reason:string|null;created_at_ms:number};
 type ReplyRow={event_id:string;request_id:string;action_key:string|null;kind:'progress'|'final';payload_json:string;status:string;error:string|null;created_at_ms:number};
+type PeerReply={silent?:boolean;action_id:string;request_id:string;text:string;replyBody?:string;closingLine?:string;answerGroup?:string;final:boolean;answersQuestion?:boolean;waitingOnWatch?:string;notify?:boolean;alsoMainThread?:boolean;workDisposition?:WorkDisposition;openChatGptIds?:string[];evidence?:unknown[];attachments?:string[];handBack?:string;quiet?:string};
 export type PeerActor={session:number;turn:number;inputId:string};
 type ContextPeerActor={session:number;turn:null;inputId:string};
 const WORK_DISPOSITIONS=['completed','failed','needs_decision'] as const;
@@ -2374,7 +2376,38 @@ export class SessionPeers {
     recordReplyRefusal({sessionId:actor.session,requestId,actionId,inputId:actor.inputId,runId:nativeRunId(actor.turn),reason:PROGRESS_NOTIFICATION_REFUSAL});
     throw new Error(PROGRESS_NOTIFICATION_REFUSAL);
   }
-  reply(actor:PeerActor,input:{silent?:boolean;action_id:string;request_id:string;text:string;replyBody?:string;closingLine?:string;answerGroup?:string;final:boolean;answersQuestion?:boolean;waitingOnWatch?:string;notify?:boolean;alsoMainThread?:boolean;workDisposition?:WorkDisposition;openChatGptIds?:string[];evidence?:unknown[];attachments?:string[];handBack?:string;quiet?:string},diagnostic?:RenewalDiagnostic) {
+  private replyPayload(input:PeerReply,source:{input_id?:string;run_id?:string},session:number) {
+    return {text:input.text,final:input.final,source:{input_id:source.input_id,run_id:source.run_id},responding_session_id:`concierge:${session}`,
+      ...(input.replyBody!==undefined?{replyBody:input.replyBody}:{}),...(input.closingLine?{closingLine:input.closingLine}:{}),...(input.answerGroup?{answerGroup:input.answerGroup}:{}),
+      ...(input.answersQuestion?{answersQuestion:true}:{}),...(input.waitingOnWatch?{waitingOnWatch:input.waitingOnWatch}:{}),...(input.notify?{notify:true}:{}),...(input.alsoMainThread?{alsoMainThread:true}:{}),
+      // Custody on this instance; the forward reads these exact bytes for the origin.
+      ...(input.attachments?.length?{attachments:input.attachments}:{}),
+      ...(input.workDisposition?{workDisposition:input.workDisposition}:{}),...(input.evidence?{evidence:input.evidence}:{}),
+      // A hand-back is the router's to act on, so the origin keeps it on the router's road.
+      ...(input.handBack?{handBack:input.handBack}:{}),
+      // Why he need not read this completed answer; the origin files it for nobody.
+      ...(input.quiet&&input.workDisposition==='completed'?{quiet:input.quiet}:{})};
+  }
+  retryReply(source:{input_id?:string;run_id?:string},input:PeerReply,retainedAttachments:()=>string[]|null) {
+    if(!source.input_id)return null;
+    const key=JSON.stringify(["input",source.input_id,input.action_id]);
+    const prior=db.query("SELECT * FROM session_peer_replies WHERE action_key=?").get(key) as ReplyRow|null;
+    if(!prior)return null;
+    const accepted=getAcceptedSessionInput(source.input_id);
+    const row=this.delivery(input.request_id);
+    // Compare the submitted reply, independent of evidence the owner recorded at admission.
+    const {settlementProof,completionTurnId,renewalDiagnostic,...stored}=JSON.parse(prior.payload_json);
+    const attachments=retainedAttachments();
+    if(prior.request_id===row.request_id&&source.run_id&&accepted&&attachments
+        &&isDeepStrictEqual(stored,this.replyPayload({...input,attachments},source,accepted.session_id)))
+      return this.deliveryReceipt(row);
+    if(input.notify&&!input.final&&accepted?.session_id===row.target_session_id&&source.run_id
+        &&stored.source?.input_id===source.input_id&&stored.source?.run_id===source.run_id&&stored.responding_session_id===`concierge:${accepted.session_id}`)
+      recordReplyRefusal({sessionId:accepted.session_id,requestId:row.request_id,actionId:input.action_id,
+        inputId:source.input_id,runId:source.run_id,reason:PROGRESS_NOTIFICATION_REFUSAL});
+    throw new SessionOwnerError("Idempotency conflict: reply action has a different request, payload or source.",409);
+  }
+  reply(actor:PeerActor,input:PeerReply,diagnostic?:RenewalDiagnostic) {
     if(this.stopped)throw new Error('Session communication is not accepting replies.');
     const row=this.delivery(input.request_id);
     if(row.target_session_id!==actor.session)throw new Error('Only the exact recipient session/conversation can reply.');
@@ -2395,22 +2428,12 @@ export class SessionPeers {
     const key=JSON.stringify(['input',actor.inputId,input.action_id]);
     const version=JSON.parse(row.origin_provenance_json??'{}').answerGuaranteeVersion;
     const openIds=openChatGptObligations({kind:'peer_delivery',id:`${row.peer}:${row.request_id}`}).map(obligation=>obligation.obligation_id);
-    const payload={text:input.text,final:input.final,source:{input_id:actor.inputId,run_id:nativeRunId(actor.turn)},responding_session_id:`concierge:${actor.session}`,
+    const payload={...this.replyPayload(input,{input_id:actor.inputId,run_id:nativeRunId(actor.turn)},actor.session),
       ...(input.final&&version===1?{settlementProof:{version:1,requestId:row.request_id,recipientPeer:this.self,
         targetSessionId:`concierge:${row.target_session_id}`,unresolvedObligations:openIds.length,
         ...(openIds.length?{openObligationIds:openIds}:{})}}:{}),
-      ...(input.replyBody!==undefined?{replyBody:input.replyBody}:{}),...(input.closingLine?{closingLine:input.closingLine}:{}),...(input.answerGroup?{answerGroup:input.answerGroup}:{}),
-      ...(input.answersQuestion?{answersQuestion:true}:{}),...(input.waitingOnWatch?{waitingOnWatch:input.waitingOnWatch}:{}),...(input.notify?{notify:true}:{}),...(input.alsoMainThread?{alsoMainThread:true}:{}),
-      // Custody on this instance; the forward reads these exact bytes for the origin.
-      ...(input.attachments?.length?{attachments:input.attachments}:{}),
-      ...(input.workDisposition?{workDisposition:input.workDisposition,completionTurnId:actor.turn}:{}),...(input.evidence?{evidence:input.evidence}:{}),
-      ...(diagnostic?{renewalDiagnostic:diagnostic}:{}),
-      // A hand-back is the router's to act on, so the origin keeps it on the router's road.
-      ...(input.handBack?{handBack:input.handBack}:{}),
-      // Why he need not read this completed answer; the origin files it for nobody.
-      ...(input.quiet&&input.workDisposition==='completed'?{quiet:input.quiet}:{})};
-    const prior=db.query('SELECT * FROM session_peer_replies WHERE action_key=?').get(key) as ReplyRow|null;
-    if(prior){if(prior.request_id!==row.request_id||prior.payload_json!==JSON.stringify(payload))throw new Error('Idempotency conflict: reply action has a different payload.');return this.deliveryReceipt(row);}
+      ...(input.workDisposition?{completionTurnId:actor.turn}:{}),
+      ...(diagnostic?{renewalDiagnostic:diagnostic}:{})};
     if(input.notify&&!input.final)this.refuseNotifiedPartial(actor,row.request_id,input.action_id);
     db.transaction(()=>{
       if(input.final)requireChatGptTaskDisposition({kind:'peer_delivery',id:`${row.peer}:${row.request_id}`},input.workDisposition,input.openChatGptIds??[]);

@@ -113,14 +113,45 @@ try{
  assert.equal((db.query('SELECT count(*) AS n FROM session_inputs WHERE id=?').get(`question-reminder:${peerId}`) as any).n,1);
  const peerCommunication=new SessionCommunicationCoordinator({owner,peers,now:()=>now,arm:()=>()=>{},isOwnerAlive:()=>true,onError:error=>errors.push(error)});
  owner.communication=peerCommunication;
+ peerCommunication.start();await peerCommunication.idle();
  const peerRequest=(body:any,verified=false)=>owner.handle(new Request(`http://fixture/sessions/v1/peers/requests/${peerId}/prompt-answer`,{
   method:'POST',headers:{'content-type':'application/json',...(verified?{'x-concierge-verified-peer':'1'}:{})},body:JSON.stringify(body)}));
  assert.equal((await peerRequest(clock))?.status,403,'An ordinary caller cannot impersonate a peer clock update');
  assert.equal((await peerRequest({...clock,originRunId:'other'},true))?.status,409,'A peer must retain the exact original run');
  const acceptedClock=await peerRequest(clock,true);assert.equal(acceptedClock?.status,202);
  assert.equal((await acceptedClock!.json() as any).recorded,true);
+ const otherPeerId=randomUUID();
+ db.query(`INSERT INTO session_peer_deliveries(request_id,peer,origin_session_id,origin_input_id,origin_run_id,
+  target_session_id,target_input_id,requested_effect,origin_provenance_json,created_at_ms)
+  SELECT ?,peer,origin_session_id,origin_input_id,origin_run_id,target_session_id,target_input_id,
+  requested_effect,origin_provenance_json,created_at_ms FROM session_peer_deliveries WHERE request_id=?`).run(otherPeerId,peerId);
+ const file={name:"proof.txt",contentType:"text/plain",base64:Buffer.from("proof").toString("base64")};
+ const reply={source:worker.source,request_id:peerId,action_id:"peer-retry",text:"A quiet peer reply.",final:false,files:[file]};
+ const receipt=await peerCommunication.reply(reply) as {events:{event_id:string}[]};
+ const replyEvent=receipt.events.find(event=>!!event.event_id)?.event_id;
+ assert.ok(replyEvent);
+ const conflict=/Idempotency conflict: reply action has a different request, payload or source/;
+ assert.throws(()=>peerCommunication.reply({...reply,request_id:otherPeerId,notify:true,answers_question:true}),conflict);
+ assert.throws(()=>peerCommunication.reply({...reply,notify:true}),conflict);
+ assert.throws(()=>peerCommunication.reply({...reply,text:"Different words."}),conflict);
+ assert.throws(()=>peerCommunication.reply({...reply,files:[{...file,base64:Buffer.from("different proof").toString("base64")}]}),conflict);
+ assert.throws(()=>peerCommunication.reply({...reply,source:{...worker.source,run_id:randomUUID()}}),conflict);
+ const otherReceipt=peers.inspectDelivery(otherPeerId);
+ assert.equal(otherReceipt.events.length,0);
+ assert.equal(otherReceipt.replyRefusals.length,1);
+ assert.equal(otherReceipt.replyRefusals[0].actionId,reply.action_id);
+ assert.match(otherReceipt.replyRefusals[0].reason,/Partial replies never ring/);
+ assert.equal(peers.inspectDelivery(peerId).events.length,1);
+ assert.equal(db.query("SELECT count(*) AS n FROM session_attachments WHERE name=?").get(file.name).n,1);
+ // Retained replies from before notification refusals still acknowledge an exact retry.
+ db.query("UPDATE session_peer_replies SET payload_json=json_set(payload_json,'$.notify',json('true'),'$.answersQuestion',json('true')) WHERE event_id=?").run(replyEvent);
+ db.query("UPDATE turns SET status='done' WHERE id=?").run(worker.actor.turnId);
+ const retried=await peerCommunication.reply({...reply,notify:true,answers_question:true}) as typeof receipt;
+ assert.equal(retried.events.length,1);
+ assert.equal(retried.events[0].event_id,replyEvent);
+ assert.throws(()=>peerCommunication.reply({...reply,answers_question:true}),conflict);
  peerCommunication.stop();
  peers.stop();
  assert.deepEqual(errors,[]);
- console.log(JSON.stringify({fixture:'asked-answer',exactClock:true,semanticPartial:true,quietTimers:true,legacyExactLink:true,restartIdempotence:true,peerExactClock:true}));
+ console.log(JSON.stringify({fixture:'asked-answer',exactClock:true,semanticPartial:true,quietTimers:true,legacyExactLink:true,restartIdempotence:true,peerExactClock:true,peerReplyRetryIdentity:true}));
 }finally{communication.stop();rmSync(scratch,{recursive:true,force:true});}
