@@ -45,7 +45,9 @@ finish even before routing has declared its outcome. An empty set of currently
 open dispatches does not seal routing.
 
 A prompt answer (`--partial --answers-question`) is posted as soon as the agent
-can answer. Processing it never spends the outcome promise. Ordinary progress
+can answer reliably. During research or a build, `--partial --status` posts what is
+underway and a rough ETA. It satisfies the three-minute clock and leaves the
+question unanswered. Both posts are quiet and leave the outcome promise pending. Ordinary progress
 stays on the work receipt. A bodyless final uses the exact prompt post carried
 by the final; it does not select a later progress item. Informational and quiet
 completed replies still fulfill a matching promise. A failed final without a
@@ -68,19 +70,23 @@ outcome it selected. When that outcome is shared across topics, it carries the
 words and post ID from the topic where the promise belongs. thnkr.ing records
 delivery separately. Previously spent promises remain in history.
 
-An agent may explicitly request one push for its own message with `sessions
-post --notify` or `sessions reply --notify`. The owner requires a new message
-with words, names that message in the event, and emits
-`requestedNotification:true`. This does not spend the human's pending outcome promise. If both requests
-name the same retained post, the owner records one push intent for that post. On a reply the flag is honored
-for a substantive partial `--answers-question` reply or a completed final with new words.
-A final informational reply is complete on receipt. A completed work reply records
-verification status independently of its requested delivery. A new notified progress partial
-is refused, and an ineligible final drops the flag with a receipt notice. Tejas, 2026-11-02, after the think-aloud agent sent 14
-partial-update alerts in two hours: "Why can't it wait until everything is deployed and
-tested and then let me know?" A bodyless final cannot use it. These commands are available on both local and
-peer sessions. The resulting push uses the answer's own words and the normal
-thnkr.ing attention notifier. There is no direct push call from Concierge.
+An agent may request a push with `sessions reply --notify` on a completed final
+with new words, including an informational final. Verification evidence is
+recorded independently. For a dispatch linked to a human message, the final must
+be the exact retained outcome that settles that message's work. While routing,
+other dispatches, or their recovery remain underway, the child answer stays
+quiet. Other requests can settle independently in the same topic. The same
+retained post shares a single intent if an explicit and a human request both
+select it. An ineligible final drops the flag with a receipt notice.
+
+The owner refuses `--notify` on every new partial and retains the refusal on
+the exact request. Refusals create no accepted reply or timing credit. Old
+partials stay quiet during replay or refiling. A router posting its own answer
+through `sessions post --notify` to its current human message waits for that
+message's terminal no-dispatch routing outcome. A notified post may not stand in
+for the final of a linked request, including with `--keep-working` or
+`--promise-request`. The notifier receives the exact settling post and its words
+through the existing attention event on either host's reply path.
 
 A ready decision question that blocks on Tejas, a `needs_you` turn outcome, and
 a final `needs_decision` reply now produce a push by default. The owner retains
@@ -188,7 +194,8 @@ which owns that repeat.
 
 `bot/scripts/inbox-requested-notification-fixture.ts` exercises a disposable owner ledger:
 explicit human arming, unmarked questions and notes staying unarmed, progress and dispatched
-acknowledgements staying quiet, prompt-answer partials with and without `--notify`, bodyless
+acknowledgements staying quiet, refused notified partials, quiet owner and peer
+statuses, historical partial refiling, blocked child and direct-post notices, bodyless
 final closure, same-post coalescing of explicit and outcome notices, linked repeat requests,
 quiet and informational finals, terminal failure versus work still owned for
 recovery, routing that completes after a child, multiple dispatches and

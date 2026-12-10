@@ -3,7 +3,7 @@ import {acceptedInputAuthor,sessionAuthor,withCurrentAuthors} from './session-me
 import {questionDisplay} from './topic-display-rules';
 import {topicReplyTargets,type ReplyTargets} from './reply-target-rules';
 import {answerLine,fragmentReason} from './answer-line';
-import {messageAlreadyNotified,notifyAgentPost,settleThreadObligationNotification,settleThreadReplyNotification,threadRangThisRun} from './thread-notifications';
+import {eligibleExplicitFinalNotification,messageAlreadyNotified,notifyAgentPost,settleThreadObligationNotification,settleThreadReplyNotification,threadRangThisRun} from './thread-notifications';
 import {createHash,randomUUID} from 'node:crypto';
 import {localSessionNumber,receiveSessionFromPeer} from './peer-identity';
 import {db,getSessionById,type SessionRow} from './state';
@@ -3536,13 +3536,13 @@ export function wakeDeferredQuestions(now=Date.now(),admit?:(input:{sessionId:nu
  * one item in Needs you with its notification — a question when the agent needs his decision, a
  * reading item otherwise (its answer, or that it could not finish) — and, when it answered as done,
  * the thread's request it was linked to closes completed by the same rule the router is held to
- * (`refuseUnfinishedCompletion`). A partial that answers his question is posted; a
- * progress-only partial stays on the Work receipt. A prompt answer can carry its own explicit
- * notice. The human's notification request waits for the settled outcome. Server and Mac agents both arrive here
+ * (`refuseUnfinishedCompletion`). A prompt answer or status is posted quietly; other progress
+ * stays on the Work receipt. The human's notification request waits for the settled outcome.
+ * Server and Mac agents both arrive here
  * [decision: mac-sessions-have-parity] [decision: thread-replies-go-to-the-working-agent].
  */
 export function postAgentAnswer(answer:Parameters<typeof postForwardedThreadAnswer>[0]&{respondingTitle?:string|null;informational?:boolean;notify?:boolean;summary?:string|null;todoId?:string|null;reconcileNotification?:boolean}):string|null {
-  if(!answer.final&&!answer.stalled&&!answer.answersQuestion&&!answer.notify)return null;
+  if(!answer.final&&!answer.stalled&&!answer.answersQuestion&&!answer.promptStatus)return null;
   return db.transaction(()=>{
   const upkeepEventId=`answer-upkeep:${answer.eventId}`;
   if(answer.final){
@@ -3558,10 +3558,6 @@ export function postAgentAnswer(answer:Parameters<typeof postForwardedThreadAnsw
   }
   answer={...answer,root:inboxRequestRoot(db,answer.requestId,answer.root)??answer.root};
   const post=postForwardedThreadAnswer(answer);
-  if(post&&!answer.final&&answer.notify){
-    const row=db.query('SELECT payload_json FROM session_owner_events WHERE event_id=?').get(post) as {payload_json:string}|null;
-    notifyAgentPost(answer.inboxSessionId,answer.root,post,String(row?JSON.parse(row.payload_json).text??'':answer.text),true,answer.answerSource?.runId??null);
-  }
   if(!post||!answer.final)return post;
   if(answer.stalled&&answer.quiet){
     recordSessionEvent({eventId:upkeepEventId,sessionId:answer.inboxSessionId,kind:'answer_upkeep',payload:{postId:post}});
@@ -3934,6 +3930,8 @@ export function notifyFiledAgentAnswer(answer:{checkedCompletionEventId?:string;
   if(source&&(retainedSource?.inputId!==source.inputId||retainedSource?.runId!==source.runId))
     throw new Error('Requested answer notification has different retained source custody.');
   const text=String(payload.text??'');
+  const requestId=answer.requestId??answer.dispatchRequestId;
+  if(!requestId||!eligibleExplicitFinalNotification(answer.inboxSessionId,{eventId:answer.eventId,requestId,root:row.root,postId:answer.postId}))return;
   notifyAgentPost(answer.inboxSessionId,row.root,answer.postId,text,answer.notify===true,
     answer.askedInRun??source?.runId??null,answer.checkedCompletionEventId);
 }
@@ -4001,7 +3999,8 @@ function fileAgentAnswer(answer:{resolutionInputId?:string;inboxSessionId:number
     }
     const rang=threadRangThisRun(session.id,answer.root,answer.askedInRun);
     const eligibleResult=answer.disposition!=='failed'&&!!words;
-    const requestedResult=eligibleResult&&!rang&&!!answer.notify&&!messageAlreadyNotified(session.id,answer.postId);
+    const requestedResult=eligibleResult&&!rang&&!!answer.notify&&!messageAlreadyNotified(session.id,answer.postId)
+      &&eligibleExplicitFinalNotification(session.id,{requestId:answer.dispatchRequestId,eventId:answer.eventId,root:answer.root,postId:answer.postId});
     const at=nowIso(),generation=raiseGeneration(session);
     const question:StoredQuestion={questionId:`q:${randomUUID()}`,topicId,revision:1,state:'open',blocking:decision,optional:false,context:'ready',brief,
       // A decision belongs to the agent that asked, so its later final reply or the request's closure ends it;

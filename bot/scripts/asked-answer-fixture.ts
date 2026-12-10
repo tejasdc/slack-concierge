@@ -6,6 +6,7 @@ import {randomUUID} from 'node:crypto';
 import {LEGACY_TOPIC_COMPLETION_TEST_AUTHORIZATION} from '../src/test-authorizations';
 import {askedDispatch,askedAnswerPostIds,askedAnswerStatus,requireAskedAnswer} from '../src/asked-answer';
 import {PROMPT_ANSWER_REMINDER_MS,PROMPT_ANSWER_OVERDUE_MS} from '../src/prompt-answer-policy';
+import {preparedInboxDisplay} from '../src/presentation-inbox-display';
 
 const scratch=mkdtempSync(join(tmpdir(),'concierge-asked-answer-'));
 Object.assign(process.env,{CONCIERGE_STATE_DIR:scratch,CONCIERGE_CAPTURE_STATE_DIR:join(scratch,'capture'),
@@ -59,8 +60,30 @@ try{
  assert.equal((db.query("SELECT count(*) AS n FROM session_owner_events WHERE kind IN ('post','needs_you')").get() as any).n,postsBefore,'Timer transitions do not post or notify Tejas');
  communication.reply({source:worker.source,action_id:'asked-progress',request_id:dispatched.request_id,text:'I am still checking.',final:false});
  await communication.idle();assert.equal(row().prompt_answered_at_ms,null);
+ const status={source:worker.source,action_id:'asked-status',request_id:dispatched.request_id,text:'I am checking the retained receipts. About ten minutes.',final:false,prompt_status:true};
+ assert.throws(()=>communication.reply({...status,notify:true}),/Partial replies never ring/);
+ assert.throws(()=>communication.reply({...status,answers_question:true}),/needs a partial reply/);
+ assert.equal(row().prompt_answered_at_ms,null);
+ communication.reply(status);
+ await communication.idle();
+ const acceptedStatus=communication.inspect(dispatched.request_id).events.find(event=>event.payload.promptStatus);
+ assert.ok(acceptedStatus);
+ const statusPostId=`post:forward:${acceptedStatus.event_id}`;
+ const statusPost=db.query("SELECT sequence FROM session_owner_events WHERE event_id=? AND kind='post' AND json_extract(payload_json,'$.promptStatus')=1").get(statusPostId) as {sequence:number}|null;
+ assert.ok(statusPost);
+ const projectedStatus=preparedInboxDisplay(db,inboxId,statusPost.sequence,statusPostId)?.preview;
+ assert.equal(projectedStatus?.content,status.text);
+ assert.equal(projectedStatus?.promptStatus,true);
+ const firstResponseAt=now;
+ assert.equal(row().prompt_answered_at_ms,firstResponseAt);
+ assert.equal(row().outcome,null);
+ assert.deepEqual(askedAnswerPostIds(db,questionRecord,[inboxId]),[]);
+ assert.throws(()=>communication.reply({...status,prompt_status:false,action_id:'status-without-answer',text:'',final:true,workDisposition:'completed',
+   checked:'Disposable timing check.',all_done:true,summary:'Done'}),/needs an earlier prompt answer/);
+ assert.equal((db.query("SELECT count(*) AS n FROM session_owner_events WHERE kind='needs_you'").get() as any).n,0);
+ now+=1_000;
  communication.reply({source:worker.source,action_id:'asked-answer',request_id:dispatched.request_id,text:'The answer was retained in its original thread; the repair continues.',final:false,answers_question:true});
- await communication.idle();assert.equal(row().prompt_answered_at_ms,now);assert.equal(row().outcome,null);
+ await communication.idle();assert.equal(row().prompt_answered_at_ms,firstResponseAt);assert.equal(row().outcome,null);
  assert.equal(askedAnswerPostIds(db,questionRecord,[inboxId]).length,1);
  const legacy={kind:'asked',topicId,sources:[root],owner:null};
  assert.equal(askedDispatch(db,legacy),dispatched.request_id,'A legacy question may use one exact source-to-obligation-to-dispatch link');
@@ -95,7 +118,7 @@ try{
   .run(dispatched.request_id);
  now+=60_000;
  assert.equal(requireAskedAnswer(db,questionRecord),true);
- assert.equal(row().prompt_answered_at_ms,now-60_000,'Late recognition preserves the existing answering partial timestamp');
+ assert.equal(row().prompt_answered_at_ms,firstResponseAt,'Late recognition preserves the first visible status timestamp');
  assert.equal(row().outcome,null,'Recognizing an existing answer does not finish the remaining work');
  const restarted=new SessionCommunicationCoordinator({owner,now:()=>now,arm:()=>()=>{},isOwnerAlive:()=>true,onError:error=>errors.push(error)});
  communication.stop();owner.communication=restarted;restarted.start();await restarted.idle();
@@ -113,14 +136,34 @@ try{
  assert.equal((db.query('SELECT count(*) AS n FROM session_inputs WHERE id=?').get(`question-reminder:${peerId}`) as any).n,1);
  const peerCommunication=new SessionCommunicationCoordinator({owner,peers,now:()=>now,arm:()=>()=>{},isOwnerAlive:()=>true,onError:error=>errors.push(error)});
  owner.communication=peerCommunication;
+ peerCommunication.start();
+ peers.start();
  const peerRequest=(body:any,verified=false)=>owner.handle(new Request(`http://fixture/sessions/v1/peers/requests/${peerId}/prompt-answer`,{
   method:'POST',headers:{'content-type':'application/json',...(verified?{'x-concierge-verified-peer':'1'}:{})},body:JSON.stringify(body)}));
  assert.equal((await peerRequest(clock))?.status,403,'An ordinary caller cannot impersonate a peer clock update');
  assert.equal((await peerRequest({...clock,originRunId:'other'},true))?.status,409,'A peer must retain the exact original run');
  const acceptedClock=await peerRequest(clock,true);assert.equal(acceptedClock?.status,202);
  assert.equal((await acceptedClock!.json() as any).recorded,true);
+ const peerStatusId=randomUUID();
+ db.query(`INSERT INTO session_peer_deliveries(request_id,peer,origin_session_id,origin_input_id,origin_run_id,
+  target_session_id,target_input_id,requested_effect,origin_provenance_json,created_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?)`)
+  .run(peerStatusId,'cloud',`concierge:${inboxId}`,root,asker.actor.runId,worker.actor.sessionId,worker.actor.inputId,'work','{}',now-180_000);
+ const peerStatus={source:worker.source,request_id:peerStatusId,action_id:'peer-status',text:status.text,final:false,prompt_status:true};
+ assert.throws(()=>peerCommunication.reply({...peerStatus,notify:true}),/Partial replies never ring/);
+ assert.equal(db.query("SELECT 1 FROM session_peer_replies WHERE request_id=?").get(peerStatusId),null);
+ const sender=peerCommunication.reply(peerStatus);
+ const senderStatus=sender.events.find(event=>event.payload.promptStatus)!;
+ assert.ok(senderStatus);
+ assert.equal(peers.fullReply(peerStatusId,senderStatus.event_id).promptStatus,true);
+ assert.equal(peers.fullReply(peerStatusId,senderStatus.event_id).answersQuestion,false);
+ // Seed the authenticated acknowledgement the origin fixture separately exercises through receiveReply.
+ db.query("UPDATE session_peer_replies SET status='forwarded' WHERE event_id=?").run(senderStatus.event_id);
+ peers.requirePromptAnswer(peerStatusId,clock);
+ assert.equal(db.query('SELECT 1 FROM session_inputs WHERE id=?').get(`question-reminder:${peerStatusId}`),null);
  peerCommunication.stop();
  peers.stop();
  assert.deepEqual(errors,[]);
- console.log(JSON.stringify({fixture:'asked-answer',exactClock:true,semanticPartial:true,quietTimers:true,legacyExactLink:true,restartIdempotence:true,peerExactClock:true}));
+ console.log(JSON.stringify({fixture:'asked-answer',exactClock:true,semanticPartial:true,quietTimers:true,legacyExactLink:true,restartIdempotence:true,peerExactClock:true,
+  status:{requestId:dispatched.request_id,eventId:acceptedStatus.event_id,postId:statusPostId,postedAtMs:firstResponseAt,
+    promptSatisfied:true,questionAnswered:false,requestedEvents:0},peerStatus:{requestId:peerStatusId,eventId:senderStatus.event_id,refusedNotify:true,reminderSuppressedAfterReceipt:true}}));
 }finally{communication.stop();rmSync(scratch,{recursive:true,force:true});}

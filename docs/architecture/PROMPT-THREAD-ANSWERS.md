@@ -76,7 +76,7 @@ arrived; the Mac receives its input when it wakes.
 
 An explicit `kind:asked` question and its exact recorded dispatch establish this same answer
 clock for work the Inbox dispatches, including a question declared after the request was sent.
-The original request creation time stays the clock origin. An already-retained answering partial
+The original request creation time stays the clock origin. An already-retained answering partial or posted status
 settles a late-recognized clock at its original event time; final/terminal requests are never
 reopened. A thread address or passive capture alone does not establish an answer obligation.
 Question declaration and exact request linkage reconcile the clock in the canonical writer;
@@ -95,7 +95,10 @@ and keeps the work request open. After that partial, a final reply may omit its 
 requires the earlier answer signal for that exact request, closes the request, and records its
 disposition and checked/not-checked facts as an append-only closure attached to the answer post.
 The final creates no second answer post. If a final has body text, those new words are posted
-verbatim with the closing facts attached. An ordinary progress partial does not satisfy the answer clock.
+verbatim with the closing facts attached. While an answer requires research or building,
+`--partial --status` posts what is underway and a rough ETA. The first successfully
+posted status satisfies the three-minute clock while leaving the question outstanding.
+It cannot carry the words of a bodyless final. Ordinary progress does not satisfy the clock.
 The prepared Inbox view resolves the closure through the retained post association and refreshes
 that same answer when the closure arrives. On installation it
 also refreshes answers with closures already retained before this display version, so a thread
@@ -161,14 +164,14 @@ On the server, the installed command wrapper always uses the current release's s
 parser. A running agent can retain an older bundled parser across a deployment; using it for a
 reply would reject `--answers-question` before the owner could record the answer.
 
-At two minutes without that signal, the recipient receives one service reminder through the same
+At two minutes without a prompt answer or posted status, the recipient receives one service reminder through the same
 live-input channel. At three minutes, the origin records one overdue event in the request ledger.
 No timer event posts in Tejas's thread or notifies him, on either the server or Mac peer path.
 Older timer posts are retired from the Inbox projection with append-only collapse events; their
 request and original post records remain available for diagnosis.
 An ask explicitly carrying `--return-to-requester` still sends the agent requester a return.
 A late answer is posted to the same thread. The existing fifteen-minute work-stall policy remains
-separate and resumes after a prompt answer; its timer events also stay out of his thread.
+separate and resumes after a prompt answer or status; its timer events also stay out of his thread.
 An unavailable agent or sleeping peer cannot promise a semantic answer by a wall clock.
 
 The existing Your questions card receives optional owner-derived `answerStatus: {text:string,
