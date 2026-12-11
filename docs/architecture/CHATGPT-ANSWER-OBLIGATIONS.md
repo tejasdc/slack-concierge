@@ -45,7 +45,7 @@ A confirmed outcome of one question that ChatGPT took and Concierge kept reading
 
 ## Explicit confirmation after a supported tool read
 
-An active native asking run may read a local final ChatGPT answer through `sessions get <request-id> <source-flags>`. When that run holds the exact task, the response includes `tool_read_receipt.readReceiptId`, an opaque retained read receipt bound to its accepted source input and run, asking session, obligation, active request, exact final event and answer-payload digest. Background inspection and reads by the recipient or another task do not issue this receipt. Reading alone does not close the duty or claim that the response reached the provider.
+An active native asking run may read its final ChatGPT answer through `sessions get <request-id> <source-flags>`, whether the answer is in this machine's communication ledger or arrived from a peer (a Mac question that ChatGPT on the server answered is a peer request on the Mac, and its final lives in the peer event ledger; both are written once and never rewritten). When that run holds the exact task, the response includes `tool_read_receipt.readReceiptId`, an opaque retained read receipt bound to its accepted source input and run, asking session, obligation, active request, exact final event and answer-payload digest. Background inspection and reads by the recipient or another task do not issue this receipt. Reading alone does not close the duty or claim that the response reached the provider.
 
 After reading the complete answer, the same run explicitly confirms its handling:
 
@@ -57,7 +57,7 @@ After reading the complete answer, the same run explicitly confirms its handling
 
 The existing answer owner checks current task custody, exact actor/input/run and unchanged final answer before resolving only that obligation. A scoped handling also carries its concrete reason. A wrong event, another run, another task, changed answer or changed retry conflicts. The read receipt uses the existing retained action ledger; it adds no worker, timer, browser operation or replacement question. Ordinary provider-acknowledged handling stays available without this option.
 
-The separate provider-return input, acknowledgement and communication-event delivery status remain unchanged. Queued returns and unrelated held work remain queued; the later native return cannot reopen the resolved duty. An action retry returns its retained result. This local receipt path does not imply support on an older release or a peer, and does not supply the received successor answer needed for supersession or the native receipt needed for a context follow-up.
+The separate provider-return input, acknowledgement and communication-event delivery status remain unchanged. Queued returns and unrelated held work remain queued; the later native return cannot reopen the resolved duty. An action retry returns its retained result. The receipt is issued and checked by the asking machine's own owner, so a Mac asker needs a Mac release that includes it; it does not imply support on an older release, and does not supply the received successor answer needed for supersession or the native receipt needed for a context follow-up.
 
 The native disposable acceptance runs as `bun scripts/chatgpt-tool-read-acceptance.ts` from `bot/`; the release build runs it as a required owner check. Its ChatGPT final is seeded as provider evidence, then the test exercises the supported get, explicit handling, queued-return preservation and completed task reply through Concierge.
 
