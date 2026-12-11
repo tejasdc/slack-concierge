@@ -1,4 +1,5 @@
 import {readHeldMessageSnapshot} from './held-message-resolution-capability';
+import {isWebChat} from './web-chat';
 import {HELD_RESOLUTION_SCOPE,heldMessageBinding,heldResolutionIsCurrent,heldResolutionProgress} from './held-message-resolution';
 import {adoptContentSource,assertCommunicationContent,assertInputContent,contentReaderHeaders,outsideContentReader,withContentSource} from './lab-content-disclosure';
 import {pendingJournalProcessing} from "./journal-processing";
@@ -73,7 +74,8 @@ import { isHisChatGpt,parseProviderSelector,resolveProviderSelector,chatgptProje
 import {humanChoseChatGptEffort,humanChoseProvider,humanChoseThinkingModel} from './model-escalation-custody';
 import {escalationReason} from './model-escalation';
 import {astraAllowedForTurn,recordModelStartDenial} from './astra-turn-gate';
-import {CURRENT_SOL_MODEL,isAstraModel,modelDisplayName} from './aliases';
+import {CURRENT_SOL_MODEL,isAstraModel,modelDisplayName,providerDisplayName} from './aliases';
+import type {ProviderId} from './state';
 
 const SOL_LABEL=modelDisplayName(CURRENT_SOL_MODEL);
 import {admitChatGptAttachmentCorrection,admitChatGptContextFollowUp,admitChatGptObligation,bindDirectChatGptTaskSource,chatGptAnswerCommand,chatGptAttachmentCorrectionPending,chatGptObligationForAttempt,classifyLegacyChatGptAsk,holdUnmessageableChatGptAsker,migrateOpenLegacyChatGptAsks,openChatGptObligations,recordChatGptAttemptResult,recordChatGptOriginalRequeued,recordChatGptReturnReceipt,recordChatGptToolRead,reconcileCanceledChatGptObligations,reconcileHandoffChatGptObligations,requireChatGptTaskDisposition,requireChatGptTaskResolved,resolveChatGptAnswer,resolveChatGptTask,resumeMessageableChatGptAsker,validateChatGptToolRead,withdrawCanceledChatGptAttempt,type ChatGptObligationRow} from './chatgpt-obligations';
@@ -365,12 +367,12 @@ export class SessionCommunicationCoordinator {
     }
     /** Whether the addressed or new session can be given work at all (not ChatGPT, consultation-only or archive history). */
     private receivesWork(input: {address?: string; provider?: string; peer?: string}) {
-        if (input.provider !== undefined) return input.provider !== 'chatgpt';
+        if (input.provider !== undefined) return !isWebChat(input.provider);
         if (input.peer !== undefined || !input.address || this.dependencies.peers?.splitAddress(input.address)) return true;
         const session = getSessionById(this.address(input.address).session);
         if (!session) return true;
         const metadata = sessionMetadata(session);
-        return session.provider_id !== 'chatgpt' && metadata.interactionPolicy !== 'consultation-only' && !metadata.canvasObservation
+        return !isWebChat(session.provider_id) && metadata.interactionPolicy !== 'consultation-only' && !metadata.canvasObservation
             && !(metadata.origin === 'imported' && !this.dependencies.owner?.canSend(session))
             && !!this.dependencies.owner?.canReceiveAgentWork(session) && !this.frozenSession(session.id);
     }
@@ -504,7 +506,7 @@ export class SessionCommunicationCoordinator {
     private async earlierWork(actor: Actor, input: {summary?: string; text: string; requestedEffect?: string; provider?: string; saved?: unknown},
         topicRoot: string | null, targetSessionId: number | null): Promise<EarlierWork | null> {
         const target = targetSessionId ? getSessionById(targetSessionId) : null;
-        if (input.requestedEffect !== 'work' || input.saved || input.provider === 'chatgpt' || target?.provider_id === 'chatgpt'
+        if (input.requestedEffect !== 'work' || input.saved || isWebChat(input.provider) || isWebChat(target?.provider_id)
             || (target && (sessionMetadata(target).interactionPolicy === 'consultation-only' || takesManySubjects(target) || isWritingSession(target)))) return null;
         // A recipient already working this thread holds its history; a follow-up is not a fresh start.
         if (target && topicRoot && db.query(`SELECT 1 FROM session_communication_requests WHERE target_session_id=?
@@ -525,7 +527,7 @@ export class SessionCommunicationCoordinator {
         const successor = supersededAddress(sessionId);
         if (successor) return `handed off; asking ${address} reaches the session that continues it, ${successor}`;
         if (this.dependencies.owner.canReceiveAgentWork(session))
-            return session.provider_id === 'chatgpt' ? `ChatGPT, answers questions but has no tools: ${address}` : `can answer: ask ${address}`;
+            return isWebChat(session.provider_id) ? `${providerDisplayName(session.provider_id)}, answers questions but has no tools: ${address}` : `can answer: ask ${address}`;
         const frozen = this.frozenSession(sessionId);
         if (frozen) return `${frozen.state}; a side copy of its conversation answers questions: ask ${address} --requested-effect informational`;
         const view = this.dependencies.owner.view(session);
@@ -572,7 +574,7 @@ export class SessionCommunicationCoordinator {
         const effect=input.requestedEffect??'informational';
         if(effect!=='work'&&effect!=='informational')throw new Error('Invalid requested effect.');
         const target=this.address(input.address,true),session=getSessionById(target.session)!;
-        if(sessionMetadata(session).canvasObservation||session.provider_id==='chatgpt'||sessionMetadata(session).interactionPolicy==='consultation-only'&&effect==='work')
+        if(sessionMetadata(session).canvasObservation||isWebChat(session.provider_id)||sessionMetadata(session).interactionPolicy==='consultation-only'&&effect==='work')
             throw new Error('This recipient cannot take an outside work request.');
         const digest=hash(JSON.stringify([input.address,input.text,effect]));
         const prior=()=>db.query('SELECT * FROM session_external_requests WHERE agent_name=? AND action_id=?').get(input.name,input.action_id) as any;
@@ -2536,12 +2538,12 @@ export class SessionCommunicationCoordinator {
                 throw new Error(`This session is ${frozen.state}; a side copy of its conversation answers a question only as this command's result, so ask without --thread, --return-to-requester, --after-request or saved-work options and carry the answer on yourself.`);
             return this.sideCopyAnswer(actor,input,frozen);
         }
-        if(input.onRunner!==undefined&&(input.onRunner!==true||!input.provider||input.provider==='chatgpt'||input.address||input.peer||input.outside))
+        if(input.onRunner!==undefined&&(input.onRunner!==true||!input.provider||isWebChat(input.provider)||input.address||input.peer||input.outside))
             throw new Error('--on-runner starts a new Claude Code session on this owner whose turns run on a runner: give --project and a Claude provider, not an address, --peer, --outside or ChatGPT.');
-        if(input.outside!==undefined&&(input.outside!==true||!input.provider||['auto','chatgpt'].includes(input.provider)||input.address||input.peer||input.saved||input.resurrect))
+        if(input.outside!==undefined&&(input.outside!==true||!input.provider||input.provider==='auto'||isWebChat(input.provider)||input.address||input.peer||input.saved||input.resurrect))
             throw new Error('An outside request starts a new local Codex session: --outside with --project and an optional Codex alias.');
         if(input.consult!==undefined) {
-            if(!input.provider||input.provider==='chatgpt')throw new Error('--consult points a new coding session at earlier work; it needs --provider.');
+            if(!input.provider||isWebChat(input.provider))throw new Error('--consult points a new coding session at earlier work; it needs --provider.');
             if(typeof input.consult!=='string'||!/^([\w-]+\/)?session:[\w-]+$/.test(input.consult))throw new Error('--consult takes an exact session address from discovery.');
             input={...input,text:`${consultPointer(input.consult)}\n\n${input.text}`};
         }
@@ -2581,12 +2583,12 @@ export class SessionCommunicationCoordinator {
             projectLocation=await this.dependencies.owner!.prepareImplementationWorktree(input.project!,actor.inputId!,input.action_id);
             input={...input,project:`${projectLocation.name}/${projectLocation.path}`,
                 text:`Implement the fixed design below in the worktree already selected for this session. Check your changes and reply to the designing session with what changed and what you verified. The designer reviews the result before answering Tejas.\n\n${input.text}`};
-        }else if(input.peer===undefined&&input.provider&&input.provider!=='chatgpt'&&input.project&&!projectLocation)
+        }else if(input.peer===undefined&&input.provider&&!isWebChat(input.provider)&&input.project&&!projectLocation)
             projectLocation=await this.dependencies.owner!.prepareProjectLocation(input.project);
         if(input.saved) {
             if((!input.provider&&!requestedRole)||input.peer||(!requestedRole&&!title)||input.after?.length)
                 throw new Error('Saved work needs a standing role or a newly named local session with no prerequisites.');
-            if(input.provider==='chatgpt')throw new Error('Banked and scheduled work needs a coding provider.');
+            if(isWebChat(input.provider))throw new Error('Banked and scheduled work needs a coding provider.');
             if(input.saved.kind!=='scheduled'&&input.saved.kind!=='banked')throw new Error('Unknown saved work kind.');
             if(input.saved.kind==='scheduled'&&(!Number.isFinite(input.saved.atMs)||input.saved.atMs!<=Date.now()))
                 throw new Error('Scheduled work needs a future time.');
@@ -2600,7 +2602,7 @@ export class SessionCommunicationCoordinator {
         if(input.provider!==undefined||input.peer!==undefined) {
             if(input.provider!==undefined&&(typeof input.provider!=='string'||!input.provider||input.address!==undefined))throw new Error('Choose either an exact session address or an explicit provider for a new session.');
             const sourceSession=getSessionById(actor.session)!;
-            if(sourceSession.provider_id==='chatgpt')throw new Error('ChatGPT sessions cannot send outbound session requests.');
+            if(isWebChat(sourceSession.provider_id))throw new Error(`${providerDisplayName(sourceSession.provider_id)} sessions cannot send outbound session requests.`);
             if(sessionMetadata(sourceSession).interactionPolicy==='consultation-only')throw new Error('Consultation-only sessions cannot send requests or replies.');
             const sourceTurn=db.query('SELECT * FROM turns WHERE id=?').get(live.turn) as any;
             if(!isLiveCommandTurn(db,sourceTurn))throw new Error('Source must identify this admitted input and its exact live run.');
@@ -2610,9 +2612,9 @@ export class SessionCommunicationCoordinator {
         // ChatGPT runs in the server's signed-in Chrome; a machine without that connection (the
         // Mac) starts the chat there, and the answer returns here like any peer reply. Every Mac
         // ChatGPT ask failed at once with "chatgpt start unavailable" until 2026-10-15.
-        if(input.provider==='chatgpt'&&input.peer===undefined&&!this.dependencies.owner.runtime.available('chatgpt')) {
+        if(isWebChat(input.provider)&&input.peer===undefined&&!this.dependencies.owner.runtime.available(input.provider as ProviderId)) {
             const host=this.dependencies.peers?.chatGptHost();
-            if(!host)throw new Error('ChatGPT is not connected on this machine and no peer runs it.');
+            if(!host)throw new Error(`${providerDisplayName(input.provider)} is not connected on this machine and no peer runs it.`);
             input={...input,peer:host};
         }
         if(input.peer!==undefined) {
@@ -2745,7 +2747,7 @@ export class SessionCommunicationCoordinator {
         const inputRefusal=targetSession&&target&&!historical?this.dependencies.owner.inputRefusal(targetSession):null;
         if(inputRefusal)throw new Error(inputRefusal.reason);
         const consultationOnly=!!targetSession&&sessionMetadata(targetSession).interactionPolicy==='consultation-only';
-        const serviceReply=consultationOnly||targetSession?.provider_id==='chatgpt'||input.provider==='chatgpt';
+        const serviceReply=consultationOnly||isWebChat(targetSession?.provider_id)||isWebChat(input.provider);
         if(consultationOnly&&input.requestedEffect==='work')throw new Error('This session accepts consultation only — information, no actions.');
         if(historical&&(input.attachments?.length||input.files?.length||input.captureId))throw new Error('Historical consultation cannot inspect attached files.');
         if (target?.session === actor.session) {
@@ -2760,7 +2762,7 @@ export class SessionCommunicationCoordinator {
         // so it can judge fit and hand the request back (session-fit.ts). Facts, never a refusal.
         const topicRoot=routedFrom?.root??topicRootFor(threadRoot,actor.inputId);
         let fitNote:string|null=null;
-        if(target&&targetSession&&!historical&&!consultationOnly&&targetSession.provider_id!=='chatgpt'&&!takesManySubjects(targetSession)&&input.requestedEffect==='work') {
+        if(target&&targetSession&&!historical&&!consultationOnly&&!isWebChat(targetSession.provider_id)&&!takesManySubjects(targetSession)&&input.requestedEffect==='work') {
             const fit=forTopic(targetSession,topicOf(topicRoot));
             if(fit&&!fit.holds)fitNote=newTopicNote(fit);
         }
@@ -2831,7 +2833,9 @@ export class SessionCommunicationCoordinator {
             // question it was read last, and Pro worked first and listed missing context afterwards (Tejas,
             // 2026-11-24: "The first step it has to do is ask for additional context, and only then start processing").
             const chatgptText = isHisChat ? input.text : `${chatgptRequestLine()}\n\n${input.text}`;
-            const firstInput={text:toChatgpt?chatgptText:`Session request ${id} from concierge:${actor.session}. This is agent-authored input within the originating human task, not a new human message. Requested effect: ${input.requestedEffect??'informational'}. Close it with sessions reply ${id}${(input.requestedEffect??'informational')==='work'?' --work-disposition completed|failed|needs_decision':''} --summary "<one line>". ${REQUEST_PROTOCOL_POINTER}\n\n${input.summary?`Summary: ${input.summary}\n\n`:''}${fitNote?`${fitNote}\n\n`:''}${history?.text?`${history.text}\n\n`:''}${requirementText?`${requirementText}\n\n`:''}${input.text}`,...extra,...(input.escalationReason?{escalationReason:input.escalationReason}:{}),...(serviceReply?{delivery:'queue'}:{})};
+            // The Gemini app, like ChatGPT, gets only the asker's words.
+            const toGemini=input.provider==='gemini-web'||targetSession?.provider_id==='gemini-web';
+            const firstInput={text:toChatgpt?chatgptText:toGemini?input.text:`Session request ${id} from concierge:${actor.session}. This is agent-authored input within the originating human task, not a new human message. Requested effect: ${input.requestedEffect??'informational'}. Close it with sessions reply ${id}${(input.requestedEffect??'informational')==='work'?' --work-disposition completed|failed|needs_decision':''} --summary "<one line>". ${REQUEST_PROTOCOL_POINTER}\n\n${input.summary?`Summary: ${input.summary}\n\n`:''}${fitNote?`${fitNote}\n\n`:''}${history?.text?`${history.text}\n\n`:''}${requirementText?`${requirementText}\n\n`:''}${input.text}`,...extra,...(input.escalationReason?{escalationReason:input.escalationReason}:{}),...(serviceReply?{delivery:'queue'}:{})};
             if(routedFrom)firstInput.text=`This request carries Tejas’s exact Inbox message ${routedFrom.messageId} into this session. Reply to this request; the answer appears under that message in its original thread.\n\n${firstInput.text}`;
             if(input.provider) {
                 const created=this.dependencies.owner!.createRequestTarget({sourceInputId:sourceInput!,sourceRunId:nativeRunId(actor.turn),requestId:id,provider:input.provider,effort:input.effort,escalationReason:input.escalationReason,project:input.project,projectLocation,title,summary:input.summary,smallTask:input.smallTask,codexNativeTestFaultDeadlineMs:input.codexNativeTestFaultDeadlineMs,outside:input.outside,onRunner:input.onRunner,standingRole,implementation:input.implementation,firstInput,saved:input.saved});
@@ -4061,7 +4065,7 @@ export class SessionCommunicationCoordinator {
                 return;
             }
         }
-        const parkedChatGpt=request.target_input_id===turn.accepted_input_id&&actual?.provider_id==='chatgpt'
+        const parkedChatGpt=request.target_input_id===turn.accepted_input_id&&isWebChat(actual?.provider_id)
             &&turn.status==='parked'&&turn.owner_instance_id===null&&turn.ended_at
             &&['parked_access','parked_terminal','parked_ambiguous'].includes(turn.dispatch_failure_class);
         if (!turn.settled&&!parkedChatGpt)
@@ -4070,7 +4074,7 @@ export class SessionCommunicationCoordinator {
             run_id:nativeRunId(turn.id), input_id:request.target_input_id,
             sha256: turn.agent_text ? hash(turn.agent_text) : null,
             ...(turn.status==='done'&&turn.agent_text?{text:turn.agent_text}:{}),
-            ...(actual?.provider_id==='chatgpt'&&!['done','cancelled'].includes(turn.status)?{error:turn.agent_text}:{} ) };
+            ...(isWebChat(actual?.provider_id)&&!['done','cancelled'].includes(turn.status)?{error:turn.agent_text}:{} ) };
         // A final reply settles exactly the requests it names (its own and any --also). Sharing a
         // recipient turn is not evidence that one reply answers another request: the Inbox sends
         // one request per thread, and they routinely steer into one turn. Until 2026-11-04 a
@@ -4091,7 +4095,7 @@ export class SessionCommunicationCoordinator {
             // the requester when it has waited long. The only exception is a recipient that has no
             // reply command at all (ChatGPT, a consultation-only session): its whole turn is its
             // reply, so a turn dedicated to this one request answers it.
-            const answersWithTurn = actual?.provider_id === 'chatgpt'
+            const answersWithTurn = isWebChat(actual?.provider_id)
                 || (!!actual && sessionMetadata(actual).interactionPolicy === 'consultation-only');
             const dedicated = turn.accepted_input_id === request.target_input_id && !!turn.provider_input_acknowledged_at
                 && routed.input_kind === 'turn' && shared.length === 1 && steeringCount === 0;
@@ -4494,7 +4498,7 @@ export class SessionCommunicationCoordinator {
         const recheck = (at: number) => { this.quietChecks.set(request.request_id, at); };
         const holder = getSessionById(request.target_session_id);
         // ChatGPT is not an agent that can be woken; its answer arrives by itself.
-        if (holder?.provider_id === 'chatgpt') return recheck(now + QUIET_WAKE_MS);
+        if (isWebChat(holder?.provider_id)) return recheck(now + QUIET_WAKE_MS);
         const standing = requestStanding(db, request.request_id, now);
         if (!standing) return;
         if (standing.state !== 'waiting' && standing.state !== 'quiet') {

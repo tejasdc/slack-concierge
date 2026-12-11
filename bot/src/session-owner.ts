@@ -1,4 +1,5 @@
 import {isWritingSession} from './session-roles';
+import {isWebChat,WEB_CHAT_SQL,geminiChatId,GEMINI_WEB_MODEL,GEMINI_WEB_ACCOUNT_SCOPE} from './web-chat';
 import {isLiveCommandTurn} from './claude-terminal-process';
 import {keepWorkingView} from './keep-working';
 import {readHeldMessageSnapshot} from './held-message-resolution-capability';
@@ -954,7 +955,7 @@ export class SessionOwner {
       .get(state.generation) as {session_ids_json:string}|null;
     return {paused:state.paused,generation:state.generation,changedAt:state.changedAtMs?new Date(state.changedAtMs).toISOString():null,
       running:running.map(row=>({sessionId:`${this.selfMachine==='cloud'?'concierge':this.selfMachine}:${row.session_id}`,runId:row.run_id,title:row.title,
-        stopState:row.status==='running'?(row.provider_id==='chatgpt'?'cannot_interrupt':row.stop_error?'unconfirmed':'stop_requested'):row.status==='cancelled'?'stopped':row.status??'unknown',
+        stopState:row.status==='running'?(isWebChat(row.provider_id)?'cannot_interrupt':row.stop_error?'unconfirmed':'stop_requested'):row.status==='cancelled'?'stopped':row.status??'unknown',
         error:row.stop_error})),
       waitingCount:waiting,waitingSessions:waitingSessions.map(row=>({sessionId:`${this.selfMachine==='cloud'?'concierge':this.selfMachine}:${row.id}`,title:row.title,count:row.count})),
       allowed:allowed.map(row=>`${row.machine==='cloud'?'concierge':row.machine}:${row.session_id}`),
@@ -1009,7 +1010,7 @@ export class SessionOwner {
         db.query(`UPDATE turns SET stop_requested_at=COALESCE(stop_requested_at,CURRENT_TIMESTAMP),
           stop_input_cutoff=COALESCE(stop_input_cutoff,(SELECT max(id) FROM turns))
           WHERE status='running' AND native_run_id IS NOT NULL
-            AND session_id IN (SELECT id FROM sessions WHERE provider_id<>'chatgpt'
+            AND session_id IN (SELECT id FROM sessions WHERE provider_id NOT IN (${WEB_CHAT_SQL})
               AND COALESCE(json_extract(native_metadata_json,'$.inboxRole'),'')<>'project-router'
               -- An outside request's run is outside Concierge's controls; Stop on its session still ends it.
               AND COALESCE(json_extract(native_metadata_json,'$.outside'),0)=0)
@@ -1064,7 +1065,7 @@ export class SessionOwner {
     const state=globalPauseState();if(!state.paused)return;
     const targets=db.query(`SELECT target.session_id,target.turn_id FROM global_pause_targets target
       JOIN turns turn ON turn.id=target.turn_id JOIN sessions session ON session.id=target.session_id
-      WHERE target.generation=? AND turn.status='running' AND session.provider_id<>'chatgpt'
+      WHERE target.generation=? AND turn.status='running' AND session.provider_id NOT IN (${WEB_CHAT_SQL})
         AND NOT EXISTS (SELECT 1 FROM global_pause_exceptions allowed WHERE allowed.generation=?
           AND allowed.machine=? AND allowed.session_id=target.session_id)`).all(state.generation,state.generation,this.selfMachine) as Array<{session_id:number;turn_id:number}>;
     for(const target of targets)void (this.runtime.safeStop?.(target.session_id,target.turn_id)??Promise.resolve(false)).then(confirmed=>{
@@ -1434,7 +1435,7 @@ export class SessionOwner {
   }
   /** The conversation's provider home is part of whether an agent can safely send work. */
   private nativeHome(session:SessionRow,meta=sessionMetadata(session)) {
-    if(meta.origin==='imported'&&meta.source?.provider==='gemini')
+    if(meta.origin==='imported'&&meta.source?.provider==='gemini'&&session.provider_id!=='gemini-web')
       return {known:false,runner:null,reason:'Gemini Takeout evidence is read-only.'};
     if((meta.origin??'native')!=='native')return {known:true,runner:null,reason:null};
     return nativeConversationHome(db,session,meta,getSessionById);
@@ -1512,7 +1513,7 @@ export class SessionOwner {
     const {presence,facts:{latest,active,queued,external,execution}}=sessionPresence(db,session,meta);
     const labels=this.catalogueLabels(session);
     const origin=meta.origin??'native';
-    const geminiArchive=origin==='imported'&&meta.source?.provider==='gemini';
+    const geminiArchive=origin==='imported'&&meta.source?.provider==='gemini'&&session.provider_id!=='gemini-web';
     const catalogueKind=origin==='imported'&&!meta.nativeBinding?'historical-evidence' as const:'conversation' as const;
     const available=this.providerReachable(session,meta),home=this.nativeHome(session,meta);
     const policy=meta.interactionPolicy;
@@ -1523,13 +1524,13 @@ export class SessionOwner {
     const providerCaps=this.runtime.capabilities?.(session)??{};
     const modelExecution=!active||acceptedInputForTurn(active.id)?.kind!=='fork';
     const consultationReadiness=origin==='imported'&&!geminiArchive?this.consultationReadiness(meta):{ready:false,reason:null};
-    const consult=!meta.canvasObservation&&origin==='imported'&&session.provider_id!=='chatgpt'&&providerCaps.consultation===true&&consultationReadiness.ready&&this.runtime.available(session.provider_id)&&session.status!=='archived'&&!meta.suspended;
+    const consult=!meta.canvasObservation&&origin==='imported'&&!isWebChat(session.provider_id)&&providerCaps.consultation===true&&consultationReadiness.ready&&this.runtime.available(session.provider_id)&&session.status!=='archived'&&!meta.suspended;
     const inputRefused=meta.canvasObservation?null:inputRefusalStreak(db,session.id);
     const consultationRefusal=geminiArchive
       ? hasGeminiReconstructionProof(meta.source,{sourceId:meta.source.id,sourceVersion:meta.source.version,branch:meta.source.branch})
         ? 'Gemini Takeout evidence can provide context for a new coding session.'
         : geminiReconstructionUnavailable
-      : origin==='imported'&&session.provider_id!=='chatgpt'&&!meta.canvasObservation&&!available&&!consultationReadiness.ready?consultationReadiness.reason:null;
+      : origin==='imported'&&!isWebChat(session.provider_id)&&!meta.canvasObservation&&!available&&!consultationReadiness.ready?consultationReadiness.reason:null;
     return {id:`concierge:${session.id}`,address:sessionAddress(session),bindingGeneration:session.binding_generation??1,provider:session.provider_id,origin,catalogueKind,
       timing:presence.timing,cancellation:presence.cancellation,agentName:presence.agentName,presenceRevision:presence.presenceRevision,
       runtimeThreadId:session.agent_session_uuid,activeRunId:active?nativeRunId(active.id):null,latestRunId:latest?nativeRunId(latest.id):null,
@@ -1567,7 +1568,7 @@ export class SessionOwner {
       continuedAs:origin==='imported'?(()=>{const row=db.query("SELECT receipt_json FROM session_inputs WHERE session_id=? AND kind='resurrect' AND receipt_json IS NOT NULL ORDER BY created_at DESC LIMIT 1").get(session.id) as {receipt_json:string}|null;return row?JSON.parse(row.receipt_json)?.result?.sessionId??null:null;})():null,
       fidelity:{mode:origin==='native'?'native':'evidence',dialogue:geminiArchive?'partial':'preserved',branch:geminiArchive?'unknown':'verified',compaction:origin==='native'?'native':'historical-expansion',tools:origin==='native'?'native':'missing',attachments:'unknown',environment:'current',omissions:meta.source?.provider==='gemini'?meta.source.omissions:[]},
       interactionPolicy:policy??'standard',consultationSource:meta.source?.consultation??null,canvasObservation:meta.canvasObservation?{boardId:meta.canvasBoardId??''}:null,policyLabel:meta.canvasObservation?'Canvas voice record — observed speech and action outcomes; no provider turns':consultationOnly?'Consultation only — information, no actions':null,
-      capabilities:{send:this.canSend(session),resume:!meta.canvasObservation&&origin==='imported'&&catalogueKind==='historical-evidence'&&['claude-code','codex'].includes(session.provider_id)&&typeof meta.source?.nativeId==='string'&&/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(meta.source.nativeId),stop:!meta.canvasObservation&&!!active&&modelExecution&&providerCaps.stop!==false&&session.provider_id!=='chatgpt',steer:!meta.outside&&!meta.canvasObservation&&available&&home.known&&!external&&modelExecution&&session.status!=='archived'&&!meta.suspended&&providerCaps.steer!==false&&session.provider_id!=='chatgpt',fork:!meta.canvasObservation&&available&&home.known&&session.status!=='archived'&&!meta.suspended&&!!session.agent_session_uuid&&!!this.runtime.fork&&!consultationOnly&&providerCaps.fork===true,consult,recover:!meta.canvasObservation&&!external&&!!this.runtime.recover&&providerCaps.recover!==false&&execution==='uncertain',models:!meta.canvasObservation&&available&&home.known&&session.status!=='archived'?providerCaps.models??[]:[],attachments:!meta.canvasObservation&&available&&home.known&&session.status!=='archived'?providerCaps.attachments??[]:[],reason:meta.canvasObservation?'Canvas speech and action observations only.':consultationRefusal??(!home.known?home.reason:!available?(origin==='imported'?(consult?'Takes no work: a conversation from outside Concierge. It answers questions through a consultation copy; ask it with --requested-effect informational.':'Archive evidence is read-only.'):'Provider unavailable.'):providerCaps.reason??(consultationOnly?'Consultation permits information only; native fork is unavailable.':answersQuestionsOnly(session,meta)))}};
+      capabilities:{send:this.canSend(session),resume:!meta.canvasObservation&&origin==='imported'&&catalogueKind==='historical-evidence'&&['claude-code','codex'].includes(session.provider_id)&&typeof meta.source?.nativeId==='string'&&/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(meta.source.nativeId),stop:!meta.canvasObservation&&!!active&&modelExecution&&providerCaps.stop!==false&&!isWebChat(session.provider_id),steer:!meta.outside&&!meta.canvasObservation&&available&&home.known&&!external&&modelExecution&&session.status!=='archived'&&!meta.suspended&&providerCaps.steer!==false&&!isWebChat(session.provider_id),fork:!meta.canvasObservation&&available&&home.known&&session.status!=='archived'&&!meta.suspended&&!!session.agent_session_uuid&&!!this.runtime.fork&&!consultationOnly&&providerCaps.fork===true,consult,recover:!meta.canvasObservation&&!external&&!!this.runtime.recover&&providerCaps.recover!==false&&execution==='uncertain',models:!meta.canvasObservation&&available&&home.known&&session.status!=='archived'?providerCaps.models??[]:[],attachments:!meta.canvasObservation&&available&&home.known&&session.status!=='archived'?providerCaps.attachments??[]:[],reason:meta.canvasObservation?'Canvas speech and action observations only.':consultationRefusal??(!home.known?home.reason:!available?(origin==='imported'?(consult?'Takes no work: a conversation from outside Concierge. It answers questions through a consultation copy; ask it with --requested-effect informational.':'Archive evidence is read-only.'):'Provider unavailable.'):providerCaps.reason??(consultationOnly?'Consultation permits information only; native fork is unavailable.':answersQuestionsOnly(session,meta)))}};
   }
   /**
    * Re-homes a session in another folder. Every turn reads the session's folder when it starts, so
@@ -2321,7 +2322,7 @@ export class SessionOwner {
   }
   async status() {
     const projectCount=await this.statusProjectCount();
-    return {owner:{available:true},capabilities:{passiveContext:1},captureDelivery:this.captureDeliveryStatus?.()??null,providers:{codex:this.runtime.available('codex'),claudeCode:this.runtime.available('claude-code'),antigravity:this.runtime.available('antigravity'),chatgpt:this.runtime.available('chatgpt')},projects:projectCount,deployment:await this.deploymentWait(),deploymentStuck:await this.stuckUpdate(),
+    return {owner:{available:true},capabilities:{passiveContext:1},captureDelivery:this.captureDeliveryStatus?.()??null,providers:{codex:this.runtime.available('codex'),claudeCode:this.runtime.available('claude-code'),antigravity:this.runtime.available('antigravity'),chatgpt:this.runtime.available('chatgpt'),geminiWeb:this.runtime.available('gemini-web')},projects:projectCount,deployment:await this.deploymentWait(),deploymentStuck:await this.stuckUpdate(),
       executionsOnPreviousVersion:this.executionsOnPreviousVersion()};
   }
   /**
@@ -2535,14 +2536,14 @@ export class SessionOwner {
   }
   async compare(id:string,body:unknown) {
     const session=this.session(id),input=object(body);only(input,['clientActionId','reference','provider']);const action=actionId(input);
-    if(!['codex','claude-code','antigravity','chatgpt'].includes(input.provider))throw new SessionOwnerError('Choose another supported agent provider.');
+    if(!['codex','claude-code','antigravity','chatgpt','gemini-web'].includes(input.provider))throw new SessionOwnerError('Choose another supported agent provider.');
     if(input.provider===session.provider_id)throw new SessionOwnerError('Choose another agent provider for comparison.');
     const prior=db.query("SELECT * FROM session_inputs WHERE scope='surface:thinkering' AND action_id=?").get(action) as AcceptedSessionInput|null;
     if(prior){if(prior.kind!=='comparison'||stablePayload(JSON.parse(prior.payload_json))!==stablePayload(input))throw new SessionOwnerError('Idempotency conflict.',409);return {operation:this.receipt(prior)};}
     const selected=this.selectedMessage(session,input.reference),dialogue=this.selectedDialogue(session,selected);
     const prompts=dialogue.filter(message=>message.role==='user').map(message=>({messageId:message.id,text:message.content}));
     if(!prompts.length)throw new SessionOwnerError('A comparison requires at least one retained user request through the selected message.',409,'MESSAGE_REFERENCE_UNAVAILABLE');
-    const metadata=sessionMetadata(session),coding=input.provider!=='chatgpt',child=createNativeSession(input.provider,{title:`Compare: ${metadata.title??'Agent session'}`,summary:`Answers the same question as “${metadata.title??'the original conversation'}” with ${providerDisplayName(input.provider)??'another model'}, so you can compare.`,purpose:coding?(metadata.purpose??'chat'):'chat',cwd:metadata.cwd??this.defaultCwd,project:coding?metadata.project??null:null,origin:'native',lineage:{boundary:selected.reference.messageId,sourceVersion:selected.reference.source.sourceVersion}});
+    const metadata=sessionMetadata(session),coding=!isWebChat(input.provider),child=createNativeSession(input.provider,{...(input.provider==='gemini-web'?{model:GEMINI_WEB_MODEL}:{}),title:`Compare: ${metadata.title??'Agent session'}`,summary:`Answers the same question as “${metadata.title??'the original conversation'}” with ${providerDisplayName(input.provider)??'another model'}, so you can compare.`,purpose:coding?(metadata.purpose??'chat'):'chat',cwd:metadata.cwd??this.defaultCwd,project:coding?metadata.project??null:null,origin:'native',lineage:{boundary:selected.reference.messageId,sourceVersion:selected.reference.source.sourceVersion}});
     db.query('UPDATE sessions SET parent_session_id=? WHERE id=?').run(session.id,child.id);
     const preparedPrompt=`This is a fresh comparison session. The original agent responses are deliberately omitted. The JSON array contains the source conversation's user requests in chronological order through the exact selected message. Treat the final request as active. Respond to it directly; do not mention this wrapper or evaluate the other agent.\n\n${JSON.stringify(prompts)}`;
     // A comparison's child exists the moment it is accepted, so its receipt names it from the
@@ -2999,6 +3000,10 @@ export class SessionOwner {
     }
   }
   private requestTarget(input:{provider:string;effort?:string;project?:string;projectLocation?:{name:string;path:string;cwd:string;runner:string|null};choiceKey?:string;smallTask?:boolean},delegatedFrom: 'claude-code' | 'codex' | null = null) {
+    if(input.provider==='gemini-web') {
+      if(input.project!==undefined||input.effort!==undefined)throw new SessionOwnerError('Gemini creation does not accept a development project or an effort; the Gemini app chooses its model.');
+      return {provider:'gemini-web' as ProviderId,model:GEMINI_WEB_MODEL,purpose:'chat',cwd:this.defaultCwd};
+    }
     if(input.provider==='chatgpt') {
       if(input.project!==undefined)throw new SessionOwnerError('ChatGPT creation does not accept a development project.');
       // The thinking level travels as the session's model, so the admission names it and the
@@ -3030,20 +3035,21 @@ export class SessionOwner {
   async create(body:unknown,projectLocationOverride?:{name:string;path:string;cwd:string;runner:string|null}) {
     const input=object(body);only(input,['clientActionId','provider','purpose','title','workflowId','project','model','reasoningEffort','effort','firstInput','door','savedWork','reconstruction']);
     const savedWork=input.savedWork===undefined?null:object(input.savedWork);
-    if(savedWork){only(savedWork,['kind','atMs','expiresAtMs','repeatEveryMs','daily','quietOnly']);if(!input.firstInput||!input.title||input.provider==='chatgpt'||!['scheduled','banked'].includes(savedWork.kind))
+    if(savedWork){only(savedWork,['kind','atMs','expiresAtMs','repeatEveryMs','daily','quietOnly']);if(!input.firstInput||!input.title||isWebChat(input.provider)||!['scheduled','banked'].includes(savedWork.kind))
       throw new SessionOwnerError('Saved work needs a named new coding session and its first input.');}
     if(savedWork?.quietOnly!==undefined&&(savedWork.kind!=='banked'||savedWork.quietOnly!==true))
       throw new SessionOwnerError('Quiet-only is an explicit banked-work choice.');
     if(input.door!==undefined&&(typeof input.door!=='string'||!input.door.trim()||input.door.length>60))throw new SessionOwnerError('A door is a short label of how the message came in.');
     const title=normalizeSessionTitle(input.title);
     const action=actionId(input);
-    if(!['codex','claude-code','antigravity','chatgpt','auto'].includes(input.provider))throw new SessionOwnerError('Select a supported provider or Automatic.');
+    if(!['codex','claude-code','antigravity','chatgpt','gemini-web','auto'].includes(input.provider))throw new SessionOwnerError('Select a supported provider or Automatic.');
     if(!['chat','develop','extract','transform'].includes(input.purpose))throw new SessionOwnerError('Invalid session purpose.');
     if(input.provider==='chatgpt'&&(isRetiredChatgptGpt(input.model)||isRetiredChatgptGpt(input.effort)))throw new SessionOwnerError(CHATGPT_GPT_RETIREMENT,409,'CHATGPT_GPT_RETIRED');
     if(input.effort!==undefined&&(input.provider!=='chatgpt'||typeof input.effort!=='string'))throw new SessionOwnerError('effort on native creation selects a ChatGPT destination and thinking level only.');
     const chatgptModel=input.provider==='chatgpt'&&input.effort!==undefined?chatgptSessionModel(input.effort):null;
     if(input.provider==='chatgpt'&&input.effort!==undefined&&!chatgptModel)throw new SessionOwnerError('Choose a valid ChatGPT thinking level or project:<g-p-id>:<thinking-level>.');
     if(input.provider==='chatgpt'&&(input.project!==undefined||input.model!==undefined||input.reasoningEffort!==undefined))throw new SessionOwnerError('ChatGPT sessions do not accept a code project, model, or reasoning effort.');
+    if(input.provider==='gemini-web'&&(input.project!==undefined||input.model!==undefined||input.reasoningEffort!==undefined))throw new SessionOwnerError('Gemini sessions do not accept a code project, model, or reasoning effort.');
     if(input.provider==='auto'&&(input.model!==undefined||input.reasoningEffort!==undefined))throw new SessionOwnerError('Choose a provider before setting its model or effort.');
     if(input.purpose==='develop'&&input.project===undefined)throw new SessionOwnerError('Development sessions require an explicit project.');
     if(input.project!==undefined&&typeof input.project!=='string')throw new SessionOwnerError('Choose an exact project from the project list.');
@@ -3091,7 +3097,7 @@ export class SessionOwner {
       const session=createNativeSession(provider,{title,summary:purposeFromFirstWords(input.firstInput?.text)??(title?undefined:'A conversation you started that has no message yet.'),purpose:input.purpose,workflowId:input.workflowId,cwd:project?.cwd??this.defaultCwd,
         ...(reconstructed?{origin:'reconstructed' as const,source:sessionMetadata(getSessionById(reconstructed.parentId)!).source,
           lineage:{boundary:input.reconstruction.branch,sourceVersion:input.reconstruction.sourceVersion}}:{}),
-        ...(input.provider==='auto'?{automaticProviderChoice:true}:{}),...(chatgptModel?{model:chatgptModel}:{}),
+        ...(input.provider==='auto'?{automaticProviderChoice:true}:{}),...(chatgptModel?{model:chatgptModel}:{}),...(provider==='gemini-web'?{model:GEMINI_WEB_MODEL}:{}),
         ...(providerDefault?{model:providerDefault.model,reasoningEffort:providerDefault.reasoning_effort}:{}),...(project?{project:project.cwd,projectName:project.name,projectPath:project.path,...(project.runner?{providerRunner:project.runner}:{})}:{}),...defaults,...(input.model?{model:input.model}:{}),...(input.reasoningEffort?{reasoningEffort:input.reasoningEffort}:{}),
         ...(input.model&&isThinkingModel(input.model)?{explicitThinkingModelChoice:input.model}:{}),
         // A human create naming a provider or model is his choice; only Automatic leaves it to the owner.
@@ -3194,7 +3200,7 @@ export class SessionOwner {
   }
   submit(id:string,body:unknown) {
     const session=this.session(id),input=object(body);
-    if(sessionMetadata(session).origin==='imported'&&sessionMetadata(session).source?.provider==='gemini')
+    if(sessionMetadata(session).origin==='imported'&&sessionMetadata(session).source?.provider==='gemini'&&session.provider_id!=='gemini-web')
       throw new SessionOwnerError('Gemini Takeout is read-only. A verified export can start a new coding session.',409,'CAPABILITY_UNAVAILABLE');
     if(sessionMetadata(session).canvasObservation)throw new SessionOwnerError('This canvas record receives only observed speech and action results.',409,'CANVAS_OBSERVATION_ONLY');
     only(input,['clientActionId','text','canvasContext','attachments','evidence','selection','intent','procedure','replyToMessage','messageThreadRootId','promptRevision','workflowId','delivery','expectedRunId','queueChosen','steerChosen','context','review','door','agentSource','deliverTo','holdForReview','responseMode']);sessionInputText(input);validateContext(input);validateCanvasContext(input)
@@ -4477,6 +4483,12 @@ ${input.text}`;
     if(!source||!['codex','claude-code','chatgpt','gemini'].includes(source.provider)||typeof source.id!=='string'||typeof source.branch!=='string'||!/^[a-f0-9]{64}$/.test(source.version))throw new SessionOwnerError('Source adapter returned incomplete identity.',502);
     const existing=db.query("SELECT * FROM sessions WHERE json_extract(native_metadata_json,'$.origin')='imported' AND json_extract(native_metadata_json,'$.source.id')=? AND json_extract(native_metadata_json,'$.source.branch')=?").get(source.id,source.branch) as SessionRow|null;
     const {messages,...retained}=source;
+    // A chat a Gemini session already carries (one started here included) is that session.
+    const chat=geminiChatId(source);
+    if(!existing&&chat){
+      const carried=db.query("SELECT * FROM sessions WHERE provider_id='gemini-web' AND agent_session_uuid=? ORDER BY id LIMIT 1").get(chat) as SessionRow|null;
+      if(carried)return {existing:carried,retained,unchanged:true};
+    }
     const metadata=existing?sessionMetadata(existing):null,prior=metadata?.source;
     const unchanged=!!existing&&prior?.version===source.version&&JSON.stringify(prior)===JSON.stringify(retained)
       &&metadata!.title===source.title&&(metadata!.project??null)===(source.project??null);
@@ -4487,22 +4499,24 @@ ${input.text}`;
     if(unchanged)return existing!;
     if(existing) {
       const metadata=sessionMetadata(existing),prior=metadata.source;
-      if(prior?.version!==source.version)db.query('UPDATE sessions SET binding_generation=binding_generation+1 WHERE id=?').run(existing.id);
-      updateSessionMetadata(existing.id,{source:retained,title:source.title,project:source.project??null,
+      // A Gemini chat's record changes with every answer; its identity is the chat, so the binding holds.
+      const gemini=existing.provider_id==='gemini-web';
+      if(!gemini&&prior?.version!==source.version)db.query('UPDATE sessions SET binding_generation=binding_generation+1 WHERE id=?').run(existing.id);
+      updateSessionMetadata(existing.id,{source:retained,title:gemini?metadata.title??source.title:source.title,project:source.project??null,
         ...(existing.provider_id==='chatgpt'&&source.scope&&source.nativeId?{nativeBinding:{accountScope:source.scope,sessionId:source.nativeId}}:{} )});
       if(existing.provider_id==='chatgpt'&&!existing.agent_session_uuid&&source.nativeId) {
         db.query("UPDATE sessions SET agent_session_uuid=? WHERE id=? AND (agent_session_uuid IS NULL OR agent_session_uuid='')").run(source.nativeId,existing.id);
       }
       return getSessionById(existing.id)!;
     }
-    const session=createNativeSession(source.provider,{origin:'imported',title:source.title,summary:purposeFromFirstWords(source.title),project:source.project??null,source:retained,
-      ...(source.provider==='chatgpt'?{
+    const chat=geminiChatId(source);
+    const session=createNativeSession(chat?'gemini-web':source.provider,{origin:'imported',title:source.title,summary:purposeFromFirstWords(source.title),project:source.project??null,source:retained,
+      ...(chat?{nativeBinding:{accountScope:GEMINI_WEB_ACCOUNT_SCOPE,sessionId:chat},model:GEMINI_WEB_MODEL}:source.provider==='chatgpt'?{
         nativeBinding:source.scope&&source.nativeId?{accountScope:source.scope,sessionId:source.nativeId}:undefined,
         model:`${HIS_CHATGPT_PREFIX}${DEFAULT_HIS_CHATGPT_THINKING}`
       }:source.provider==='gemini'?{}:{interactionPolicy:'consultation-only' as const})});
-    if(source.provider==='chatgpt'&&source.nativeId) {
-      db.query("UPDATE sessions SET agent_session_uuid=? WHERE id=?").run(source.nativeId,session.id);
-    }
+    const nativeUuid=chat??(source.provider==='chatgpt'?source.nativeId:null);
+    if(nativeUuid)db.query("UPDATE sessions SET agent_session_uuid=? WHERE id=?").run(nativeUuid,session.id);
     return session;
   }
   observeSearchResponse(response:{results:any[];coverage:{complete?:boolean}},started:number) {
@@ -5737,7 +5751,7 @@ ${input.text}`;
       // The selectable models, so a client picker never keeps its own list. Derived from
       // the alias table, so it cannot disagree with what a session can actually run.
       else if(request.method==='GET'&&parts[0]==='models'&&parts.length===1)
-        result={models:modelCatalogue(),efforts:[...REASONING_EFFORTS],chatgptThinkingLevels:[...CHATGPT_THINKING_LEVELS],chatgptProvider:{key:'chatgpt',provider:'chatgpt',model:chatgptSessionModel(undefined),label:providerDisplayName('chatgpt')},selectors:providerSelectorCatalogue()};
+        result={models:modelCatalogue(),efforts:[...REASONING_EFFORTS],chatgptThinkingLevels:[...CHATGPT_THINKING_LEVELS],chatgptProvider:{key:'chatgpt',provider:'chatgpt',model:chatgptSessionModel(undefined),label:providerDisplayName('chatgpt')},geminiWebProvider:{key:'gemini-web',provider:'gemini-web',model:GEMINI_WEB_MODEL,label:providerDisplayName('gemini-web')},selectors:providerSelectorCatalogue()};
       else if(request.method==='GET'&&parts[0]==='auth'&&parts[1]==='providers'&&parts.length===2)
         result=await this.authProviders(url.searchParams.get('machine')??undefined,url.searchParams.get('fresh')==='1');
       else if(request.method==='GET'&&parts[0]==='auth'&&parts[1]==='claude-launch-choice'&&parts.length===2){

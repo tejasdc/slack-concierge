@@ -98,7 +98,7 @@ export interface CapabilityAttachment {
 }
 
 export interface ChatGptAdmission {
-  provider: "chatgpt";
+  provider: "chatgpt" | "gemini-web";
   purpose: "chat";
   inputId: string;
   runId: string;
@@ -195,6 +195,16 @@ export const chatGptCapabilities: ProviderCapabilities = {
   reason: "ChatGPT native Stop, steering, fork, outbound tools and enforced consultation are unavailable.",
 };
 
+export const geminiWebCapabilities: ProviderCapabilities = {
+  send: true, stop: false, steer: false, consultation: false, history: true,
+  fork: false, forkBoundary: null, consultationFork: false,
+  reason: "Gemini takes words only: no Stop, steering, fork, files or outbound tools.",
+};
+
+type WebChannel = Readonly<{ id: "chatgpt" | "gemini-web"; name: string; path: string; code: "CHATGPT" | "GEMINI" }>;
+const CHATGPT_CHANNEL: WebChannel = { id: "chatgpt", name: "ChatGPT", path: "/session-capabilities/v1/provider/", code: "CHATGPT" };
+const GEMINI_CHANNEL: WebChannel = { id: "gemini-web", name: "Gemini", path: "/session-capabilities/v1/gemini-web/", code: "GEMINI" };
+
 export class SessionCapabilityError extends Error {
   constructor(
     readonly code: string,
@@ -210,11 +220,11 @@ export class SessionCapabilityError extends Error {
 export class ChatGptDispatchError extends ProviderDispatchError {
   constructor(readonly evidence: Extract<CapabilityEvidence, { kind: "failure" }>, binding: ChatGptBinding | null, turnId: string | null) {
     super({ message: evidence.message,
-      failureClass: !evidence.uncertain && ["CHATGPT_NOT_SENT", "CHATGPT_SEND_FAILED"].includes(evidence.code) ? "retryable" : "parked_terminal",
+      failureClass: !evidence.uncertain && /^(CHATGPT|GEMINI)_(NOT_SENT|SEND_FAILED)$/.test(evidence.code) ? "retryable" : "parked_terminal",
       terminalConfirmed: !evidence.uncertain,
       // A proven-unsent Pro limit names its reset: the turn is held until then as a usage wait
       // instead of being retried every minute while nothing can be sent (2026-11-17).
-      clearsAtMs: !evidence.uncertain && ["CHATGPT_NOT_SENT", "CHATGPT_SEND_FAILED"].includes(evidence.code)
+      clearsAtMs: !evidence.uncertain && /^CHATGPT_(NOT_SENT|SEND_FAILED)$/.test(evidence.code)
         ? chatGptLimitResetMs(evidence.message) : null,
       providerSessionId: binding?.sessionId, providerTurnId: turnId });
     this.name = "ChatGptDispatchError";
@@ -243,7 +253,7 @@ export function chatGptLimitResetMs(message: string): number | null {
   return Number.isFinite(ms) ? ms : null;
 }
 
-const providerPath = "/session-capabilities/v1/provider/";
+const providerPath = CHATGPT_CHANNEL.path;
 const digest = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
 const isHash = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 const nonempty = (value: unknown): value is string => typeof value === "string" && value.length > 0;
@@ -507,16 +517,16 @@ export class SessionCapabilityClient {
     return value;
   }
 
-  async start(run: CapabilityRunRef, providerInput: ChatGptProviderInput, signal?: AbortSignal) {
+  async start(run: CapabilityRunRef, providerInput: ChatGptProviderInput, signal?: AbortSignal, channel: WebChannel = CHATGPT_CHANNEL) {
     exactFields(providerInput, ["id", "prompt", "purpose", "model", "attachments", "policy", "nativeBinding"]);
     verify(providerInput.id === run.runId, "The native provider effect must use the existing common run UUID.");
-    const value = await this.post<ChatGptReceipt>(providerPath + "start", { ...runRef(run), providerInput }, signal);
+    const value = await this.post<ChatGptReceipt>(channel.path + "start", { ...runRef(run), providerInput }, signal);
     this.verifyReceipt(value, run);
     return value;
   }
 
-  async reconcile(run: CapabilityRunRef, signal?: AbortSignal) {
-    const value = await this.post<ChatGptReceipt>(providerPath + "reconcile", runRef(run), signal);
+  async reconcile(run: CapabilityRunRef, signal?: AbortSignal, channel: WebChannel = CHATGPT_CHANNEL) {
+    const value = await this.post<ChatGptReceipt>(channel.path + "reconcile", runRef(run), signal);
     this.verifyReceipt(value, run);
     return value;
   }
@@ -538,8 +548,18 @@ export class SessionCapabilityClient {
     }
   }
 
-  async observe(run: CapabilityRunRef, after: string | null, signal?: AbortSignal) {
-    const value = await this.post<ChatGptObservation>(providerPath + "observe", { ...runRef(run), after }, signal);
+  /** The reconcile of a retained Gemini run. */
+  reconcileGemini(run: CapabilityRunRef, signal?: AbortSignal) { return this.reconcile(run, signal, GEMINI_CHANNEL); }
+
+  async geminiHistory(input: ChatGptReadRef & { cursor: string | null; limit: number }, signal?: AbortSignal) {
+    const value = await this.post<{ messages: CapabilityMessage[]; nextCursor: string | null }>(GEMINI_CHANNEL.path + "history",
+      { ...this.readRef(input), cursor: input.cursor, limit: input.limit }, signal);
+    verifyHistory(value);
+    return value;
+  }
+
+  async observe(run: CapabilityRunRef, after: string | null, signal?: AbortSignal, channel: WebChannel = CHATGPT_CHANNEL) {
+    const value = await this.post<ChatGptObservation>(channel.path + "observe", { ...runRef(run), after }, signal);
     verify(isRecord(value) && value.runId === run.runId && Array.isArray(value.events) && typeof value.complete === "boolean"
       && (value.nextCursor === null || nonempty(value.nextCursor)), "Invalid provider observation identity or shape.");
     for (const event of value.events) verify(isRecord(event) && event.runId === run.runId && event.inputId === run.inputId
@@ -556,25 +576,25 @@ export class SessionCapabilityClient {
    * minutes), and the same run id makes a repeated start idempotent. Repair report, 7:26 PM
    * 2026-10-09: such a start was marked permanently failed.
    */
-  private async startWhenOwnerAnswers(run: CapabilityRunRef, providerInput: ChatGptProviderInput, signal?: AbortSignal) {
+  private async startWhenOwnerAnswers(run: CapabilityRunRef, providerInput: ChatGptProviderInput, signal?: AbortSignal, channel: WebChannel = CHATGPT_CHANNEL) {
     const until = Date.now() + 120_000;
     for (let pause = 2_000; ; pause = Math.min(pause * 2, 20_000)) {
-      const outcome = await this.start(run, providerInput, signal).then(value => ({ value }), (error: unknown) => ({ error }));
+      const outcome = await this.start(run, providerInput, signal, channel).then(value => ({ value }), (error: unknown) => ({ error }));
       if ("value" in outcome) return outcome.value;
       // A repeated start uses the same run id. The host returns an existing dispatched effect
       // unchanged, and only rearms a receipt that proves no browser dispatch happened.
       const ownerStarting = outcome.error instanceof SessionCapabilityError && !signal?.aborted
         && (outcome.error.code === "SESSION_OWNER_UNAVAILABLE"
           || outcome.error.code === "CAPABILITY_DISCONNECTED"
-          || outcome.error.code === "CHATGPT_CAPABILITY_UNAVAILABLE"
+          || outcome.error.code === `${channel.code}_CAPABILITY_UNAVAILABLE`
           || outcome.error.status === 503);
       if (!ownerStarting) throw outcome.error;
       // Thinkering still restarting after two minutes is a lost place in line, not an uncertain
       // send: the next attempt starts under this same run id, which Thinkering accepts at most once
       // (an effect it already holds is returned, never sent again). Parking it as uncertain stranded
       // a question Thinkering had no record of (6801, 12:47 on 2026-10-16).
-      if (Date.now() + pause > until) throw new SessionCapabilityError("CHATGPT_NOT_SENT",
-        "Thinkering was restarting and did not take this send; it goes again under the same run, which ChatGPT receives at most once.",
+      if (Date.now() + pause > until) throw new SessionCapabilityError(`${channel.code}_NOT_SENT`,
+        `Thinkering was restarting and did not take this send; it goes again under the same run, which ${channel.name} receives at most once.`,
         outcome.error instanceof SessionCapabilityError ? outcome.error.status : null, false);
       await new Promise(resolve => setTimeout(resolve, pause));
     }
@@ -601,14 +621,14 @@ export class SessionCapabilityClient {
       if (Date.now() - asked > 60_000) { until = null; pause = 2_000; }
       until ??= Date.now() + 20 * 60_000;
       const restarting = outcome.error instanceof SessionCapabilityError && !signal?.aborted
-        && (outcome.error.code === "CAPABILITY_DISCONNECTED" || outcome.error.code === "CHATGPT_CAPABILITY_UNAVAILABLE" || outcome.error.status === 503);
+        && (outcome.error.code === "CAPABILITY_DISCONNECTED" || /^(CHATGPT|GEMINI)_CAPABILITY_UNAVAILABLE$/.test(outcome.error.code) || outcome.error.status === 503);
       if (!restarting || Date.now() + pause > until) throw outcome.error;
       await new Promise(resolve => setTimeout(resolve, pause));
     }
   }
 
-  private observeAcrossRestart(run: CapabilityRunRef, after: string | null, signal?: AbortSignal) {
-    return this.readAcrossRestart(() => this.observe(run, after, signal), signal);
+  private observeAcrossRestart(run: CapabilityRunRef, after: string | null, signal?: AbortSignal, channel: WebChannel = CHATGPT_CHANNEL) {
+    return this.readAcrossRestart(() => this.observe(run, after, signal, channel), signal);
   }
 
   async stop(run: CapabilityRunRef): Promise<never> {
@@ -662,16 +682,24 @@ export class SessionCapabilityClient {
   }
 
   createChatGptProvider(context: ChatGptRunContext): AgentProvider {
+    return this.createWebProvider(CHATGPT_CHANNEL, chatGptCapabilities, context);
+  }
+
+  createGeminiProvider(context: ChatGptRunContext): AgentProvider {
+    return this.createWebProvider(GEMINI_CHANNEL, geminiWebCapabilities, context);
+  }
+
+  private createWebProvider(channel: WebChannel, capabilities: ProviderCapabilities, context: ChatGptRunContext): AgentProvider {
     const retained = structuredClone({ run: runRef(context.run), admission: context.admission, attachments: context.attachments });
     return {
-      id: "chatgpt",
-      capabilities: { ...chatGptCapabilities },
-      run: input => this.runChatGpt(input, { ...context, ...retained }),
-      fork: async () => { throw new SessionCapabilityError("CAPABILITY_UNAVAILABLE", "ChatGPT native fork is unavailable.", 409); },
+      id: channel.id,
+      capabilities: { ...capabilities },
+      run: input => this.runWebChat(channel, input, { ...context, ...retained }),
+      fork: async () => { throw new SessionCapabilityError("CAPABILITY_UNAVAILABLE", `${channel.name} native fork is unavailable.`, 409); },
     };
   }
 
-  private async runChatGpt(input: Parameters<AgentProvider["run"]>[0], context: ChatGptRunContext): Promise<RunResult> {
+  private async runWebChat(channel: WebChannel, input: Parameters<AgentProvider["run"]>[0], context: ChatGptRunContext): Promise<RunResult> {
     const { run, admission } = context;
     let binding = admission.nativeBinding;
     let turnId: string | null = null;
@@ -702,23 +730,23 @@ export class SessionCapabilityClient {
       if (result.sessionId !== null) verify(result.sessionId === binding?.sessionId, "Provider result changed its native conversation.");
       if (turnId !== null && result.turnId !== null) verify(turnId === result.turnId, "Provider result changed its native turn.");
       turnId = result.turnId ?? turnId;
-      if (result.state === "uncertain") throw new SessionCapabilityError("CHATGPT_SEND_UNCONFIRMED", failureText(result.error, "ChatGPT send remains uncertain."), null, true);
+      if (result.state === "uncertain") throw new SessionCapabilityError(`${channel.code}_SEND_UNCONFIRMED`, failureText(result.error, `${channel.name} send remains uncertain.`), null, true);
       terminalConfirmed = true;
       input.onProviderTerminal?.();
-      if (result.state === "canceled") throw new ProviderTurnCancelledError("ChatGPT confirmed native cancellation.");
+      if (result.state === "canceled") throw new ProviderTurnCancelledError(`${channel.name} confirmed native cancellation.`);
       if (result.state === "failed") {
-        const neverSent = result.error === "CHATGPT_NOT_SENT" || result.error === "CHATGPT_SEND_FAILED";
-        throw new SessionCapabilityError(neverSent ? result.error : "CHATGPT_RUN_FAILED",
+        const neverSent = result.error === `${channel.code}_NOT_SENT` || result.error === `${channel.code}_SEND_FAILED`;
+        throw new SessionCapabilityError(neverSent ? result.error as string : `${channel.code}_RUN_FAILED`,
           preSendFailureText(result.preSend ?? receiptPreSend,
-            failureText(result.error, "ChatGPT execution failed.")), 409);
+            failureText(result.error, `${channel.name} execution failed.`)), 409);
       }
       return { text: result.text, sessionUUID: result.sessionId, providerTurnId: turnId, toolsUsed: [] };
     };
     try {
-      verify(admission.provider === "chatgpt" && admission.purpose === "chat" && admission.policy === "standard"
+      verify(admission.provider === channel.id && admission.purpose === "chat" && admission.policy === "standard"
         && (input.interactionPolicy === undefined || input.interactionPolicy === "standard")
         && admission.inputId === run.inputId && admission.runId === run.runId && Number.isSafeInteger(admission.bindingGeneration)
-        && admission.bindingGeneration > 0 && nonempty(admission.admittedAt), "ChatGPT requires an exact retained standard chat admission.");
+        && admission.bindingGeneration > 0 && nonempty(admission.admittedAt), `${channel.name} requires an exact retained standard chat admission.`);
       // A followed run types nothing, so only a new send must match what was admitted; its own
       // send created the conversation it is now bound to.
       if (!context.follow) verify(digest(input.prompt) === admission.promptHash && (input.model ?? null) === admission.model
@@ -734,7 +762,7 @@ export class SessionCapabilityClient {
       if (context.signal?.aborted) throw new SessionCapabilityError("CAPABILITY_OWNER_LOST", "The owner ended this admission before capability dispatch.", 409);
       mayHaveStarted = true;
       const send = () => this.startWhenOwnerAnswers(run, { id: run.runId, prompt: input.prompt, purpose: admission.purpose,
-        model: admission.model, attachments: context.attachments, policy: admission.policy, nativeBinding: admission.nativeBinding }, context.signal);
+        model: admission.model, attachments: context.attachments, policy: admission.policy, nativeBinding: admission.nativeBinding }, context.signal, channel);
       // A restart between recording the send and Thinkering accepting it leaves no run there: that one
       // send was never made, and Thinkering keeps at most one per run id (it re-checks the run, the
       // admitted prompt digest and the files before typing), so it is made now, once. Any other answer
@@ -743,8 +771,8 @@ export class SessionCapabilityClient {
       // restarting in that same moment (both updated at 00:52 on 2026-10-16, and the one read that
       // failed parked a live ChatGPT run), so the read waits that restart out like observation does.
       const receipt = context.follow
-        ? await this.readAcrossRestart(() => this.reconcile(run, context.signal), context.signal).catch(error => {
-          if (error instanceof SessionCapabilityError && error.code === "CHATGPT_EFFECT_NOT_FOUND") return send();
+        ? await this.readAcrossRestart(() => this.reconcile(run, context.signal, channel), context.signal).catch(error => {
+          if (error instanceof SessionCapabilityError && error.code === `${channel.code}_EFFECT_NOT_FOUND`) return send();
           throw error;
         })
         : await send();
@@ -756,11 +784,11 @@ export class SessionCapabilityClient {
       await acceptBinding(receipt.nativeBinding);
       if (receipt.acknowledgedAt !== null) input.onInputAcknowledged?.();
       if (receipt.result !== null) return await finish(receipt.result, receipt.error?.preSend);
-      if (receipt.state === "uncertain") throw new SessionCapabilityError(receipt.error?.code ?? "CHATGPT_SEND_UNCONFIRMED", failureText(receipt.error, "ChatGPT send remains uncertain."), null, true);
-      if (receipt.state === "failed") throw new SessionCapabilityError(receipt.error?.code ?? "CHATGPT_START_FAILED", failureText(receipt.error, "ChatGPT start failed."), 409);
+      if (receipt.state === "uncertain") throw new SessionCapabilityError(receipt.error?.code ?? `${channel.code}_SEND_UNCONFIRMED`, failureText(receipt.error, `${channel.name} send remains uncertain.`), null, true);
+      if (receipt.state === "failed") throw new SessionCapabilityError(receipt.error?.code ?? `${channel.code}_START_FAILED`, failureText(receipt.error, `${channel.name} start failed.`), 409);
       if (receipt.state === "canceled") {
         input.onProviderTerminal?.();
-        throw new ProviderTurnCancelledError("ChatGPT confirmed native cancellation.");
+        throw new ProviderTurnCancelledError(`${channel.name} confirmed native cancellation.`);
       }
       verify(["recorded", "running"].includes(receipt.state), "Terminal provider receipt omitted its native result.");
       input.onProgress?.({ type: "started" });
@@ -769,7 +797,7 @@ export class SessionCapabilityClient {
         // next process reads the acknowledged request on to its answer. Keep asking across that
         // restart (up to 20 minutes) instead of reporting the answer lost (2026-10-09, 7:06 PM). While
         // Thinkering starts it answers a bare 503; that counts as restarting too (live check, 7:25 PM).
-        const observation = await this.observeAcrossRestart(run, cursor, context.signal);
+        const observation = await this.observeAcrossRestart(run, cursor, context.signal, channel);
         let observedBinding = binding;
         let observedTurn = turnId;
         const verifyIdentity = (identity: { sessionId: unknown; turnId: unknown; nativeBinding: unknown }) => {

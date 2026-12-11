@@ -30,6 +30,8 @@ function hasExecutions(database: Database) {
  * (two ChatGPT Pro reviews held an update on 2026-10-09 while 12 other runs carried on).
  */
 export const CHATGPT_RUN_KIND = "chatgpt/capability-host";
+const WEB_CHAT_RUN_KINDS = (Object.keys(PROVIDER_CONTRACT) as (keyof typeof PROVIDER_CONTRACT)[])
+  .filter(provider => PROVIDER_CONTRACT[provider].runsIn === "capability-host").map(provider => `${provider}/capability-host`);
 
 export function provenRunKinds(database: Database): Set<string> {
   // A run already in a host continues whether or not this process could start new ones (the Mac's
@@ -54,7 +56,7 @@ export function provenRunKinds(database: Database): Set<string> {
   const inherited = [...hostSupervisors].flatMap(supervisor => (Object.keys(PROVIDER_CONTRACT) as (keyof typeof PROVIDER_CONTRACT)[])
     .filter(provider => guaranteeMet(provider, "carriesOnThroughUpdate"))
     .map(provider => `${provider}/${supervisor}`));
-  return new Set([CHATGPT_RUN_KIND, ...observed, ...inherited]);
+  return new Set([...WEB_CHAT_RUN_KINDS, ...observed, ...inherited]);
 }
 // A shared Codex turn's hooks run from the machine-wide wrappers with the daemon's environment. They
 // follow the turn only when the installed wrappers look up its filed helper folder (hook-pins.ts);

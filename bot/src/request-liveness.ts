@@ -1,4 +1,5 @@
 import { db, finishTurn, getSessionById, settleTurnDependencies } from './state';
+import {isWebChat} from './web-chat';
 import { canceledNotice, requestLabel } from './session-notices';
 import { getAcceptedSessionInput } from './session-inputs';
 import { markRepeatingScheduleEnded, repeatingScheduleOf } from './saved-work';
@@ -187,7 +188,7 @@ export function tellWorkerCanceled(owner: SessionOwner, input: { requestId: stri
     const session = getSessionById(input.workerSessionId);
     // ChatGPT is not an agent: a canceled request's answer is simply dropped, never announced into
     // his ChatGPT conversation (Tejas saw this notice there on 2026-10-09).
-    if (!session || session.provider_id === 'chatgpt' || !owner.canSend(session)) return null;
+    if (!session || isWebChat(session.provider_id) || !owner.canSend(session)) return null;
     return owner.admit({
         sessionId: input.workerSessionId, inputId: `canceled:${input.requestId}`, origin: 'service',
         sourceInputId: input.targetInputId, sourceRunId: turn.native_run_id, requestId: input.requestId,

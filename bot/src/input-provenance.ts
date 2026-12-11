@@ -38,7 +38,7 @@ export function inputProvenance(database:Database,input:ProvenanceInput,runIdFor
     const humanModelChoices:string[]=human&&Array.isArray(retained.humanModelChoices)
       ?retained.humanModelChoices.filter((model:unknown):model is string=>typeof model==='string'&&THINKING_MODEL_CHOICES.includes(model as any)):[];
     const humanProviderChoices:string[]=human&&Array.isArray(retained.humanProviderChoices)
-      ?retained.humanProviderChoices.filter((provider:unknown):provider is string=>typeof provider==='string'&&['claude-code','codex','antigravity','chatgpt'].includes(provider)):[];
+      ?retained.humanProviderChoices.filter((provider:unknown):provider is string=>typeof provider==='string'&&['claude-code','codex','antigravity','chatgpt','gemini-web'].includes(provider)):[];
     const humanChatGptEfforts:string[]=human&&Array.isArray(retained.humanChatGptEfforts)
       ?retained.humanChatGptEfforts.filter((effort:unknown):effort is string=>typeof effort==='string'&&CHATGPT_THINKING_LEVELS.includes(effort as any)):[];
     return {source:{inputId:delivery.origin_input_id,runId:delivery.origin_run_id,sessionId:receiveSessionFromPeer(delivery.origin_session_id,delivery.peer),peer:delivery.peer},

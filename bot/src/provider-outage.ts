@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import {isWebChat} from './web-chat';
 import { tmpdir } from "node:os";
 import { PROVIDER_ALIASES, modelDisplayName, type ProviderAliasKey } from "./aliases";
 import { db, executionChanged, getSessionById, type ProviderId } from "./state";
@@ -161,7 +162,7 @@ export async function offerOutageChoices(input: { turnId: number; status: number
   const accepted = db.query("SELECT origin FROM session_inputs WHERE id=?").get(turn.accepted_input_id) as { origin: string } | null;
   if (accepted?.origin !== "human") return;
   const session = getSessionById(turn.session_id);
-  if (!session || session.provider_id === "chatgpt") return;
+  if (!session || isWebChat(session.provider_id)) return;
   offering.add(input.turnId);
   try {
     const provider = session.provider_id as ProviderId;

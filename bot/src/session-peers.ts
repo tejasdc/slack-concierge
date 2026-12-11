@@ -1,4 +1,5 @@
 import {isDeepStrictEqual} from "node:util";
+import {isWebChat} from './web-chat';
 import {contentReaderHeaders} from './lab-content-disclosure';
 import {outsideContentReader} from './content-reader-scope';
 import {createHash,randomUUID} from 'node:crypto';
@@ -891,7 +892,7 @@ export class SessionPeers {
     const humanModelChoices=known?THINKING_MODEL_CHOICES.filter(model=>
       humanChoseThinkingModel(known.inputId,model)
       ||(provenance?.originatingHuman?.inputId===known.inputId&&humanChoseThinkingModel(actor.inputId,model))):[];
-    const humanProviderChoices=known?['claude-code','codex','antigravity','chatgpt'].filter(provider=>
+    const humanProviderChoices=known?['claude-code','codex','antigravity','chatgpt','gemini-web'].filter(provider=>
       humanChoseProvider(known.inputId,provider)
       ||(provenance?.originatingHuman?.inputId===known.inputId&&humanChoseProvider(actor.inputId,provider))):[];
     const humanChatGptEfforts=known?CHATGPT_THINKING_LEVELS.filter(effort=>
@@ -2003,8 +2004,8 @@ export class SessionPeers {
     if(input.humanModelChoices!==undefined&&(!Array.isArray(input.humanModelChoices)||input.humanModelChoices.length>THINKING_MODEL_CHOICES.length
       ||input.humanModelChoices.some((model:unknown)=>typeof model!=='string'||!THINKING_MODEL_CHOICES.includes(model as any))))
       throw new SessionOwnerError('A peer model choice must name a supported top model.',400,'PEER_MODEL_CHOICE_INVALID');
-    if(input.humanProviderChoices!==undefined&&(!Array.isArray(input.humanProviderChoices)||input.humanProviderChoices.length>4
-      ||input.humanProviderChoices.some((provider:unknown)=>typeof provider!=='string'||!['claude-code','codex','antigravity','chatgpt'].includes(provider))))
+    if(input.humanProviderChoices!==undefined&&(!Array.isArray(input.humanProviderChoices)||input.humanProviderChoices.length>5
+      ||input.humanProviderChoices.some((provider:unknown)=>typeof provider!=='string'||!['claude-code','codex','antigravity','chatgpt','gemini-web'].includes(provider))))
       throw new SessionOwnerError('A peer provider choice must name a supported provider.',400,'PEER_PROVIDER_CHOICE_INVALID');
     if(input.humanChatGptEfforts!==undefined&&(!Array.isArray(input.humanChatGptEfforts)||input.humanChatGptEfforts.length>CHATGPT_THINKING_LEVELS.length
       ||input.humanChatGptEfforts.some((effort:unknown)=>typeof effort!=='string'||!CHATGPT_THINKING_LEVELS.includes(effort as any))))
@@ -2115,7 +2116,7 @@ export class SessionPeers {
     }
     // The sender's own words stay beside the delivery text its preamble wraps for the provider.
     const humanModelChoices=origin.originatingHuman?Array.from(new Set([...(input.humanModelChoices??[]),input.humanModelChoice].filter((model:unknown)=>typeof model==='string'&&THINKING_MODEL_CHOICES.includes(model as any)))):[];
-    const humanProviderChoices=origin.originatingHuman?Array.from(new Set((input.humanProviderChoices??[]).filter((provider:unknown)=>typeof provider==='string'&&['claude-code','codex','antigravity','chatgpt'].includes(provider)))):[];
+    const humanProviderChoices=origin.originatingHuman?Array.from(new Set((input.humanProviderChoices??[]).filter((provider:unknown)=>typeof provider==='string'&&['claude-code','codex','antigravity','chatgpt','gemini-web'].includes(provider)))):[];
     const humanChatGptEfforts=origin.originatingHuman?Array.from(new Set((input.humanChatGptEfforts??[]).filter((effort:unknown)=>typeof effort==='string'&&CHATGPT_THINKING_LEVELS.includes(effort as any)))):[];
     // Only the exact Focus request's custody attestation is retained; anything else is not a grant.
     const focusCustody=origin.focusCustody?.requestId===MAC_FOCUS_REQUEST&&input.requestedEffect==='work'?{requestId:MAC_FOCUS_REQUEST}:null;
@@ -2149,7 +2150,7 @@ export class SessionPeers {
         owner.attachments(attachments);
         retainSessionInput({id:`request:${requestId}`,sessionId:target.id,scope,actionId:`request:${requestId}`,kind:'input',origin:'agent',
           payload:{text:input.text,...(typeof input.escalationReason==='string'?{escalationReason:input.escalationReason}:{}),...(machineNeed?{machineNeed}:{}),...(attachments.length?{attachments}:{}),...(routedFrom?{routedFrom}:{}),
-            ...(target.provider_id==='chatgpt'||sessionMetadata(target).interactionPolicy==='consultation-only'?{delivery:'queue'}:{})},requestId});
+            ...(isWebChat(target.provider_id)||sessionMetadata(target).interactionPolicy==='consultation-only'?{delivery:'queue'}:{})},requestId});
         sessionId=target.id;
       }
       db.query(`INSERT INTO session_peer_deliveries(request_id,peer,origin_session_id,origin_input_id,origin_run_id,target_session_id,target_input_id,requested_effect,origin_provenance_json,created_at_ms)
@@ -2219,7 +2220,7 @@ export class SessionPeers {
     const session=getSessionById(row.target_session_id)!;
     const execution=this.dependencies.owner.executionState(session);
     // A recipient with no reply command answers with its turn; every other one answers only by replying.
-    const answersWithTurn=session.provider_id==='chatgpt'||sessionMetadata(session).interactionPolicy==='consultation-only';
+    const answersWithTurn=isWebChat(session.provider_id)||sessionMetadata(session).interactionPolicy==='consultation-only';
     const replies=(db.query('SELECT * FROM session_peer_replies WHERE request_id=? ORDER BY rowid').all(requestId) as ReplyRow[]).map(reply=>{
       const payload=JSON.parse(reply.payload_json);
       const diagnostic=provenance.machineNeed?.kind==='provider-renewal'&&reply.kind==='final'&&payload.workDisposition==='failed'

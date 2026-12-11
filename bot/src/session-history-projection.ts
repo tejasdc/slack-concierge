@@ -89,7 +89,7 @@ function projectMessageOrigin(sessionId:number,message:ProviderHistoryMessage,me
   if(message.role!=='user')return {inputId:source,message:{...message,author:{kind:'agent' as const,session:authorSession(sessionId)}}};
   message={...message,author:{kind:'unknown'}};
   const chatInputs=db.query(`SELECT DISTINCT input.* FROM session_owner_events event
-    JOIN sessions session ON session.id=event.session_id AND session.provider_id='chatgpt'
+    JOIN sessions session ON session.id=event.session_id AND session.provider_id IN ('chatgpt','gemini-web')
     JOIN turns turn ON turn.id=event.turn_id AND turn.session_id=event.session_id
     JOIN session_inputs input ON input.id=event.input_id AND input.turn_id=turn.id AND input.session_id=turn.session_id
     WHERE event.session_id=? AND event.kind='message' AND turn.native_run_id=? AND turn.provider_turn_id=?

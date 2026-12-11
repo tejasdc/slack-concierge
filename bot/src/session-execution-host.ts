@@ -1,4 +1,6 @@
 import {clearSignInRefusals} from './signin-hold';
+import {GEMINI_WEB_MODEL} from './web-chat';
+import {isWebChat} from './web-chat';
 import {onCodexHistoryChanged} from './codex-session-observer';
 import {claudeAccountFolders} from './account-home-resolver';
 import {usableClaudeToken} from './claude-token-login';
@@ -30,7 +32,7 @@ import {runOutsideCodexTurn,type OutsideRun} from './outside-codex';
 import {outsideCodexPromptContent} from './outside-codex';
 import type {ProviderId} from './state';
 import {thinkeringConfigured} from './thinkering-capability-target';
-import {SessionCapabilityClient,ChatGptDispatchError,chatGptQuestionOutcomeCode,chatGptCapabilities,type ChatGptAdmission,type CapabilityEvidence,type ChatGptReceipt} from './session-capability-client';
+import {SessionCapabilityClient,ChatGptDispatchError,chatGptQuestionOutcomeCode,chatGptCapabilities,geminiWebCapabilities,type ChatGptAdmission,type CapabilityEvidence,type ChatGptReceipt} from './session-capability-client';
 import {completeNativeFork,readNativeForkPin,type NativeForkPin} from './native-session-controls';
 import {readRetainedNativeResult} from './turn-recovery';
 import {isProcessIdentityAlive} from './runtime-identity';
@@ -155,6 +157,15 @@ function noteChatgptChannelFailure(error:unknown,sessionId:number,dispatchAttemp
   try{
     recordRepairNotice(db,{key:`chatgpt-channel:${code}:${Math.floor(Date.now()/3_600_000)}`,kind:'chatgpt_channel',
       text:`The ChatGPT channel failed a request from concierge:${sessionId} with ${code}. Agents ask ChatGPT Pro through it, so fix it for all of them: Thinkering's ChatGPT adapter (packages/adapters/src/chatgpt-browser.ts, chatgpt-subscription.ts), the real Chrome on the server (remote-box docs/chatgpt-browser.md), and the run receipt under /var/lib/thinkering/production/agents/chatgpt/. The session that built the channel is session:WzIsNDYyMiwxXQ.`});
+  }catch{}
+}
+/** The Gemini channel's own faults go to the repair agent, which can read the page; a send waiting out a restart does not. */
+function noteGeminiChannelFailure(error:unknown,sessionId:number,dispatchAttempt:number):void{
+  if(dispatchAttempt<=1&&error instanceof ProviderDispatchError&&error.failureClass==='retryable')return;
+  if(!(error instanceof ChatGptDispatchError)||['GEMINI_NOT_SENT','CAPABILITY_OWNER_LOST','CAPABILITY_OBSERVATION_ABORTED'].includes(error.evidence.code))return;
+  try{
+    recordRepairNotice(db,{key:`gemini-channel:${error.evidence.code}:${Math.floor(Date.now()/3_600_000)}`,kind:'chatgpt_channel',
+      text:`The Gemini channel failed a request from concierge:${sessionId} with ${error.evidence.code}: ${error.evidence.message.slice(0,200)}. Sessions with provider gemini-web run through it: Thinkering's gemini-web-capabilities.ts and gemini-web-sender.ts, the server's signed-in Chrome (127.0.0.1:9333), and agents/gemini-web-runs.json beside the send receipts. Load the google-ai-chats skill.`});
   }catch{}
 }
 import type {RunResult} from './codex';
@@ -333,7 +344,7 @@ export class SessionExecutionHost {
     this.claudeLogin=new ClaudeAccountLogin(this.providerLoginManager);
     // Codex signs itself in over its own API and keeps the token it obtained, so there is
     // nothing here to activate — only parked work to release once the account is usable.
-    this.owner=new SessionOwner({wake:options.wake,available:provider=>provider==='chatgpt'?!!this.capabilityClient:!!options.providers[provider]&&options.providers[provider]!.capabilities?.send!==false,
+    this.owner=new SessionOwner({wake:options.wake,available:provider=>isWebChat(provider)?!!this.capabilityClient:!!options.providers[provider]&&options.providers[provider]!.capabilities?.send!==false,
       steer:input=>this.steer(input),stop:async(session,turn)=>{const stopped=options.registry.requestSessionStop(session,turn);if(!stopped.matched)return false;await stopped.completion;return true;},
       prepareCodexTestConnectionLoss:(session,turn)=>this.prepareTestCodexConnectionLoss(session,turn),
       codexTestConnectionLoss:(session,turn,binding)=>this.loseTestCodexConnection(session,turn,binding),
@@ -1194,6 +1205,7 @@ export class SessionExecutionHost {
     ]);
   }
   private capabilities(session:SessionRow) {
+    if(session.provider_id==='gemini-web'&&this.capabilityClient)return {...geminiWebCapabilities,recover:true,models:[GEMINI_WEB_MODEL],attachments:[]};
     if(session.provider_id==='chatgpt'&&this.capabilityClient)return {...chatGptCapabilities,recover:true,models:['chat','work',...CHATGPT_THINKING_LEVELS,...CHATGPT_THINKING_LEVELS.map(level=>HIS_CHATGPT_PREFIX+level)],attachments:['*/*']};
     const provider=this.options.providers[session.provider_id],restricted=sessionMetadata(session).interactionPolicy==='consultation-only';
     const models=[...new Set(Object.values(PROVIDER_ALIASES).filter(alias=>alias.provider===session.provider_id).flatMap(alias=>'model' in alias?[alias.model]:[]))];
@@ -1206,6 +1218,11 @@ export class SessionExecutionHost {
       if(!sessionMetadata(session).nativeBinding)return null;
       if(!this.capabilityClient)throw new Error('ChatGPT history capability unavailable.');
       return this.capabilityClient.history({...this.readRef(session),cursor,limit});
+    }
+    if(session.provider_id==='gemini-web') {
+      if(!sessionMetadata(session).nativeBinding)return null;
+      if(!this.capabilityClient)throw new Error('Gemini history capability unavailable.');
+      return this.capabilityClient.geminiHistory({...this.readRef(session),cursor,limit});
     }
     const provider=this.options.providers[session.provider_id];
     if(!provider?.history||!session.agent_session_uuid)return null;
@@ -1375,7 +1392,7 @@ export class SessionExecutionHost {
               if(!root)throw new Error('The active turn has no owned attachment root.');
               const transcripts=[];for(const attachment of attachments){const path=join(root,`${attachment.id}-${attachment.name}`);await writeFile(path,Buffer.from(attachment.base64,'base64'),{mode:0o600});text+=`\nAttached ${attachment.contentType} file ${JSON.stringify(attachment.name)}: ${path}`;if(attachment.contentType.startsWith('audio/')){if(attachment.transcriptText)transcripts.push({slackFileId:attachment.id,title:attachment.name,text:attachment.transcriptText,source:'local' as const});else{const heard=await attachedRecordingWords({slackFileId:attachment.id,title:attachment.name,path});if(heard.transcript)transcripts.push(heard.transcript);if(heard.note)text+=`\n${heard.note}`;}}}const transcript=transcriptionPrompt(transcripts.filter(item=>!body.text?.includes(item.text)));text+=transcript?`\n\n${transcript}`:'';
             }
-            if(sessionMetadata(session).interactionPolicy!=='consultation-only'&&session.provider_id!=='chatgpt'&&!canvasSpeech) {
+            if(sessionMetadata(session).interactionPolicy!=='consultation-only'&&!isWebChat(session.provider_id)&&!canvasSpeech) {
               const interests=await interestTurnContext(interestRequestText(attached,body.text),this.capabilityClient,target.turnId);
               text=[sessionInputEnvelope(attached,nativeRunId(target.turnId),text),interests].filter(Boolean).join('\n\n');
             }
@@ -1800,7 +1817,7 @@ export class SessionExecutionHost {
     const canvasPassiveFileContext:string[]=[];
     try {
       if(attachments.length&&metadata.interactionPolicy==='consultation-only')throw new ProviderCapabilityUnavailableError('attachments','Information-only consultation cannot read attached files.');
-      if(!adoption&&(attachments.length||passiveAttachments.length)&&session.provider_id!=='chatgpt') {
+      if(!adoption&&(attachments.length||passiveAttachments.length)&&!isWebChat(session.provider_id)) {
         staging=await mkdtemp(join(tmpdir(),`concierge-native-${claim.turn_id}-`));additionalDirs.push(staging);
         const transcripts=[];for(const attachment of attachments){const path=join(staging,`${attachment.id}-${attachment.name}`);await writeFile(path,Buffer.from(attachment.base64,'base64'),{mode:0o600});if(onRunner)stagedFiles.push({path,base64:attachment.base64});prompt+=`\nAttached ${attachment.contentType} file ${JSON.stringify(attachment.name)}: ${path}`;if(attachment.contentType.startsWith('audio/')){if(attachment.transcriptText)transcripts.push({slackFileId:attachment.id,title:attachment.name,text:attachment.transcriptText,source:'local' as const});else{const heard=await attachedRecordingWords({slackFileId:attachment.id,title:attachment.name,path});if(heard.transcript)transcripts.push(heard.transcript);if(heard.note)prompt+=`\n${heard.note}`;}}}const transcript=transcriptionPrompt(transcripts.filter(item=>!payload.text?.includes(item.text)));prompt+=transcript?`\n\n${transcript}`:'';
         if(canvasSpeech) {
@@ -1823,7 +1840,7 @@ export class SessionExecutionHost {
           if(savedTranscript)canvasPassiveFileContext.push(savedTranscript);
         }
       }
-      const nativeContext=metadata.interactionPolicy!=='consultation-only'&&session.provider_id!=='chatgpt';
+      const nativeContext=metadata.interactionPolicy!=='consultation-only'&&!isWebChat(session.provider_id);
       let canvasApplicationContext:string|null=null;
       if(nativeContext&&!adoption) {
         const runId=nativeRunId(claim.turn_id);
@@ -1917,32 +1934,35 @@ export class SessionExecutionHost {
               custodySuccessor:protectedRun,appServerClient:client};
           }
           if(!adoption&&this.draining)throw new OwnerDrainBeforeProviderAdmissionError();
-          const followed=adoption&&session.provider_id==='chatgpt'?JSON.parse(getAcceptedSessionInput(input.id)!.receipt_json??'{}').admission??null:null;
+          const followed=adoption&&isWebChat(session.provider_id)?JSON.parse(getAcceptedSessionInput(input.id)!.receipt_json??'{}').admission??null:null;
           const admission=adoption?followed:this.retainAdmission(claim,input,session,actual,attachments);
-          if(adoption&&session.provider_id==='chatgpt'&&!admission)throw new ProviderDispatchError({message:'The ChatGPT send this run made has no retained admission; it cannot be followed.',terminalConfirmed:false,toolsUsed:[]});
-          if(adoption&&session.provider_id==='chatgpt'){
+          if(adoption&&isWebChat(session.provider_id)&&!admission)throw new ProviderDispatchError({message:'The web chat send this run made has no retained admission; it cannot be followed.',terminalConfirmed:false,toolsUsed:[]});
+          if(adoption&&isWebChat(session.provider_id)){
             await this.ownerServing;
             log('info','chatgpt_run_follow_started',{turn_id:claim.turn_id,execution_id:adoption.execution.execution_id});
           }
-          if(session.provider_id==='chatgpt'&&admission) {
+          if(isWebChat(session.provider_id)&&admission) {
             // Only a person's or an asking agent's own words are ever typed into ChatGPT. Concierge's
             // service notices (cancellations, returns, reminders) are for agents and stop here.
-            if(input.origin==='service'&&!boundLabInvocation(input))throw new ProviderCapabilityUnavailableError('send','ChatGPT receives only a person’s request, an asking agent’s request, or an exact bound Lab invocation; a service notice is not sent.');
-            if(!this.capabilityClient)throw new ProviderCapabilityUnavailableError('send','ChatGPT capability is not configured.');
-            if(admission.purpose!=='chat'||admission.policy!=='standard')throw new ProviderCapabilityUnavailableError('send','ChatGPT does not support this purpose or consultation policy.');
+            if(input.origin==='service'&&!boundLabInvocation(input))throw new ProviderCapabilityUnavailableError('send','A web chat receives only a person’s request, an asking agent’s request, or an exact bound Lab invocation; a service notice is not sent.');
+            if(!this.capabilityClient)throw new ProviderCapabilityUnavailableError('send','The web chat capability is not configured.');
+            if(admission.purpose!=='chat'||admission.policy!=='standard')throw new ProviderCapabilityUnavailableError('send','A web chat does not support this purpose or consultation policy.');
+            if(session.provider_id==='gemini-web'&&attachments.length)throw new ProviderCapabilityUnavailableError('attachments','Gemini takes words only; files cannot be sent to it.');
             // The send and its answer live in Thinkering's ChatGPT capability, keyed by this run id;
             // recording that custody before the send lets the next Concierge follow the run through an
             // update instead of the update waiting for ChatGPT to finish (Tejas, 2026-10-09).
-            if(!adoption)retainExecutionIntent({executionId:newExecutionId(),turnId:claim.turn_id,dispatchAttempt:claim.dispatch_attempt,sessionId:session.id,provider:'chatgpt',
+            if(!adoption)retainExecutionIntent({executionId:newExecutionId(),turnId:claim.turn_id,dispatchAttempt:claim.dispatch_attempt,sessionId:session.id,provider:session.provider_id,
               directory:'',coordinatorInstanceId:this.options.instanceId,supervisor:'capability-host',processor:{replayPrompt,runAdditionalDirs,staging:null,account:null}});
-            const chatgptProvider=this.capabilityClient.createChatGptProvider({run:{operationId:input.id,sessionId:`concierge:${session.id}`,inputId:input.id,runId:admission.runId},admission:admission as ChatGptAdmission,attachments:attachments.map(({transcriptText,...file})=>file),
+            const create=session.provider_id==='gemini-web'?this.capabilityClient.createGeminiProvider:this.capabilityClient.createChatGptProvider;
+            const webProvider=create.call(this.capabilityClient,{run:{operationId:input.id,sessionId:`concierge:${session.id}`,inputId:input.id,runId:admission.runId},admission:admission as ChatGptAdmission,attachments:attachments.map(({transcriptText,...file})=>file),
               onEvidence:evidence=>this.capabilityEvidence(input,claim.turn_id,evidence),onNativeBinding:binding=>updateSessionMetadata(session.id,{nativeBinding:binding}),
               onConversationTitle:title=>adoptProviderConversationTitle(session.id,title),
               ...(adoption?{follow:{onLive:()=>{recordLiveAdoption(adoption.execution.execution_id);
                 log('info','chatgpt_run_followed',{turn_id:claim.turn_id,execution_id:adoption.execution.execution_id,still_running:true});}}}:{})});
             if(!adoption&&!markTurnProviderAdmissionIntended(claim.turn_id,this.options.instanceId,claim.dispatch_attempt))
               throw new Error('Provider admission intent could not be persisted for the current turn attempt.');
-            return chatgptProvider.run(actual)
+            if(session.provider_id==='gemini-web')return webProvider.run(actual).catch(error=>{noteGeminiChannelFailure(error,session.id,claim.dispatch_attempt);throw error;});
+            return webProvider.run(actual)
               .then(result=>{
                 noteChatgptModel(result.text);
                 const body=result.text.replace(/^Answered by ChatGPT model[^\n]*\n*/,'').trim();
@@ -2157,7 +2177,7 @@ export class SessionExecutionHost {
       attachments:attachments.map(({base64,transcriptText,...pin})=>pin),policy:metadata.interactionPolicy??'standard',nativeBinding:metadata.nativeBinding??null,
       ...(actual.custodySuccessor?{basis:'codex_successor_custody_v1',canonicalInputId:custodyPlacement(claim.turn_id)?.canonical_input_id??input.id,
         reasoningEffort:'medium',handoffId:actual.custodySuccessor.plan.operationId}:{} )};
-      if(session.provider_id==='chatgpt'&&saved.admission&&stablePayload(saved.admission)!==stablePayload(value))throw new ProviderCapabilityUnavailableError('send','Prepared input changed from its immutable provider admission.');
+      if(isWebChat(session.provider_id)&&saved.admission&&stablePayload(saved.admission)!==stablePayload(value))throw new ProviderCapabilityUnavailableError('send','Prepared input changed from its immutable provider admission.');
       recordSessionEvent({eventId:`provider_admission:${claim.turn_id}:${claim.dispatch_attempt}`,sessionId:session.id,inputId:input.id,turnId:claim.turn_id,kind:'provider_admission',payload:{dispatchAttempt:claim.dispatch_attempt,admission:value}});
       if(boundLabInvocation(input))recordSessionEvent({eventId:`lab-binding:${input.id}:${claim.dispatch_attempt}`,sessionId:session.id,inputId:input.id,turnId:claim.turn_id,kind:'lab_binding_verified',
         payload:{provider:session.provider_id,model:actual.model??null,reasoningEffort:actual.reasoning_effort??null,project:metadata.project??null,projectPath:metadata.projectPath??null,generation:session.binding_generation??1}});
@@ -2484,11 +2504,11 @@ export class SessionExecutionHost {
     const saved=JSON.parse(operation.receipt_json??'{}');
     let result:RunResult|null=null,proof:ChatGptReceipt|null=null;
     if(turn.outbound_text!==null)result=readRetainedNativeResult(turn);
-    else if(session.provider_id==='chatgpt'&&this.capabilityClient&&saved.admission) {
+    else if(isWebChat(session.provider_id)&&this.capabilityClient&&saved.admission) {
       const admission=saved.admission as ChatGptAdmission;
       if(admission.bindingGeneration!==session.binding_generation||admission.inputId!==operation.id||admission.runId!==turn.native_run_id)return;
       const run={operationId:operation.id,sessionId:`concierge:${session.id}`,inputId:operation.id,runId:turn.native_run_id};
-      const receipt=await this.capabilityClient.reconcile(run);
+      const receipt=await(session.provider_id==='gemini-web'?this.capabilityClient.reconcileGemini(run):this.capabilityClient.reconcile(run));
       if(receipt.runId!==run.runId)throw new Error('Reconciliation returned another provider effect.');
       this.capabilityEvidence(operation,turn.id,{kind:'reconcile',run,receipt});
       const current=getSessionById(session.id)!;
@@ -2515,7 +2535,7 @@ export class SessionExecutionHost {
       const latest=db.query('SELECT provider_turn_id FROM turns WHERE id=?').get(turn.id) as any;
       if(current.binding_generation!==session.binding_generation||(current.agent_session_uuid&&current.agent_session_uuid!==result!.sessionUUID)||(latest.provider_turn_id&&latest.provider_turn_id!==result!.providerTurnId))throw new Error('The reconciled result no longer matches the exact session and turn.');
       if(!this.claimResult(turn,result))return false;
-      if(proof?.nativeBinding){updateSessionMetadata(session.id,{nativeBinding:proof.nativeBinding});bindSessionProvider(session.id,'chatgpt',proof.nativeBinding.sessionId);}
+      if(proof?.nativeBinding){updateSessionMetadata(session.id,{nativeBinding:proof.nativeBinding});bindSessionProvider(session.id,session.provider_id,proof.nativeBinding.sessionId);}
       if(proof?.acknowledgedAt)db.query('UPDATE turns SET provider_input_acknowledged_at=COALESCE(provider_input_acknowledged_at,?) WHERE id=?').run(proof.acknowledgedAt,turn.id);
       recordTurnProviderTurnId(turn.id,result!.providerTurnId);
       if(proof&&(proof.state==='failed'||proof.state==='canceled')) {

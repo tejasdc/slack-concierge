@@ -889,6 +889,15 @@ export function initializeSessionOwnerSchema(db: Database, schemaVersionAtOpen: 
           AND json_extract(native_metadata_json, '$.origin') = 'imported'
           AND (agent_session_uuid IS NULL OR agent_session_uuid = '')
           AND json_extract(native_metadata_json, '$.source.nativeId') IS NOT NULL;`);
+      // Gemini app chats imported as read-only evidence before Gemini was a provider (2026-12-10).
+      db.exec(`UPDATE sessions
+        SET provider_id = 'gemini-web',
+          agent_session_uuid = substr(json_extract(native_metadata_json, '$.source.nativeId'), 14),
+          native_metadata_json = json_set(native_metadata_json, '$.model', 'gemini-app', '$.nativeBinding',
+            json_object('accountScope', 'gemini:tejastej.dc@gmail.com', 'sessionId', substr(json_extract(native_metadata_json, '$.source.nativeId'), 14)))
+        WHERE provider_id = 'gemini'
+          AND json_extract(native_metadata_json, '$.origin') = 'imported'
+          AND json_extract(native_metadata_json, '$.source.nativeId') GLOB 'conversation:c_[0-9a-f]*';`);
       initializePresentationChanges(db);
       initializeRunnerSchema(db);
       initializeArchiveImportObservation(db);

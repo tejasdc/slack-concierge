@@ -137,7 +137,7 @@ export function humanChoseThinkingModel(sourceInputId:string|undefined,model:str
 
 /** A declared research route honors the human's explicit provider, including a retained peer choice. */
 export function humanChoseProvider(sourceInputId:string|undefined,provider:string):boolean {
-  if(!['claude-code','codex','antigravity','chatgpt'].includes(provider))return false;
+  if(!['claude-code','codex','antigravity','chatgpt','gemini-web'].includes(provider))return false;
   const human=humanWords(sourceInputId);
   if(!human)return false;
   if(human.words===null)return !!human.provenance?.originatingHuman

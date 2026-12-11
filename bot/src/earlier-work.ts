@@ -1,4 +1,5 @@
 import {readdir,readFile,stat} from 'node:fs/promises';
+import {isWebChat} from './web-chat';
 import {join,relative} from 'node:path';
 import {createHash} from 'node:crypto';
 import {db} from './state';
@@ -117,7 +118,7 @@ async function earlierWork(input:{inboxSessionId:number;topicId:string;words:str
       if(evidenceAt!==null&&evidenceAt>=input.arrivedMs)continue;
       if(view.origin!=='imported'&&(time(view.createdAt??view.timing?.startedAt)??0)>=input.arrivedMs)continue;
       const title=String(view.title??'').replace(/<[^>]*>/g,'').trim()||'A session';
-      perWindow[at]!.push({key:view.id,title,kind:view.provider==='chatgpt'?'ChatGPT conversation':'session',
+      perWindow[at]!.push({key:view.id,title,kind:view.provider==='chatgpt'?'ChatGPT conversation':view.provider==='gemini-web'?'Gemini conversation':'session',
         link:`${APP}?sessionView=sessions&conversation=${encodeURIComponent(view.id)}`,score,snippet:String(result.evidence?.[0]?.snippet??'')});
     }
   }
