@@ -13,7 +13,7 @@ const {SessionOwner}=await import('../src/session-owner');
 const {attachSessionSteering,createNativeSession,getAcceptedSessionInput,updateSessionMetadata}=await import('../src/session-inputs');
 const {markRepairNoticesDelivered,pendingRepairNotices,recordRepairNotice}=await import('../src/repair-notices');
 const {PeerClient,SessionPeers}=await import('../src/session-peers');
-const {SIGNIN_WORKER}=await import('../src/signin-renewal');
+const {SIGNIN_WORKER,needClaudeSignInRenewal,unsentSignInRenewals}=await import('../src/signin-renewal');
 const project=join(scratch,'agents','concierge-repair');
 
 try {
@@ -87,9 +87,16 @@ try {
     ['cloud',new PeerClient('cloud','http://127.0.0.1:1','fixture-token')],
   ]),isOwnerAlive:()=>true,onError:error=>{throw error;}});
   const localRenewals:string[]=[];
+  let communicationAccepting=true;
+  // Like the real entrance: refused while communication is stopped, otherwise one request row per action.
   Object.assign(owner,{communication:{
     peersOrNull:()=>receiver,
-    externalAsk(request:{address:string}){localRenewals.push(request.address);},
+    externalAsk(request:{name:string;address:string;action_id:string;text:string}){
+      if(!communicationAccepting)throw new Error('Session communication is not accepting requests.');
+      db.query(`INSERT OR IGNORE INTO session_external_requests(request_id,agent_name,action_id,target_session_id,target_input_id,requested_effect,text,payload_hash,created_at_ms)
+        VALUES(?,?,?,?,?,?,?,?,?)`).run(randomUUID(),request.name,request.action_id,browser.id,`request:${randomUUID()}`,'work',request.text,'fixture',Date.now());
+      localRenewals.push(request.address);
+    },
   }});
   updateSessionMetadata(repair.id,{suspended:true});
   record('a-later-fault','Another health notice');
@@ -135,6 +142,36 @@ try {
   assert.ok(getAcceptedSessionInput(blockedId)?.turn_id);
   assert.deepEqual(localRenewals,[SIGNIN_WORKER.address,SIGNIN_WORKER.address]);
 
+  // Mac startup, 2026-12-11: the first pass admits a renewal before session
+  // communication accepts requests. It is kept and sent exactly once later.
+  communicationAccepting=false;
+  const startupRenewal='claude-signin:startup@example.test:789';
+  recordRepairNotice(db,{key:startupRenewal,kind:'claude_signin_expired',text:'Renewal queued before startup'});
+  assert.equal(await owner.deliverRepairNotices(),1);
+  assert.ok(receipt(startupRenewal).delivered_input_id);
+  assert.equal(localRenewals.length,2);
+  assert.deepEqual(unsentSignInRenewals().map(notice=>notice.key),[startupRenewal]);
+  assert.equal(needClaudeSignInRenewal('startup@example.test','fixture'),false,'the unsent renewal still holds its episode');
+  assert.equal(await owner.deliverRepairNotices(),0);
+  assert.equal(localRenewals.length,2);
+  communicationAccepting=true;
+  assert.equal(await owner.deliverRepairNotices(),0);
+  assert.equal(localRenewals.length,3);
+  assert.equal(await owner.deliverRepairNotices(),0);
+  assert.equal(localRenewals.length,3);
+  assert.deepEqual(unsentSignInRenewals(),[]);
+
+  // An unsent renewal older than its episode is not revived; a sign-in that
+  // still fails raises a fresh notice instead.
+  communicationAccepting=false;
+  const staleRenewal='claude-signin:stale@example.test:1';
+  recordRepairNotice(db,{key:staleRenewal,kind:'claude_signin_expired',text:'Renewal from long ago'});
+  assert.equal(await owner.deliverRepairNotices(),1);
+  db.query('UPDATE repair_notices SET created_at_ms=? WHERE key=?').run(Date.now()-31*60_000,staleRenewal);
+  communicationAccepting=true;
+  assert.equal(await owner.deliverRepairNotices(),0);
+  assert.equal(localRenewals.length,3);
+
   // A mixed batch takes its ID from the non-renewal notice and remains valid
   // provenance at the actual Mac peer entrance for its renewal request.
   const incoming={requestId:randomUUID(),origin:{peer:'cloud',sessionId:'concierge:1',inputId:pausedId,runId:'fixture-run'},
@@ -143,7 +180,7 @@ try {
   const received=await receiver.accept(incoming);
   assert.equal(received.sessionId,`concierge:${browser.id}`);
   assert.equal(JSON.parse(getAcceptedSessionInput(received.operationId)!.payload_json).machineNeed.kind,'provider-renewal');
-  console.log('Repair notice fixture: rollback, exact retry, Pause, live steering and both renewal entrances passed.');
+  console.log('Repair notice fixture: rollback, exact retry, Pause, live steering, startup renewal retry and both renewal entrances passed.');
 } finally {
   rmSync(scratch,{recursive:true,force:true});
 }
