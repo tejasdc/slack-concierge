@@ -16,16 +16,33 @@ export function agentLedgerImageCommand(command: string[], paths = [LEDGER_IMAGE
   if (process.platform !== 'linux') return command;
   const targets = paths.filter(path => existsSync(path) && !inaccessibleDevice(path));
   if (!targets.length) return command;
-  if (!existsSync('/usr/bin/bwrap') || !inaccessibleDevice(INACCESSIBLE_DEVICE))
-    throw new Error('Agent ledger image isolation requires bubblewrap and systemd inaccessible devices.');
+  if (!existsSync('/usr/bin/bwrap') || !existsSync(PYTHON) || !inaccessibleDevice(INACCESSIBLE_DEVICE))
+    throw new Error('Agent ledger image isolation requires bubblewrap, python3 and systemd inaccessible devices.');
+  // The mask is mounted from the host's own user namespace; the agent then enters a child
+  // user namespace, which locks that inherited mount against unmount. bubblewrap can only
+  // map one id, and a root-only map made every chown to another owner fail (npm and
+  // prebuild-install extracting packages), so the child maps every id instead.
   return ['/usr/bin/bwrap', '--die-with-parent', '--bind', '/', '/', '--dev', '/dev',
-    ...targets.flatMap(path => ['--ro-bind', INACCESSIBLE_DEVICE, path]),
-    '--unshare-user', '--uid', '0', '--gid', '0', '--',
-    // A second user namespace locks the inherited image mount against unmount, while
-    // retaining capabilities in that namespace for ordinary root tools/private checks.
-    '/usr/bin/bwrap', '--die-with-parent', '--bind', '/', '/', '--dev', '/dev',
-    '--unshare-user', '--uid', '0', '--gid', '0', '--cap-add', 'ALL', '--', ...command];
+    ...targets.flatMap(path => ['--ro-bind', INACCESSIBLE_DEVICE, path]), '--',
+    PYTHON, '-I', '-c', FULL_ID_USER_NAMESPACE, ...command];
 }
+
+const PYTHON = '/usr/bin/python3';
+// Enters a new user and mount namespace mapping all ids to themselves, then execs the command
+// in the same process so signals and bubblewrap's parent-death signal still reach it. A forked
+// helper writes the maps because a process cannot map ids beyond its own after unsharing.
+const FULL_ID_USER_NAMESPACE = `import os, sys
+r, w = os.pipe()
+if os.fork() == 0:
+    os.close(w); os.read(r, 1); parent = os.getppid()
+    for name in ("uid_map", "gid_map"):
+        with open(f"/proc/{parent}/{name}", "w") as f: f.write("0 0 4294967295\\n")
+    os._exit(0)
+os.close(r)
+os.unshare(os.CLONE_NEWUSER | os.CLONE_NEWNS)
+os.close(w)
+if os.wait()[1]: sys.exit("agent user namespace could not map ids")
+os.execvp(sys.argv[1], sys.argv[1:])`;
 
 export function codexDaemonImageCommand(command: string, args: string[]): string[] {
   return args[0] === 'app-server' && args[1] === 'daemon' && ['start', 'restart'].includes(args[2] ?? '')

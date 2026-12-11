@@ -513,9 +513,15 @@ The host's runner hide list remains a second host-owned boundary.
 
 The image is bound to systemd's inaccessible character device (0:0), not `/dev/null` or
 an empty regular file: root can still open either regular placeholder. An outer bubblewrap
-mount and a second user namespace lock the image mask against unmount while preserving
-capabilities within the inner namespace, including nested mounts supported by private code
-checks. The owner and backup processes retain their original namespace. API sockets and
+mount namespace, created from the host's own user namespace, places the mask; a small Python
+step then enters a child user and mount namespace, which locks the inherited mask against
+unmount while preserving capabilities within it, including nested mounts supported by private
+code checks. The child maps every user and group id to itself. bubblewrap can map only one id,
+and from 2026-11-17 to 2026-12-11 agents ran with root as the only mapped id: every chown to
+another owner failed with `EINVAL` (npm and prebuild-install extracting packages, breaking new
+Cortex worktrees) and files owned by other ids, such as those synced from the Mac as uid 501,
+appeared as `nobody` and could not be written. The step execs the agent command in the same
+process, so signals and bubblewrap's parent-death signal still reach it. The owner and backup processes retain their original namespace. API sockets and
 network entrances are unchanged. This targeted image boundary does not claim to contain
 root agents against every privileged host escape.
 
