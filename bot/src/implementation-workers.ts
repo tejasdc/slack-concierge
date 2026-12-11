@@ -42,8 +42,13 @@ function designerLine(designer:number):number[] {
   return line;
 }
 
-/** The session that currently owns this worker's work (its designer, after any handoff), or null. */
+/**
+ * The session that currently owns this worker's work: the worker's own handoff successor when it
+ * was handed to a top model, otherwise its designer (after any handoff), or null.
+ */
 export function workerOwner(session:SessionRow):SessionRow|null {
+  const handedTo=designerLine(session.id);
+  if(handedTo.length>1)return getSessionById(handedTo[handedTo.length-1]!)??null;
   const designer=designerOf(session);
   if(designer===null)return null;
   const line=designerLine(designer);
