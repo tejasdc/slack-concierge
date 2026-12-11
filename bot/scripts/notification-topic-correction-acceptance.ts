@@ -64,7 +64,7 @@ try{
   const repairRequest=topicsCommand(current.actor,{verb:'request.add',topic_id:keeper,action_id:'repair-request',title:'Consolidate reports',sources:[correction],brief:'Repair the supported consolidation boundary.'}).request.requestId as string;
   const investigator=await owner.create({clientActionId:randomUUID(),provider:'codex',purpose:'chat'});
   const sharedDispatch=await communication.ask({source:current.source,action_id:'shared-notification-investigator',address:investigator.session.address,
-    thread:first,summary:'Investigate the notification destination issue',text:'Investigate the notification destination issue from the retained reports.',requestedEffect:'work'});
+    thread:first,summary:'Investigate the notification destination issue',text:'Investigate the notification destination issue from the retained reports.',transcriptCorrections:[],requestedEffect:'work'});
   await communication.idle();
   topicsCommand(current.actor,{verb:'request.link',request_id:requestA,action_id:'link-dispatch-a',dispatch:sharedDispatch.request_id});
   topicsCommand(current.actor,{verb:'request.link',request_id:requestB,action_id:'link-dispatch-b',dispatch:sharedDispatch.request_id});

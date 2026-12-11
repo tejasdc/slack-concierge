@@ -108,7 +108,7 @@ try {
   const duplicate=add(topicB,'b-duplicate',[M4]);
   const workTarget=await owner.create({clientActionId:randomUUID(),provider:'codex',purpose:'chat'});
   const dispatch=await communication.ask({source:current.source,action_id:'dup-dispatch',address:workTarget.session.address,
-    thread:M2,summary:'Work for the duplicate',text:'Do the work.',requestedEffect:'work'});
+    thread:M2,summary:'Work for the duplicate',text:'Do the work.',transcriptCorrections:[],requestedEffect:'work'});
   await communication.idle();
   topicsCommand(current.actor,{verb:'request.link',request_id:duplicate,action_id:'dup-link',dispatch:dispatch.request_id});
   db.query('UPDATE inbox_requests SET sources_json=? WHERE request_id=?').run(JSON.stringify([{inputId:M4},{inputId:M}]),duplicate);
@@ -132,7 +132,7 @@ try {
     const requestId=add(topic,`held-${label}`,[root]);
     const target=await owner.create({clientActionId:randomUUID(),provider:'codex',purpose:'chat'});
     const sent=await communication.ask({source:current.source,action_id:`held-dispatch-${label}`,address:target.session.address,
-      thread:root,summary:`Held work ${label}`,text:'Do the held work.',requestedEffect:'work'});
+      thread:root,summary:`Held work ${label}`,text:'Do the held work.',transcriptCorrections:[],requestedEffect:'work'});
     await communication.idle();
     topicsCommand(current.actor,{verb:'request.link',request_id:requestId,action_id:`held-link-${label}`,dispatch:sent.request_id});
     const targetSession=Number(target.session.id.slice(10)),since=Date.now()-ageMs;
