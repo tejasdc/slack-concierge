@@ -23,6 +23,7 @@ import {isProcessIdentityAlive,processIdentity,type ProcessIdentity} from './run
 import {LEDGER_IMAGE_PATH} from './agent-ledger-image-boundary';
 import {claudeUsageAllowanceModel} from './aliases';
 import {isClaudeUsageExhaustion} from './provider-failures';
+import {archivedClaudeTranscript} from './claude-archive-resume';
 
 type AccountProvider = "codex" | "claude-code";
 const providers = new Set<AccountProvider>(["codex", "claude-code"]);
@@ -1035,6 +1036,12 @@ export async function serveRunnerAccountCall(method: string, params: Record<stri
       return { account: null, resolution: candidates.length > 1 ? "ambiguous" : "missing" };
     const matches = candidates.flatMap(candidate => exactProviderTranscripts(key, candidate.home, params.nativeId as string)
       .map(transcript => ({ account: candidate.account, transcript: safeRealpath(transcript) })));
+    if (key === 'claude-code' && params.includeLocalArchive === true && matches.length === 0) {
+      for (const candidate of candidates) {
+        const transcript = await archivedClaudeTranscript(candidate.home, params.nativeId, '/');
+        if (transcript) matches.push({account: candidate.account, transcript});
+      }
+    }
     // A shared Claude projects symlink may expose one physical transcript through several
     // account homes. It proves the transcript is present once, but not which account should
     // be bound to a continued session; the owner must validate and choose that identity.

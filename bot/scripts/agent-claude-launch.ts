@@ -1,12 +1,14 @@
 /** Account binding for fresh Claude CLI work launched from a Concierge agent shell. */
 import {accessSync,closeSync,constants,existsSync,openSync,readdirSync,readFileSync,readSync,realpathSync,readlinkSync,watch} from 'node:fs';
 import {dirname,delimiter,isAbsolute,join,resolve,sep} from 'node:path';
+import {homedir} from 'node:os';
 import {spawn,spawnSync} from 'node:child_process';
 import {requestApiResponse} from './router-request-client';
 import {LAUNCH_REFUSED_EXIT,LAUNCH_REFUSED_MARKER} from '../src/claude-launch-refusal';
 import {agentLedgerImageCommand} from '../src/agent-ledger-image-boundary';
 import {API_CREDITS_ACCOUNT,apiCreditsConfigDir,apiCreditsEnvironment} from '../src/claude-api-route';
 import {applyClaudeHomeSignIn,claudeHomeHasFileSignIn,claudeHomeRecordedAccount,claudeStatusAccount,usableClaudeToken} from '../src/claude-token-login';
+import {restoreArchivedClaudeTranscript} from '../src/claude-archive-resume';
 
 // When the owner places a launch on a runner, it names the account, not a path: the path is the
 // runner's own (runner-provider-accounts.ts). Passed through unresolved, Claude found no sign-in at
@@ -287,6 +289,11 @@ if(!passthrough){
         try{paths.add(realpathSync(join(home,'projects',project,`${exactResume}.jsonl`)));}catch{}
       }
     }
+    if(!paths.size && await restoreArchivedClaudeTranscript(defaultHome, exactResume, process.cwd())) {
+      for (const project of readdirSync(join(defaultHome,'projects'))) {
+        try { paths.add(realpathSync(join(defaultHome,'projects',project,`${exactResume}.jsonl`))); } catch {}
+      }
+    }
     if(paths.size!==1)throw new Error(`Claude exact resume ${exactResume}: original transcript is ${paths.size?'ambiguous':'unavailable'}.`);
     // The first row is Claude's original owner header; later rows can name later logins.
     // Its small fixed ceiling prevents a damaged or huge transcript from becoming a full scan.
@@ -400,6 +407,7 @@ if(!passthrough){
 const signingIn=firstCommandArg==='setup-token'||firstCommandArg==='auth'&&args.some(arg=>arg==='login'||arg==='logout');
 if(!pinned&&!signingIn&&environment.CONCIERGE_CLAUDE_ROUTE!==API_CREDITS_ACCOUNT)
   applyClaudeHomeSignIn(environment,environment.CLAUDE_CONFIG_DIR);
+if(exactResume) await restoreArchivedClaudeTranscript(environment.CLAUDE_CONFIG_DIR ?? join(homedir(), '.claude'), exactResume, process.cwd());
 claudeStarted=true;
 const [agentExecutable,...agentArgs]=agentLedgerImageCommand([executable,...args]);
 const child=spawn(agentExecutable!,agentArgs,{env:environment,stdio:'inherit'});

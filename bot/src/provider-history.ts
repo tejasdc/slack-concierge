@@ -10,6 +10,8 @@ import { dirname, join } from "node:path";
 import { claudeQueuedMessages, withQueuedMessages } from "./claude-queued-messages";
 import { CLAUDE_HISTORY_FORMAT } from "./provider-history-format";
 import { claudeConfigDir, locateClaudeTranscript } from "./claude-transcript-watch";
+import { archivedClaudeTranscript, restoreArchivedClaudeTranscript } from "./claude-archive-resume";
+import { ProviderDispatchError } from "./provider-failures";
 import { errorFields, log } from "./log";
 import { db as ownerDb } from "./state";
 import { preparedOwnerMessageVersion } from "./presentation-message-reader";
@@ -638,6 +640,7 @@ async function sourceVersion(sessionUuid: string, cwd: string,machine?:HistoryMa
   const local = join(config, "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-"), `${sessionUuid}.jsonl`);
   let path = local;
   try { await stat(local); } catch { path = await locateClaudeTranscript(config, sessionUuid) || ""; }
+  if (!path) path = await archivedClaudeTranscript(config, sessionUuid, cwd) || "";
   if (!path) return null;
   try { const file = await stat(path); return { path,configDir:config,size: file.size, mtimeMs: file.mtimeMs }; }
   catch { return null; }
@@ -1114,6 +1117,13 @@ export async function forkClaudeHistory(input: {
   sessionUuid: string; cwd: string; boundary: string; interactionPolicy?: ProviderInteractionPolicy;
 }, native = { read: getSessionMessages, fork: forkSession }): Promise<RunResult> {
   assertProviderForkPolicy(input.interactionPolicy);
+  if (native.read === getSessionMessages) {
+    try { await restoreArchivedClaudeTranscript(claudeConfigDir(), input.sessionUuid, input.cwd); }
+    catch {
+      throw new ProviderDispatchError({message: 'Concierge could not restore the parent Claude Code conversation from the server archive.',
+        terminalConfirmed: true, toolsUsed: []});
+    }
+  }
   const history = await native.read(input.sessionUuid, { dir: input.cwd });
   if (!input.boundary || !history.some(row => row.session_id === input.sessionUuid && row.uuid === input.boundary)) {
     throw new Error("PROVIDER_FORK_BOUNDARY_NOT_FOUND");

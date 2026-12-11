@@ -7,6 +7,7 @@ import {dirname} from 'node:path';
 import {codexTranscriptTimestamps} from './provider-transcript-metadata';
 import {sharedCodexAppServerClient} from './codex-app-server-client';
 import {jsonLines} from './json-lines';
+import {archivedClaudeTranscript} from './claude-archive-resume';
 
 const MAX_TRANSCRIPT_CHUNK=256*1024;
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -70,7 +71,7 @@ async function claudeTranscript(home:string,sessionUuid:string,project:string):P
     }
   }
   if(matches.length>1)throw new Error('AMBIGUOUS_PROVIDER_TRANSCRIPT');
-  return matches[0]??null;
+  return matches[0]??archivedClaudeTranscript(home,sessionUuid,project);
 }
 
 async function exactTranscriptInHome(kind:Provider,home:string,nativeId:string):Promise<string[]> {

@@ -1,6 +1,7 @@
 import {CodexAppServerClient} from './codex-app-server-client';
 import {applyClaudeHomeSignIn} from './claude-token-login';
 import {releaseWorkerPath} from './release-worker';
+import {restoreArchivedClaudeTranscript} from './claude-archive-resume';
 
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 type Provider='claude-code'|'codex';
@@ -25,6 +26,8 @@ function projectLocation(value:unknown):Location{
   return {project:row.project,path:row.path};
 }
 async function defaultClaudeFork(input:{home:string;cwd:string;sessionUUID:string;boundary:string}):Promise<string>{
+  try { await restoreArchivedClaudeTranscript(input.home, input.sessionUUID, input.cwd); }
+  catch { throw Object.assign(new Error('Concierge could not restore the parent Claude Code conversation from the server archive.'), {outcome:'rejected'}); }
   const worker=releaseWorkerPath('provider-fork-worker');
   const env:Record<string,string|undefined>={...process.env,CLAUDE_CONFIG_DIR:input.home};
   applyClaudeHomeSignIn(env,input.home);
