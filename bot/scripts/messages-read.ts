@@ -176,9 +176,14 @@ function* readBatches(): Generator<ReadRow[]> {
   let batch: ReadRow[] = [];
   for (const row of rows) {
     if (!matchesName(row)) continue;
+    hasLocalMessages = true;
     const words = messageWords(row.text, row.body);
     const sender = (row.mine ? null : row.handle) ?? row.chatId;
-    batch.push({ row, words, kind: textWithholding(words, sender) });
+    const kind = textWithholding(words, sender);
+    // Unrelated ordinary text must not trigger extra policy requests. Code-like
+    // text stays in the batch regardless of the query so a query cannot probe it.
+    if (!kind && query && !(words ?? '').toLowerCase().includes(query)) continue;
+    batch.push({ row, words, kind });
     if (batch.length === 200) {
       yield batch;
       batch = [];
@@ -188,7 +193,6 @@ function* readBatches(): Generator<ReadRow[]> {
 }
 
 for (const batch of readBatches()) {
-  hasLocalMessages = true;
   if (shown.length >= limit) {
     stoppedBefore = batch[0]!.row;
     break;
@@ -218,7 +222,6 @@ for (const batch of readBatches()) {
       withheldTotal++;
       continue;
     }
-    if (query && !(words ?? '').toLowerCase().includes(query)) continue;
     shown.push({ id: row.messageGuid, at: when, from: row.mine ? 'Tejas' : row.handle, chat: row.chat || null,
       chatGuid: row.chatGuid, text: words });
     if (row.chatRowId !== null) shownChats.set(row.chatRowId, { chatGuid: row.chatGuid, chatId: row.chatId, chat: row.chat || null });
