@@ -1,4 +1,5 @@
 import {isDeepStrictEqual} from "node:util";
+import {readTranscriptCorrections, type TranscriptReview} from './transcript-corrections';
 import {isWebChat} from './web-chat';
 import {contentReaderHeaders} from './lab-content-disclosure';
 import {outsideContentReader} from './content-reader-scope';
@@ -789,6 +790,7 @@ export class SessionPeers {
   private presentedAddress(peer:string,address:string){return address.startsWith('session:')?`${peer}/${address}`:address;}
   async ask(actor:PeerActor|ContextPeerActor,input:{peer:string;action_id:string;address?:string;provider?:string;effort?:string;escalationReason?:string;purpose?:'research'|'design-critique'|'design-review';providerReason?:string;project?:string;title?:string;summary?:string;text:string;
     originalRequestText?:string;
+    transcriptReview?:TranscriptReview;
     responseMode?:'context';contextPayload?:Record<string,any>;contextOperationPayload?:Record<string,any>;
     forTask?:string;recoveryOf?:string;correctionOf?:string;
     machineNeed?:MachineNeed;
@@ -804,6 +806,7 @@ export class SessionPeers {
     const encode=(taskRef:ChatGptTask|null)=>JSON.stringify({peer:input.peer,...(input.responseMode==='context'?{responseMode:'context',contextPayload:input.contextPayload,...(input.contextOperationPayload?{contextOperationPayload:input.contextOperationPayload,contextOperationId:`context-operation:${requestIdFor(actor.inputId,input.action_id)}`}:{})}: {answerGuaranteeVersion:1}),...(input.provider?{provider:input.provider}:{address:input.address}),...(input.title===undefined?{}:{title:input.title}),...(input.summary===undefined?{}:{summary:input.summary}),text:input.text,
       ...(input.effort===undefined?{}:{effort:input.effort}),...(input.escalationReason===undefined?{}:{escalationReason:input.escalationReason}),...(input.purpose===undefined?{}:{purpose:input.purpose}),...(input.providerReason===undefined?{}:{providerReason:input.providerReason}),...(input.project===undefined?{}:{project:input.project}),...(input.files===undefined?{}:{files:input.files}),
       ...(input.originalRequestText===undefined?{}:{originalRequestText:input.originalRequestText}),
+      ...(input.transcriptReview?{transcriptReview:input.transcriptReview}:{}),
       ...(input.captureId===undefined?{}:{captureId:input.captureId}),...(input.attachments?{attachments:input.attachments}:{}),...(input.evidence?{evidence:input.evidence}:{}),...(input.machineNeed?{machineNeed:input.machineNeed}:{}),requestedEffect:effect,...(input.authorityInputId?{authorityInputId:input.authorityInputId}:{}),...(input.threadRoot?{thread:input.threadRoot}:{}),...(input.returnToRequester?{returnToRequester:true}:{}),
       ...(input.forwardedReply?{forwardedReply:input.forwardedReply,...(input.forwardedReply.follower?{follower:true,promptAnswer:false}:{promptAnswer:true})}:{}),...(input.routedFrom?{routedMessage:{sourceInputId:input.routedFrom.messageId},routedFrom:input.routedFrom}:{}),
       ...(taskRef?{taskRef}:{}),...(input.recoveryOf?{recoveryOf:input.recoveryOf}:{}),...(input.correctionOf?{correctionOf:input.correctionOf}:{})});
@@ -911,6 +914,7 @@ export class SessionPeers {
       ...(input.provider?{provider:input.provider,...(input.effort===undefined?{}:{effort:input.effort}),...(input.escalationReason===undefined?{}:{escalationReason:input.escalationReason}),...(humanModelChoice?{humanModelChoice:selectedModel}:{}),...(input.project===undefined?{}:{project:input.project}),...(input.title===undefined?{}:{title:input.title}),...(input.summary===undefined?{}:{summary:input.summary})}:{address:input.address}),
       text,message:input.text,requestedEffect:effect,...(input.purpose?{purpose:input.purpose}:{}),...(input.providerReason?{providerReason:input.providerReason}:{}),...(input.machineNeed?{machineNeed:input.machineNeed}:{}),...(input.forwardedReply?{forwardedReply:input.forwardedReply,...(input.forwardedReply.follower?{follower:true,promptAnswer:false}:{promptAnswer:true})}:{}),
       ...(input.originalRequestText===undefined?{}:{originalRequestText:input.originalRequestText}),
+      ...(input.transcriptReview?{transcriptReview:input.transcriptReview}:{}),
       ...(input.routedFrom?{routedFrom:input.routedFrom}:{}) ,...(input.correctionOf?{correctionOf:input.correctionOf}:{}),...(files.length?{files}:{})};
     const retain=(accepted:{sessionId:string;address:string;operationId:string},queued:boolean)=>db.transaction(()=>{
       const raced=prior();
@@ -2061,6 +2065,13 @@ export class SessionPeers {
     if(input.summary!==undefined&&(typeof input.summary!=='string'||!input.summary.trim()||input.summary.includes('\n')||input.summary.length>200))throw new SessionOwnerError('A session description is one line of at most 200 characters.');
     const effect=input.requestedEffect??'informational';
     if(!['informational','work'].includes(effect))throw new SessionOwnerError('Requested effect must be informational or work.');
+    let transcriptReview:TranscriptReview|undefined;
+    if(input.transcriptReview!==undefined){
+      const {sourceInputId,corrections}=input.transcriptReview??{};
+      if(effect!=='work'||typeof sourceInputId!=='string'||!sourceInputId.trim())
+        throw new SessionOwnerError('A peer transcript review needs an exact source input and work request.');
+      transcriptReview={sourceInputId,corrections:readTranscriptCorrections(corrections)};
+    }
     // The authenticated sender may attest the exact ask separately from the expanded prompt.
     // Older deliveries and invalid attestations can still run, with no scoped Interest context.
     const originalRequestText=effect==='work'&&typeof input.originalRequestText==='string'
@@ -2087,6 +2098,8 @@ export class SessionPeers {
         throw new SessionOwnerError('Idempotency conflict: forwarded request payload changed.',409);
       if(JSON.stringify(retained.routedFrom??null)!==JSON.stringify(input.routedFrom??null))
         throw new SessionOwnerError('Idempotency conflict: routed message changed.',409);
+      if(!isDeepStrictEqual(retained.transcriptReview,transcriptReview))
+        throw new SessionOwnerError('Idempotency conflict: transcript review changed.',409);
       if(JSON.stringify(retained.machineNeed??null)!==JSON.stringify(machineNeed??null))
         throw new SessionOwnerError('Idempotency conflict: Mac need changed.',409);
       const target=getAcceptedSessionInput(existing.target_input_id)!;
@@ -2130,6 +2143,7 @@ export class SessionPeers {
         correctionProof:{runId:correctionProof.runId,reason:correctionProof.reason}}:{}),
       ...(machineNeed?{machineNeed}:{}),
       ...(originalRequestText===null?{}:{originalRequestText}),
+      ...(transcriptReview?{transcriptReview}:{}),
       ...(typeof input.message==='string'&&input.message.trim()?{message:input.message}:{}),...(forwardedIntent?{forwardedIntent}:{}),
       ...(input.routedFrom?{routedFrom:input.routedFrom}:{})};
     const routedFrom=input.routedFrom?receivedRoutedFrom(input.routedFrom,origin.peer):null;
@@ -2139,7 +2153,7 @@ export class SessionPeers {
       let sessionId:number;
       if(typeof input.provider==='string'){
         const operation=owner.createRequestTarget({scope,requestId,provider:input.provider,effort:input.effort,escalationReason:typeof input.escalationReason==='string'?input.escalationReason:undefined,attestedHumanModel:humanModelChoices.includes(input.humanModelChoice)?input.humanModelChoice:undefined,project:input.project,title:input.title,summary:typeof input.summary==='string'?input.summary:undefined,
-          firstInput:{text:input.text,...(machineNeed?{machineNeed}:{}),...(attachments.length?{attachments}:{})}});
+          firstInput:{text:input.text,...(transcriptReview?{transcriptReview}:{}),...(machineNeed?{machineNeed}:{}),...(attachments.length?{attachments}:{})}});
         sessionId=operation.session_id;
       } else {
         if(typeof input.address!=='string')throw new SessionOwnerError('Choose an exact session address or a provider for a new session.');
@@ -2149,7 +2163,7 @@ export class SessionPeers {
         if(!owner.canSend(target))throw new SessionOwnerError('The exact session is not currently messageable.',409,'CAPABILITY_UNAVAILABLE');
         owner.attachments(attachments);
         retainSessionInput({id:`request:${requestId}`,sessionId:target.id,scope,actionId:`request:${requestId}`,kind:'input',origin:'agent',
-          payload:{text:input.text,...(typeof input.escalationReason==='string'?{escalationReason:input.escalationReason}:{}),...(machineNeed?{machineNeed}:{}),...(attachments.length?{attachments}:{}),...(routedFrom?{routedFrom}:{}),
+          payload:{text:input.text,...(transcriptReview?{transcriptReview}:{}),...(typeof input.escalationReason==='string'?{escalationReason:input.escalationReason}:{}),...(machineNeed?{machineNeed}:{}),...(attachments.length?{attachments}:{}),...(routedFrom?{routedFrom}:{}),
             ...(isWebChat(target.provider_id)||sessionMetadata(target).interactionPolicy==='consultation-only'?{delivery:'queue'}:{})},requestId});
         sessionId=target.id;
       }

@@ -52,7 +52,8 @@ wording and Tejas's quoted reasons as dated evidence, not current operating auth
 - Agent session commands use each machine's installed wrapper, which selects
   the current release; see [runner command paths](docs/architecture/RUNNERS.md#agent-session-commands).
 - Server Claude Code resume and fork restore missing live transcripts from their exact
-  archive when the selected account uses the shared projects directory. See
+  archive when the selected account uses the shared projects directory. Shared UUID-shard
+  advisory locks fence these readers from the host retirement tool. See
   [runner transcript recovery](docs/architecture/RUNNERS.md#provider-history-and-transcript-restores).
 - Claude history payload retirement preserves full SDK rows and the runner
   mirror until the [exact-generation maintenance gate](docs/runbooks/DEPLOYMENT.md#history-cache-maintenance)
@@ -82,6 +83,9 @@ wording and Tejas's quoted reasons as dated evidence, not current operating auth
   to native recommendation and writing turns.
 
 ## Session and Inbox obligations
+
+- Rewritten work briefs for human Inbox messages carry a source-bound
+  [transcript review](docs/contracts/native-inbox.md#work-briefs-for-spoken-captures).
 
 - Keep the Inbox in its current Claude Code conversation unless Tejas explicitly
   directs a move; see [Inbox conversation pin](docs/architecture/PROVIDER-STATE-FLOW.md#inbox-conversation-pin).

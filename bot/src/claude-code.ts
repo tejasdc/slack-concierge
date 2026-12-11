@@ -27,6 +27,7 @@ import { SteeringNotSentError, SteeringSender } from "./steering";
 import { WriteOutcomeUnknownError } from "./execution-host-client";
 import { claudeConfigDir, watchClaudeTranscript, type ClaudeTranscriptPickup } from "./claude-transcript-watch";
 import { restoreArchivedClaudeTranscript } from "./claude-archive-resume";
+import {acquireClaudeTranscriptLock,usesServerClaudeTranscriptArchive,type ClaudeTranscriptLock} from './claude-transcript-lock';
 import { recordClaudeWorkload } from "./session-fit";
 import { webActivityDetails } from "./agent-progress";
 import { macSurfaceActivity } from "./mac-surface-activity";
@@ -1504,9 +1505,14 @@ export async function runClaudeCodeTurn(input: {
   // account instead (CONCIERGE_PROVIDER_ID) and reads it there, so no token travels in the job.
   if (!input.environment?.CONCIERGE_PROVIDER_ID && !input.environment?.CONCIERGE_CLAUDE_ROUTE && environment.CLAUDE_CONFIG_DIR)
     applyClaudeHomeSignIn(environment, environment.CLAUDE_CONFIG_DIR);
+  let transcriptLock:ClaudeTranscriptLock|null=null;
+  if(input.sessionUUID&&!input.adopted&&environment.CONCIERGE_PROVIDER_ID!=='claude-code'
+    &&await usesServerClaudeTranscriptArchive(claudeConfigDir(environment)))
+    transcriptLock=await acquireClaudeTranscriptLock(input.sessionUUID);
   if (input.sessionUUID && !input.adopted && environment.CONCIERGE_PROVIDER_ID !== 'claude-code') {
     try { await restoreArchivedClaudeTranscript(claudeConfigDir(environment), input.sessionUUID, input.cwd); }
     catch {
+      await transcriptLock?.release();
       throw new ProviderDispatchError({message: 'Concierge could not restore this Claude Code conversation from the server archive. Claude Code was not started.',
         terminalConfirmed: true, toolsUsed: []});
     }
@@ -1583,7 +1589,7 @@ export async function runClaudeCodeTurn(input: {
     stopTranscriptWatch();
     closeProviderInput();
     throw error;
-  });
+  }).finally(()=>transcriptLock?.release());
   if (narrationDue) { clearTimeout(narrationDue); narrationDue = null; }
   stopTranscriptWatch();
   const finalBufferedEvent = parseJson(eventBuffer.trim());

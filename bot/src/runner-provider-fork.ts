@@ -2,6 +2,7 @@ import {CodexAppServerClient} from './codex-app-server-client';
 import {applyClaudeHomeSignIn} from './claude-token-login';
 import {releaseWorkerPath} from './release-worker';
 import {restoreArchivedClaudeTranscript} from './claude-archive-resume';
+import {acquireClaudeTranscriptLock,usesServerClaudeTranscriptArchive} from './claude-transcript-lock';
 
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 type Provider='claude-code'|'codex';
@@ -95,12 +96,15 @@ export async function serveRunnerProviderForkCall(method:string,params:any,servi
   }));
   if(provider==='claude-code'){
     if(method!=='provider-fork.execute')throw new Error('UNSUPPORTED_PROVIDER_FORK_RECOVERY');
-    if (!services.runClaudeFork) {
-      try { await restoreArchivedClaudeTranscript(home, sessionUUID, cwd); }
-      catch { return {status:'rejected', reason:'Concierge could not restore the parent Claude Code conversation from the server archive. Claude Code was not started.'}; }
-    }
-    const result=await (services.runClaudeFork??defaultClaudeFork)({home,cwd,sessionUUID,boundary:boundary!});
-    return {sessionUUID:result};
+    const lock=await usesServerClaudeTranscriptArchive(home)?await acquireClaudeTranscriptLock(sessionUUID):null;
+    try{
+      if (!services.runClaudeFork) {
+        try { await restoreArchivedClaudeTranscript(home, sessionUUID, cwd); }
+        catch { return {status:'rejected', reason:'Concierge could not restore the parent Claude Code conversation from the server archive. Claude Code was not started.'}; }
+      }
+      const result=await (services.runClaudeFork??defaultClaudeFork)({home,cwd,sessionUUID,boundary:boundary!});
+      return {sessionUUID:result};
+    }finally{await lock?.release();}
   }
   const client=services.codexClient?.()??new CodexAppServerClient();
   try{

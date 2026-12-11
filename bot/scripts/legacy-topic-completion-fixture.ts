@@ -78,7 +78,7 @@ try {
 
   const target=await owner.create({clientActionId:randomUUID(),provider:'codex',purpose:'chat'});
   const dispatch=await communication.ask({source:current.source,action_id:'legacy-dispatch',address:target.session.address,
-    thread:rootId,summary:'Inspect and resolve the queued message',text:'Inspect the queued message and resolve it.',requestedEffect:'informational'});
+    thread:rootId,summary:'Inspect and resolve the queued message',text:'Inspect the queued message and resolve it.',transcriptCorrections:[],requestedEffect:'informational'});
   await communication.idle();const worker=run();
   communication.reply({source:worker.source,action_id:'legacy-final',request_id:dispatch.request_id,
     text:'The deployment hold released, the message drained, and no change was needed.',final:true});
@@ -127,7 +127,7 @@ try {
   // one retained final; closure never manufactures another answer post.
   const typedTarget=await owner.create({clientActionId:randomUUID(),provider:'codex',purpose:'chat'});
   const typedDispatch=await communication.ask({source:current.source,action_id:'typed-dispatch',address:typedTarget.session.address,
-    thread:rootId,summary:'Repair both parts',text:'Repair both parts and check them.',requestedEffect:'work'});
+    thread:rootId,summary:'Repair both parts',text:'Repair both parts and check them.',transcriptCorrections:[],requestedEffect:'work'});
   await communication.idle();const typedWorker=run();
   communication.reply({source:typedWorker.source,action_id:'typed-final',request_id:typedDispatch.request_id,
     text:'Both parts were repaired and checked.',final:true,workDisposition:'completed',summary:'Both parts repaired',
@@ -161,7 +161,7 @@ try {
     title:'Repair attachment steering',sources:[rootId],brief:'Check steering in a running conversation.'}).request.requestId;
   const noticeTarget=await owner.create({clientActionId:randomUUID(),provider:'codex',purpose:'chat'});
   const noticeWork=await communication.ask({source:current.source,action_id:'split-notice-work',address:noticeTarget.session.address,
-    thread:rootId,summary:'Repair notice layout',text:'Repair the notice layout.',requestedEffect:'informational'});
+    thread:rootId,summary:'Repair notice layout',text:'Repair the notice layout.',transcriptCorrections:[],requestedEffect:'informational'});
   await communication.idle();const noticeWorker=run();
   communication.reply({source:noticeWorker.source,action_id:'split-notice-final',request_id:noticeWork.request_id,
     text:'Notice layout installed; later live check needed.',final:true});
@@ -172,7 +172,7 @@ try {
   topicsCommand(current.actor,{verb:'request.link',request_id:notice,action_id:'split-link-notice-work',dispatch:noticeWork.request_id});
   const sharedTarget=await owner.create({clientActionId:randomUUID(),provider:'codex',purpose:'chat'});
   const sharedCheck=await communication.ask({source:current.source,action_id:'split-shared-check',address:sharedTarget.session.address,
-    thread:rootId,summary:'Check both repairs',text:'Check notice and steering.',requestedEffect:'work'});
+    thread:rootId,summary:'Check both repairs',text:'Check notice and steering.',transcriptCorrections:[],requestedEffect:'work'});
   await communication.idle();const sharedWorker=run();
   communication.reply({source:sharedWorker.source,action_id:'split-shared-final',request_id:sharedCheck.request_id,
     text:'Notice geometry passed in installed browser; attachment steering could not be checked.',final:true,
@@ -294,7 +294,7 @@ try {
     const request=command('request.add',{topic_id:topic,title:`Finish ${label}`,sources:[root],brief:'Finish and verify the fixture work.'}).request.requestId;
     const firstWorker=await owner.create({clientActionId:randomUUID(),provider:'codex',purpose:'chat'});
     const original=await communication.ask({source:successorTurn.source,action_id:`dispatch-${label}`,address:firstWorker.session.address,
-      thread:root,summary:'Work awaiting a decision',text:'Finish the fixture work.',requestedEffect:'work'});
+      thread:root,summary:'Work awaiting a decision',text:'Finish the fixture work.',transcriptCorrections:[],requestedEffect:'work'});
     await communication.idle();
     run();
     command('request.link',{request_id:request,dispatch:original.request_id});

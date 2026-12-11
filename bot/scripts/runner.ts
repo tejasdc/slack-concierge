@@ -37,6 +37,7 @@ import {serveProviderHistoryCall} from '../src/runner-provider-history';
 import {runnerTurnEnvironment} from '../src/runner-turn-environment';
 import {restoreArchivedClaudeTranscript} from '../src/claude-archive-resume';
 import {claudeConfigDir} from '../src/claude-transcript-watch';
+import {acquireClaudeTranscriptLock,usesServerClaudeTranscriptArchive,type ClaudeTranscriptLock} from '../src/claude-transcript-lock';
 import {serveRunnerProviderForkCall} from '../src/runner-provider-fork';
 import {serveProjectCall} from '../src/runner-projects';
 import {serveRunnerProviderCall} from '../src/runner-providers';
@@ -215,6 +216,7 @@ class Turn {
   private released=false;
   private exited=false;
   private environment:Record<string,string>={};
+  private transcriptLock:ClaudeTranscriptLock|null=null;
   constructor(private readonly job:{jobId:string;attemptId:string;payload:any},private epoch:number,resume?:{ackedSeq:number;hostSeq:number}) {
     this.seq=resume?.ackedSeq??0;this.hostSeq=resume?.hostSeq??0;
   }
@@ -270,13 +272,15 @@ class Turn {
     this.end();
     say('runner_turn_finished',{job:this.job.jobId,result});
   }
-  private end() {
+  private end(releaseTranscriptLock=true) {
     this.stopped=true;
     for(const stop of this.watches.values())stop();
     this.connection?.close();
     updateHeld(state=>{delete state[this.job.attemptId];});
     turns.delete(this.job.attemptId);
+    if(releaseTranscriptLock)void this.releaseTranscriptLock().catch(error=>say('runner_claude_transcript_lock_release_failed',{job:this.job.jobId,error:String(error)}));
   }
+  private async releaseTranscriptLock(){const lock=this.transcriptLock;this.transcriptLock=null;await lock?.release();}
   /**
    * The owner refused this attempt's epoch: its lease passed and the turn is already settled as
    * unconfirmed, or another copy of this runner took it. The local host is stopped only in the
@@ -287,8 +291,9 @@ class Turn {
     if(this.stopped)return;
     say('runner_turn_custody_lost',{job:this.job.jobId,error:String(error)});
     const state=readHeld()[this.job.attemptId];
-    this.end();
+    this.end(false);
     if(!state||state.epoch<=this.epoch)spawnSync('systemctl',['stop',`${executionUnit(this.executionId)}.service`],{timeout:15_000});
+    void this.releaseTranscriptLock().catch(releaseError=>say('runner_claude_transcript_lock_release_failed',{job:this.job.jobId,error:String(releaseError)}));
   }
 
   async start() {
@@ -337,9 +342,20 @@ class Turn {
           throw new HostNotStartedError('The selected Claude account does not match this runner’s effective login. No request was sent.');
       }
       const args=manifest.args.map((arg:string)=>resolveRunnerArg(String(arg),this.executionId));
-      const resume = args.indexOf('--resume');
-      if (this.environment.CONCIERGE_PROVIDER_ID === 'claude-code' && resume >= 0 && args[resume + 1]) {
-        try { await restoreArchivedClaudeTranscript(claudeConfigDir(this.environment), args[resume + 1], manifest.cwd); }
+      const resumeUUID=(()=>{
+        const values:string[]=[];
+        for(let i=0;i<args.length;i++){
+          const arg=args[i]!;
+          if(arg==='--resume'||arg==='-r')values.push(args[++i]??'');
+          else if(arg.startsWith('--resume='))values.push(arg.slice('--resume='.length));
+          else if(arg.startsWith('-r')&&arg.length>2)values.push(arg.slice(2));
+        }
+        return values.length===1&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(values[0]??'')?values[0]!:null;
+      })();
+      if (this.environment.CONCIERGE_PROVIDER_ID === 'claude-code' && resumeUUID
+        && await usesServerClaudeTranscriptArchive(claudeConfigDir(this.environment))) {
+        this.transcriptLock=await acquireClaudeTranscriptLock(resumeUUID);
+        try { await restoreArchivedClaudeTranscript(claudeConfigDir(this.environment), resumeUUID, manifest.cwd); }
         catch { throw new HostNotStartedError('Concierge could not restore this Claude Code conversation from the server archive.'); }
       }
       hostLaunchAttempted=true;

@@ -55,7 +55,8 @@ try {
   topicsCommand(actor,{verb:'create',action_id:'topic',title:'Standing thread',roots:[root],area_ids:[area.id]});
   const create=async()=>{const made=await owner.create({clientActionId:randomUUID(),provider:'codex',purpose:'chat'});return {id:Number(made.session.id.slice(10)),address:made.session.address};};
   const ask=async(label:string,from:{input_id:string;run_id:string},to:{address:string},thread?:string)=>{
-    const sent=await communication.ask({source:from,action_id:`standing-${label}`,address:to.address,...(thread?{thread}:{}),summary:`Work ${label}`,text:`Do ${label}.`,requestedEffect:'work'});
+    const sent=await communication.ask({source:from,action_id:`standing-${label}`,address:to.address,
+      ...(thread?{thread,transcriptCorrections:[]}:{}),summary:`Work ${label}`,text:`Do ${label}.`,requestedEffect:'work'});
     await communication.idle();return sent.request_id as string;
   };
 

@@ -37,7 +37,7 @@ try{
  const obligation=topicsCommand(asker.actor,{verb:'request.add',topic_id:topicId,action_id:'asked-request',title:'Answer this exact question',sources:[root],brief:'Answer while the work continues.'}).request;
  const target=await owner.create({clientActionId:randomUUID(),provider:'codex',purpose:'chat'});
  const dispatched=await communication.ask({source:asker.source,action_id:'asked-dispatch',address:target.session.address,thread:root,
-  summary:'Answer the exact retained question',text:'Give a prompt answer, then continue working.',requestedEffect:'work'});
+  summary:'Answer the exact retained question',text:'Give a prompt answer, then continue working.',transcriptCorrections:[],requestedEffect:'work'});
  await communication.idle();const worker=run();
  const row=()=>db.query('SELECT * FROM session_communication_requests WHERE request_id=?').get(dispatched.request_id) as any;
  assert.equal(JSON.parse(row().payload_json).promptAnswer,undefined,'A thread address alone does not classify passive notes as questions');
