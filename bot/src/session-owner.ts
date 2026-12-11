@@ -93,7 +93,7 @@ import {codexAdmissionHoldFact} from './codex-admission-holds';
 import {withdrawChatGptTasksForStoppedTurnByTejas} from './chatgpt-obligations';
 import {noticeTime} from './provider-free-notice';
 import {movedToCodex} from './provider-exhaustion-recovery';
-import {SIGNIN_WORKER,signInRenewalOf,signInWorkerActionId,signInWorkerText,unsentSignInRenewals} from './signin-renewal';
+import {SIGNIN_WORKER,retryMacLockBlockedClaudeRenewal,signInRenewalOf,signInWorkerActionId,signInWorkerText,unsentSignInRenewals} from './signin-renewal';
 import {kickSignInHold} from './signin-hold';
 import {signInHoldView} from './signin-hold-view';
 import {markRepairNoticesDelivered,pendingRepairNotices,repairNoticeText,REPAIR_AGENT_PROVIDER,REPAIR_AGENT_TITLE} from './repair-notices';
@@ -1864,6 +1864,7 @@ export class SessionOwner {
       ORDER BY rowid`).all() as AcceptedSessionInput[];
     for(const input of waiting)this.dispatch(input);
     this.retryUnsentSignInRenewals();
+    if(process.platform==='darwin'&&!pendingRepairNotices(db).length)await retryMacLockBlockedClaudeRenewal();
     if(!pendingRepairNotices(db).length)return 0;
     let session=standingAgentSession(this.defaultCwd,'concierge-repair')??unboundRepairAgentSession(this.defaultCwd);
     if(!session) {
@@ -1939,10 +1940,10 @@ export class SessionOwner {
     if((peers?.self??(process.platform==='darwin'?'mac':null))===SIGNIN_WORKER.peer){
       if(!this.communication){log('error','signin_renewal_not_sent',{reason:'no_communication',count:renewals.length});return;}
       for(const {notice,renewal} of renewals){
-        const {provider,account}=renewal!;
+        const {provider,account,afterUnlock}=renewal!;
         try{
           this.communication.externalAsk({name:'signin-renewal',address:SIGNIN_WORKER.address,action_id:signInWorkerActionId(notice.key),
-            text:signInWorkerText(provider,account,true),requestedEffect:'work'});
+            text:signInWorkerText(provider,account,true,afterUnlock),requestedEffect:'work'});
           log('info','signin_renewal_sent',{provider,account,status:'local'});
         }catch(error){log('error','signin_renewal_not_sent',{provider,account,error:String((error as Error)?.message??error).slice(0,300)});}
       }

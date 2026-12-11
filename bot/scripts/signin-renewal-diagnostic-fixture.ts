@@ -10,10 +10,15 @@ if (!process.argv.includes('--child')) {
     try {
         const home = join(state,'home');
         await mkdir(home);
-        const result = await runFixtureChild({command:process.execPath, args:[import.meta.path, '--child'], fixture:'renewal-diagnostic',
-            deadlineMs:15_000, env:{...process.env, HOME:home, CONCIERGE_STATE_DIR:state, CONCIERGE_CAPTURE_STATE_DIR:join(state,'capture-state'),
-                CONCIERGE_TEST_MODE:'1', CONCIERGE_TEST_AUTHORIZATION:SIGNIN_HOLD_TEST_AUTHORIZATION, CONCIERGE_PEER_NAME:'mac'}});
-        console.log(JSON.stringify(result));
+        for(const variant of ['diagnostic','unlock']){
+            const directory=join(state,variant);
+            await mkdir(directory);
+            const result = await runFixtureChild({command:process.execPath, args:[import.meta.path, '--child',variant], fixture:`renewal-${variant}`,
+                deadlineMs:15_000, env:{...process.env, HOME:home, CONCIERGE_STATE_DIR:directory, CONCIERGE_STATE_DB:join(directory,'state.db'),
+                    CONCIERGE_CAPTURE_STATE_DIR:join(directory,'capture-state'),CONCIERGE_CLAUDE_CODE_EXECUTABLE:join(directory,'claude'),
+                    CONCIERGE_TEST_MODE:'1', CONCIERGE_TEST_AUTHORIZATION:SIGNIN_HOLD_TEST_AUTHORIZATION, CONCIERGE_PEER_NAME:'mac'}});
+            console.log(JSON.stringify(result));
+        }
     } finally { await rm(state,{recursive:true,force:true}); }
 } else {
     const [{db,claimNextQueuedTurn,markTurnProviderAdmissionIntended,acknowledgeTurnProviderInput},
@@ -52,6 +57,72 @@ if (!process.argv.includes('--child')) {
             text:'Disposable renewal',requestedEffect:'work'});
     }
     try {
+        if(process.argv.includes('unlock')){
+            const account='unlock@example.test';
+            const home=join(process.env.HOME!,'.claude-accounts','unlock');
+            await mkdir(home,{recursive:true});
+            await writeFile(join(home,'.account-email'),account);
+            const desktop=(lock:string,absent=false)=>writeFile(capture,
+                '#!/bin/sh\n' + `printf '%s\\n' '${JSON.stringify({console:'on-console',chromeWindow:'present',screenLocked:lock,lockFlagAbsent:absent})}'\n`,{mode:0o700});
+            const auth=(signedIn:boolean)=>writeFile(join(state,'claude'),`#!${process.execPath}\nconsole.log(JSON.stringify(${
+                JSON.stringify({loggedIn:signedIn,authMethod:signedIn?'claude.ai':'none',apiProvider:'firstParty',
+                    configDirectory:home,...(signedIn?{email:account}:{})})
+            }));process.exit(${signedIn?0:1});\n`,{mode:0o700});
+            const failure='PREAUTH_BROWSER_UNAVAILABLE: -10005 cgWindowNotFound.';
+            const counts=()=> (db.query('SELECT count(*) AS count FROM repair_notices').get() as {count:number}).count;
+            const fail=async (key:string,text:string)=>{
+                const request=localRenewal(key);
+                db.query("UPDATE repair_notices SET delivered_input_id='fixture' WHERE key=?").run(key);
+                const active=run();
+                await reply(request.request_id,text,active.source);
+                db.query("UPDATE turns SET status='done' WHERE id=?").run(active.id);
+            };
+            const {retryMacLockBlockedClaudeRenewal,signInRenewalOf,signInWorkerText}=await import('../src/signin-renewal');
+            const {setClaudeKeychainProbeForTesting}=await import('../src/claude-keychain');
+            setClaudeKeychainProbeForTesting(()=>44);
+            const platform=Object.getOwnPropertyDescriptor(process,'platform')!;
+            await desktop('unlocked');
+            await fail('claude-signin:provider-rejected@example.test:1','Provider rejected the authorization.');
+            Object.defineProperty(process,'platform',{...platform,value:'darwin'});
+            try {
+                await retryMacLockBlockedClaudeRenewal();
+                assert.equal(counts(),1,'unlock cannot retry a provider rejection');
+            } finally { Object.defineProperty(process,'platform',platform); }
+            await desktop('locked');
+            await fail(`claude-signin:${account}:1`,failure);
+            await fail(`claude-signin:${account}:2`,failure);
+            Object.defineProperty(process,'platform',{...platform,value:'darwin'});
+            try {
+                await auth(false);
+                await retryMacLockBlockedClaudeRenewal();
+                assert.equal(counts(),3,'a visible Chrome window while locked cannot admit renewal');
+                await desktop('unknown');
+                await retryMacLockBlockedClaudeRenewal();
+                assert.equal(counts(),3,'missing observation evidence retains the cooldown');
+                await desktop('unknown',true);
+                await auth(true);
+                await retryMacLockBlockedClaudeRenewal();
+                assert.equal(counts(),3,'an independently restored login does not restart authorization');
+                await auth(false);
+                const other='claude-signin:other@example.test:1';
+                localRenewal(other);
+                await retryMacLockBlockedClaudeRenewal();
+                assert.equal(counts(),4,'an existing renewal still owns the browser');
+                db.query("UPDATE session_external_requests SET outcome='cancelled' WHERE action_id=?").run(signInWorkerActionId(other));
+                db.query("UPDATE repair_notices SET resolved_at_ms=? WHERE key=?").run(Date.now(),other);
+                await Promise.all([retryMacLockBlockedClaudeRenewal(),retryMacLockBlockedClaudeRenewal()]);
+                assert.equal(counts(),5,'a verified available desktop admits the exact held account once');
+                await retryMacLockBlockedClaudeRenewal();
+                assert.equal(counts(),5,'later delivery passes retain the single notice');
+                const recovered=db.query("SELECT key FROM repair_notices WHERE delivered_input_id IS NULL AND resolved_at_ms IS NULL").get() as {key:string};
+                assert.match(recovered.key,/^claude-signin:unlock@example\.test:/);
+                assert.equal(signInRenewalOf({...recovered,kind:'claude_signin_expired'})?.afterUnlock,true);
+                assert.doesNotMatch(signInWorkerText('claude-code',account,true,true),/reply needs_decision|outcome needs_you/i);
+            } finally { Object.defineProperty(process,'platform',platform); }
+            console.log(JSON.stringify({fixture:'renewal-unlock',locked:true,unknown:true,providerRejection:true,alreadySignedIn:true,active:true,once:true}));
+            communication.stop();
+            process.exit(0);
+        }
         const {preauthFailure,sanitizePreauthError}=await import('../src/signin-renewal-diagnostic');
         const legacyFailures=[
             ['No task tab was created, no account was switched, and no sign-in link or code was accessed.', 'PREAUTH_BROWSER_UNAVAILABLE:'],

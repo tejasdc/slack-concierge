@@ -56,7 +56,10 @@ if CommandLine.arguments.dropFirst().first == "renewal-desktop-status" {
             return chromePIDs.contains(pid) && (window[kCGWindowLayer as String] as? Int) == 0
         } ? "present" : "absent"
     } ?? "unavailable"
-    emit(["console": console, "chromeWindow": chromeWindow, "screenLocked": screenLocked])
+    // Keep an absent key distinct from a malformed or unavailable snapshot.
+    let lockFlagAbsent = session != nil && session?["CGSSessionScreenIsLocked"] == nil
+    emit(["console": console, "chromeWindow": chromeWindow, "screenLocked": screenLocked,
+          "lockFlagAbsent": lockFlagAbsent])
     exit(0)
 }
 
