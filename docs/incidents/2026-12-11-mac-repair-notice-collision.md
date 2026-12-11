@@ -1,0 +1,42 @@
+---
+failure: The Mac repair agent stopped getting health notices after two different notices shared a truncated delivery ID.
+date: 2026-12-11
+fix_commits: []
+cause_status: confirmed
+---
+
+# Mac health notices stopped reaching the repair agent
+
+## What was seen
+
+The first Mac delivery conflict logged on November 29 at 7:44 p.m. Eastern. On
+December 11, 42 health notices were still waiting, including the Wi-Fi stall at
+5:09 a.m. Eastern. The Mac still recorded new notices while its minute-by-minute
+delivery attempts failed.
+
+## Cause
+
+The oldest pending notice had a 3,064-character key. Its truncated delivery ID
+was identical to the ID of a different, already accepted notice and the retained
+input contained none of the pending notice's text. The owner correctly refused
+to change the accepted input. All 45 earlier accepted repair inputs had linked
+notice receipts.
+
+## Fix
+
+Derive new delivery IDs from the entire key under a distinct namespace. Commit the
+accepted input, its queued turn and the notice receipts together, then wake the
+standing session. Keep earlier inputs and receipts intact.
+
+## Acceptance scenario
+
+- **Seed** an accepted legacy notice, a pending notice that differs only after
+  the truncation boundary, and a newer Wi-Fi notice.
+- **Action** attempt to deliver while paused, then resume and force a receipt
+  write failure. Clear the fault and run delivery twice.
+- **Expected** both waiting notices reach one queued input for the bound repair
+  session. No partial queue items or receipts survive the failed attempt. The
+  original input and receipt stay intact and the second successful pass queues
+  nothing.
+- **Replayable offline** yes. Run `bun run scripts/repair-notice-delivery-fixture.ts`
+  from `bot`.

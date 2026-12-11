@@ -9,6 +9,12 @@ stopped moving (`stuck-work-watch.ts`), a dependency that stopped retrying
 (remote-box `work-flow-supervisor.py`). They are recorded in the ledger's `repair_notices`
 table by whoever saw them and delivered here once a minute, all pending ones in one input.
 
+Repair batches use the full identity of the oldest pending notice to derive their
+delivery ID. The Mac and server each commit the queued input and every member's
+delivery receipt in one transaction. The queue wakes after that commit. A notice
+receipt proves the bound repair session has custody. To verify that the repair
+agent received the notice, check the linked turn for provider acknowledgement.
+
 The stuck-answer check counts results and stall notices still owed to a requester.
 When the requester explicitly cancels, Concierge already gives it a cancellation receipt.
 The cancellation remains in request history and follows ordinary return delivery, but a

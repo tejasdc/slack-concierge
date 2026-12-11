@@ -1856,8 +1856,7 @@ export class SessionOwner {
    * pending at that moment, so a burst of crashes is one turn, not one each.
    */
   async deliverRepairNotices():Promise<number> {
-    const pending=pendingRepairNotices(db);
-    if(!pending.length)return 0;
+    if(!pendingRepairNotices(db).length)return 0;
     let session=standingAgentSession(this.defaultCwd,'concierge-repair')??unboundRepairAgentSession(this.defaultCwd);
     if(!session) {
       const project=await this.standingProjectLocation('concierge-repair');
@@ -1872,10 +1871,27 @@ export class SessionOwner {
         payload:{...target,title:REPAIR_AGENT_TITLE}}).input;
       this.recordCreation(session,created,false);
     }
-    const inputId=`repair-notice:${pending[0].key}`.slice(0,200);
-    const admitted=this.admit({sessionId:session.id,inputId,origin:'service',sourceInputId:inputId,sourceRunId:inputId,requestId:inputId,
-      text:repairNoticeText(pending,ms=>noticeTime(db,ms))});
-    markRepairNoticesDelivered(db,pending.map(notice=>notice.key),inputId);
+    const sessionId=session.id;
+    const batch=db.transaction(()=>{
+      const pending=pendingRepairNotices(db);
+      if(!pending.length)return null;
+      const destination=getSessionById(sessionId);
+      if(!destination||destination.status==='archived'||sessionMetadata(destination).suspended||
+        supersededBy(sessionId)||withdrawnSuccessor(sessionId))return null;
+      // The full key of the oldest notice identifies this batch. Its receipt and
+      // the queued input commit together, so a retry can never reuse that key
+      // with a different membership after only part of the delivery persisted.
+      const inputId=`repair-notice-v2:${hash(pending[0].key)}`;
+      const retained=retainSessionInput({id:inputId,sessionId,scope:`session:${inputId}`,actionId:inputId,kind:'input',origin:'service',
+        sourceInputId:inputId,sourceRunId:inputId,requestId:inputId,payload:{text:repairNoticeText(pending,ms=>noticeTime(db,ms)),delivery:'queue'}}).input;
+      const admitted=enqueueSessionInput(retained.id);
+      if(admitted.turn_id===null)throw new Error('Repair notice batch could not be queued.');
+      markRepairNoticesDelivered(db,pending.map(notice=>notice.key),admitted.id);
+      return {admitted,pending};
+    }).immediate();
+    if(!batch)return 0;
+    const {admitted,pending}=batch;
+    this.dispatch(admitted);
     this.sendSignInRenewals(session,admitted,pending);
     return pending.length;
   }
