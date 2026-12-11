@@ -25,7 +25,8 @@ import { providerAccountUsage } from "./provider-account-usage";
 import { accountReadingFresh } from "./account-allowance-observation";
 import { SteeringNotSentError, SteeringSender } from "./steering";
 import { WriteOutcomeUnknownError } from "./execution-host-client";
-import { watchClaudeTranscript, type ClaudeTranscriptPickup } from "./claude-transcript-watch";
+import { claudeConfigDir, watchClaudeTranscript, type ClaudeTranscriptPickup } from "./claude-transcript-watch";
+import { restoreArchivedClaudeTranscript } from "./claude-archive-resume";
 import { recordClaudeWorkload } from "./session-fit";
 import { webActivityDetails } from "./agent-progress";
 import { macSurfaceActivity } from "./mac-surface-activity";
@@ -1497,14 +1498,21 @@ export async function runClaudeCodeTurn(input: {
     resume: !!input.sessionUUID,
     additional_dir_count: input.additionalDirs.length,
   });
-  // Watching starts before Claude does, so only what this process writes is read.
-  if (input.sessionUUID && !input.forkSession) startTranscriptWatch(input.sessionUUID, false);
   const environment: Record<string, string> = { ...(input.interactionPolicy === "consultation-only" ? claudeConsultationEnvironment(input.environment) : providerOwnerEnvironment(input.environment)),
     CLAUDE_CODE_SUBAGENT_MODEL: input.environment?.CLAUDE_CODE_SUBAGENT_MODEL || DEFAULT_CLAUDE_SUBAGENT_MODEL };
   // A launch on this machine reads its home's long-lived sign-in here. A runner's job names an
   // account instead (CONCIERGE_PROVIDER_ID) and reads it there, so no token travels in the job.
   if (!input.environment?.CONCIERGE_PROVIDER_ID && !input.environment?.CONCIERGE_CLAUDE_ROUTE && environment.CLAUDE_CONFIG_DIR)
     applyClaudeHomeSignIn(environment, environment.CLAUDE_CONFIG_DIR);
+  if (input.sessionUUID && !input.adopted && environment.CONCIERGE_PROVIDER_ID !== 'claude-code') {
+    try { await restoreArchivedClaudeTranscript(claudeConfigDir(environment), input.sessionUUID, input.cwd); }
+    catch {
+      throw new ProviderDispatchError({message: 'Concierge could not restore this Claude Code conversation from the server archive. Claude Code was not started.',
+        terminalConfirmed: true, toolsUsed: []});
+    }
+  }
+  // Watching starts after restoration and before Claude, so restored history is not a new pickup.
+  if (input.sessionUUID && !input.forkSession) startTranscriptWatch(input.sessionUUID, false);
   const outcome = await transport.run({
     args,
     cwd: input.cwd,

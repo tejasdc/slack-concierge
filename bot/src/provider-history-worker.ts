@@ -1,12 +1,13 @@
 /** One-shot canonical Claude history import. Runs in a child process, never in the owner. */
 import { getSessionMessages, type SessionMessage } from "@anthropic-ai/claude-agent-sdk";
 import { Database } from "bun:sqlite";
-import { mkdir, mkdtemp, open, rename, rm, stat, truncate, unlink } from "node:fs/promises";
+import { mkdir, mkdtemp, open, rename, rm, stat, symlink, truncate, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { claudeQueuedMessages, withQueuedMessages } from "./claude-queued-messages";
 import { CLAUDE_HISTORY_FORMAT } from "./provider-history-format";
 import { writeLogLine } from "./log";
+import { serverClaudeArchive } from "./claude-archive-resume";
 
 function toolNames(rows: readonly any[]) {
   const names = new Map<string,string>();
@@ -105,6 +106,20 @@ async function copyPrefix(source: string, destination: string, length: number) {
   } finally { await input.close(); await output.close(); }
 }
 
+async function readCanonicalMessages(sessionUuid: string, cwd: string, sourcePath: string) {
+  const read = async () => ({listed: await getSessionMessages(sessionUuid, {}), queued: await claudeQueuedMessages(sessionUuid, cwd)});
+  if (dirname(dirname(sourcePath)) !== serverClaudeArchive) return read();
+  // The SDK expects a Claude config layout. Present just this archived file to the read-only worker.
+  const root = await mkdtemp(join(tmpdir(), 'claude-archive-history-'));
+  try {
+    const project = join(root, 'projects', cwd.replace(/[^a-zA-Z0-9]/g, '-'));
+    await mkdir(project, {recursive: true, mode: 0o700});
+    await symlink(sourcePath, join(project, `${sessionUuid}.jsonl`));
+    process.env.CLAUDE_CONFIG_DIR = root;
+    return await read();
+  } finally { await rm(root, {recursive: true, force: true}); }
+}
+
 async function main() {
   const [sessionUuid, cwd, sourcePath, destination, cutoffText] = process.argv.slice(2);
   if (!sessionUuid || !/^[a-f0-9-]{36}$/i.test(sessionUuid) || !cwd || !sourcePath || !destination) throw new Error("INVALID_HISTORY_IMPORT");
@@ -112,11 +127,11 @@ async function main() {
   if (!Number.isSafeInteger(eventCutoff) || eventCutoff < 0) throw new Error("INVALID_HISTORY_CUTOFF");
   const before = await stat(sourcePath);
   const earlier = await compactedSegments(sessionUuid, cwd, sourcePath, before.size);
-  const listed = [...earlier.rows, ...await getSessionMessages(sessionUuid, {})];
+  const canonical = await readCanonicalMessages(sessionUuid, cwd, sourcePath);
+  const listed = [...earlier.rows, ...canonical.listed];
   const seen = new Set<string>();
   const unique = listed.filter(row => !seen.has(row.uuid) && !!seen.add(row.uuid));
-  const queued = await claudeQueuedMessages(sessionUuid, cwd);
-  const rows = withQueuedMessages(unique, queued, sessionUuid);
+  const rows = withQueuedMessages(unique, canonical.queued, sessionUuid);
   const names = toolNames(rows);
   const after = await stat(sourcePath);
   const tailUuid = await transcriptTailUuid(sourcePath, before.size);
