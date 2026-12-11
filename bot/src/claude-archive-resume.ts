@@ -22,7 +22,9 @@ async function uniqueTranscript(root: string, name: string) {
   for (const project of await readdir(root, {withFileTypes: true})) {
     if (!project.isDirectory()) continue;
     const path = join(root, project.name, name);
-    if (!(await entry(path))?.isFile()) continue;
+    const info = await entry(path);
+    if (!info) continue;
+    if (!info.isFile()) throw new Error('INVALID_CLAUDE_TRANSCRIPT_FILE');
     if (match) throw new Error('AMBIGUOUS_CLAUDE_TRANSCRIPT');
     match = path;
   }
@@ -30,28 +32,44 @@ async function uniqueTranscript(root: string, name: string) {
 }
 
 /** The archive is authoritative only for the physical projects directory it mirrors. */
-async function archiveCandidate(configDir: string, sessionId: string, cwd: string,
-  roots = {projects: serverProjects, archive: serverClaudeArchive}) {
+async function sharedProjects(configDir: string, sessionId: string, projectsRoot: string) {
   if (process.platform !== 'linux' || !uuid.test(sessionId)) return null;
-  const projects = await realpath(join(configDir, 'projects')).catch(() => null);
-  if (projects !== roots.projects) return null;
+  const projects = await realpath(join(configDir, 'projects')).catch(error => {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  });
+  return projects === projectsRoot ? projects : null;
+}
+
+async function hasLiveTranscript(projects: string, sessionId: string, cwd: string) {
   const name = `${sessionId}.jsonl`;
   const project = cwd.replace(/[^a-zA-Z0-9]/g, '-');
-  if (await entry(join(projects, project, name))) return null;
-  if (await uniqueTranscript(projects, name)) return null;
-  if (!(await entry(roots.archive))?.isDirectory()) return null;
-  return uniqueTranscript(roots.archive, name);
+  const expected = await entry(join(projects, project, name));
+  if (expected && !expected.isFile()) throw new Error('INVALID_CLAUDE_TRANSCRIPT_FILE');
+  return !!expected || !!await uniqueTranscript(projects, name);
+}
+
+async function findArchivedTranscript(archive: string, sessionId: string) {
+  if (!(await entry(archive))?.isDirectory()) return null;
+  return uniqueTranscript(archive, `${sessionId}.jsonl`);
 }
 
 export async function archivedClaudeTranscript(configDir: string, sessionId: string, cwd: string) {
-  return archiveCandidate(configDir, sessionId, cwd);
+  const projects = await sharedProjects(configDir, sessionId, serverProjects);
+  if (!projects || await hasLiveTranscript(projects, sessionId, cwd)) return null;
+  return findArchivedTranscript(serverClaudeArchive, sessionId);
 }
 
 /** Publish a private writable copy, preserving nanosecond mtime and leaving the archive inode alone. */
 export async function restoreArchivedClaudeTranscript(configDir: string, sessionId: string, cwd: string,
   roots = {projects: serverProjects, archive: serverClaudeArchive}) {
-  const source = await archiveCandidate(configDir, sessionId, cwd, roots);
-  if (!source) return false;
+  const projects = await sharedProjects(configDir, sessionId, roots.projects);
+  if (!projects || await hasLiveTranscript(projects, sessionId, cwd)) return false;
+  const source = await findArchivedTranscript(roots.archive, sessionId);
+  if (!source) {
+    if (await hasLiveTranscript(projects, sessionId, cwd)) return false;
+    throw new Error('CLAUDE_ARCHIVE_TRANSCRIPT_UNAVAILABLE');
+  }
   const project = join(roots.projects, basename(dirname(source)));
   await mkdir(project, {mode: 0o700}).catch(error => {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;

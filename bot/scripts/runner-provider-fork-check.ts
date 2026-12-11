@@ -75,14 +75,23 @@ if (process.platform === 'linux') {
     await mkdir(cwd);
     await mkdir(accountHome);
     await mkdir(roots.projects, {recursive: true});
-    await mkdir(join(roots.archive, project), {recursive: true});
     await symlink(roots.projects, join(accountHome, 'projects'));
+    await assert.rejects(restoreArchivedClaudeTranscript(accountHome, parent, cwd, roots), /UNAVAILABLE/);
+    await mkdir(join(roots.archive, project), {recursive: true});
+    await assert.rejects(restoreArchivedClaudeTranscript(accountHome, parent, cwd, roots), /UNAVAILABLE/);
     await writeFile(original, bytes);
     await utimes(original, 1_700_000_000.123456, 1_700_000_000.123456);
     await chmod(original, 0o444);
     process.env.CLAUDE_CONFIG_DIR = accountHome;
     assert.deepEqual(await getSessionMessages(parent, {dir: cwd}), []);
-    assert.equal(await restoreArchivedClaudeTranscript(accountHome, parent, cwd, roots), true);
+    await mkdir(live, {recursive: true});
+    await assert.rejects(restoreArchivedClaudeTranscript(accountHome, parent, cwd, roots), /INVALID_CLAUDE_TRANSCRIPT_FILE/);
+    await rm(live, {recursive: true});
+    const restoredOnce = await Promise.all([
+      restoreArchivedClaudeTranscript(accountHome, parent, cwd, roots),
+      restoreArchivedClaudeTranscript(accountHome, parent, cwd, roots),
+    ]);
+    assert.deepEqual(restoredOnce.sort(), [false, true]);
     const [archived, restored] = await Promise.all([stat(original, {bigint: true}), stat(live, {bigint: true})]);
     assert.equal(restored.mtimeNs, archived.mtimeNs);
     assert.notEqual(restored.ino, archived.ino);

@@ -289,8 +289,12 @@ if(!passthrough){
         try{paths.add(realpathSync(join(home,'projects',project,`${exactResume}.jsonl`)));}catch{}
       }
     }
-    if(!paths.size && await restoreArchivedClaudeTranscript(defaultHome, exactResume, process.cwd())) {
-      for (const project of readdirSync(join(defaultHome,'projects'))) {
+    if(!paths.size) {
+      await restoreArchivedClaudeTranscript(defaultHome, exactResume, process.cwd());
+      let projects:string[]=[];
+      try { projects=readdirSync(join(defaultHome,'projects')); }
+      catch(error) { if ((error as NodeJS.ErrnoException).code!=='ENOENT') throw error; }
+      for (const project of projects) {
         try { paths.add(realpathSync(join(defaultHome,'projects',project,`${exactResume}.jsonl`))); } catch {}
       }
     }

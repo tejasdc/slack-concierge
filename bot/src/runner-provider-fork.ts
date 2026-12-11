@@ -26,8 +26,6 @@ function projectLocation(value:unknown):Location{
   return {project:row.project,path:row.path};
 }
 async function defaultClaudeFork(input:{home:string;cwd:string;sessionUUID:string;boundary:string}):Promise<string>{
-  try { await restoreArchivedClaudeTranscript(input.home, input.sessionUUID, input.cwd); }
-  catch { throw Object.assign(new Error('Concierge could not restore the parent Claude Code conversation from the server archive.'), {outcome:'rejected'}); }
   const worker=releaseWorkerPath('provider-fork-worker');
   const env:Record<string,string|undefined>={...process.env,CLAUDE_CONFIG_DIR:input.home};
   applyClaudeHomeSignIn(env,input.home);
@@ -97,6 +95,10 @@ export async function serveRunnerProviderForkCall(method:string,params:any,servi
   }));
   if(provider==='claude-code'){
     if(method!=='provider-fork.execute')throw new Error('UNSUPPORTED_PROVIDER_FORK_RECOVERY');
+    if (!services.runClaudeFork) {
+      try { await restoreArchivedClaudeTranscript(home, sessionUUID, cwd); }
+      catch { return {status:'rejected', reason:'Concierge could not restore the parent Claude Code conversation from the server archive. Claude Code was not started.'}; }
+    }
     const result=await (services.runClaudeFork??defaultClaudeFork)({home,cwd,sessionUUID,boundary:boundary!});
     return {sessionUUID:result};
   }
