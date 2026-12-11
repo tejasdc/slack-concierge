@@ -102,7 +102,7 @@ import {CURRENT_SOL_MODEL,isAstraModel,modelDisplayName,providerDisplayName} fro
 import type {ProviderId} from './state';
 
 const SOL_LABEL=modelDisplayName(CURRENT_SOL_MODEL);
-import {admitChatGptAttachmentCorrection,admitChatGptContextFollowUp,admitChatGptObligation,bindDirectChatGptTaskSource,chatGptAnswerCommand,chatGptAttachmentCorrectionPending,chatGptObligationForAttempt,classifyLegacyChatGptAsk,holdUnmessageableChatGptAsker,migrateOpenLegacyChatGptAsks,openChatGptObligations,recordChatGptAttemptResult,recordChatGptOriginalRequeued,recordChatGptReturnReceipt,recordChatGptToolRead,chatGptAnswerEvent,reconcileCanceledChatGptObligations,reconcileHandoffChatGptObligations,requireChatGptTaskDisposition,requireChatGptTaskResolved,resolveChatGptAnswer,resolveChatGptTask,resumeMessageableChatGptAsker,validateChatGptToolRead,withdrawCanceledChatGptAttempt,type ChatGptObligationRow} from './chatgpt-obligations';
+import {admitChatGptAttachmentCorrection,admitChatGptContextFollowUp,admitChatGptObligation,bindDirectChatGptTaskSource,chatGptAnswerCommand,chatGptAttachmentCorrectionPending,chatGptObligationForAttempt,classifyLegacyChatGptAsk,holdUnmessageableChatGptAsker,migrateOpenLegacyChatGptAsks,openChatGptObligations,recordChatGptAttemptResult,recordChatGptOriginalRequeued,recordChatGptReturnReceipt,recordChatGptToolRead,chatGptAnswerEvent,chatGptSourceServesTask,reconcileCanceledChatGptObligations,reconcileHandoffChatGptObligations,requireChatGptTaskDisposition,requireChatGptTaskResolved,resolveChatGptAnswer,resolveChatGptTask,resumeMessageableChatGptAsker,validateChatGptToolRead,withdrawCanceledChatGptAttempt,type ChatGptObligationRow} from './chatgpt-obligations';
 import { AWAITING_INSPECTION, PROMPT_ANSWER_REMINDER_MS, PROMPT_ANSWER_OVERDUE_MS, REMINDERS_SINCE_MS, STILL_WAITING_AFTER_MS, STILL_WAITING_MINUTES, updateDraining, replyCommand, reportBackNotice, strandedStep, stalledNotice, tellWorkerCanceled, cancelQueuedWithdrawnRequest, endRepeatingScheduleForInput, waitingOnLiveRequest, waitingOnDependency, sessionWillWake, type OwedRequest } from './request-liveness';
 import { KEEP_WORKING_STUCK_REASON, KEEP_WORKING_WAKE_PREFIX, OWNER_ACTOR, keepWorkingState, recordKeepWorking, stopReminderText, wakeText } from './keep-working';
 import { PROGRESS_NOTIFICATION_REFUSAL, REQUEST_PROTOCOL_POINTER } from './request-protocol';
@@ -1964,9 +1964,7 @@ export class SessionCommunicationCoordinator {
         if(obligation&&actor.inputId){
             const source=getAcceptedSessionInput(actor.inputId);
             const currentRun=nativeRunId(actor.turn);
-            const taskBound=obligation.task_kind==='direct_input'
-                ?source?.id===obligation.task_id||!!db.query('SELECT 1 FROM session_chatgpt_direct_task_inputs WHERE task_input_id=? AND source_input_id=?').get(obligation.task_id,source?.id)
-                :source?.request_id===obligation.task_id;
+            const taskBound=!!source&&chatGptSourceServesTask(source,{kind:obligation.task_kind,id:obligation.task_id});
             const answerEvent=obligation.answer_event_id?chatGptAnswerEvent(obligation.answer_event_id):null;
             if(source?.session_id===actor.session&&taskBound&&answerEvent?.request_id===requestId
                 &&answerEvent.kind==='final'&&!answerEvent.superseded_by_event_id){

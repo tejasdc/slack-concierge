@@ -117,6 +117,18 @@ export function resolveChatGptTask(sessionId:number,inputId:string,selection?:st
   return candidates[0]!;
 }
 
+/** Whether this accepted input is the exact task's own input. A request delivered from a peer
+ * is named by its origin peer and request (`cloud:<request>`), while the input it admitted
+ * carries the bare request id, so the delivery row joins the two (2026-12-11 live Mac check). */
+export function chatGptSourceServesTask(source:{id:string;session_id:number;request_id?:string|null},task:ChatGptTask):boolean {
+  if(task.kind==='direct_input')return source.id===task.id
+    ||!!db.query('SELECT 1 FROM session_chatgpt_direct_task_inputs WHERE task_input_id=? AND source_input_id=?').get(task.id,source.id);
+  if(!source.request_id)return false;
+  if(task.kind==='peer_delivery')return !!db.query(`SELECT 1 FROM session_peer_deliveries
+    WHERE request_id=? AND target_session_id=? AND peer||':'||request_id=?`).get(source.request_id,source.session_id,task.id);
+  return source.request_id===task.id;
+}
+
 export function openChatGptObligations(task:ChatGptTask):ObligationRow[] {
   return db.query(`SELECT * FROM session_chatgpt_obligations WHERE task_kind=? AND task_id=? AND ${OPEN} ORDER BY created_at_ms,obligation_id`)
     .all(task.kind,task.id) as ObligationRow[];
@@ -762,9 +774,7 @@ export function recordChatGptToolRead(input:{obligationId:string;askerSessionId:
   const source=getAcceptedSessionInput(input.sourceInputId);
   if(!source||source.session_id!==input.askerSessionId)
     throw new Error('A tool-read receipt needs this asker\'s exact accepted input and run.');
-  const taskBound=obligation.task_kind==='direct_input'
-    ?source.id===obligation.task_id||!!db.query('SELECT 1 FROM session_chatgpt_direct_task_inputs WHERE task_input_id=? AND source_input_id=?').get(obligation.task_id,source.id)
-    :source.request_id===obligation.task_id;
+  const taskBound=chatGptSourceServesTask(source,{kind:obligation.task_kind,id:obligation.task_id});
   if(!taskBound||!chatGptTaskHeldBy(input.askerSessionId,{kind:obligation.task_kind,id:obligation.task_id}))
     throw new Error('This accepted source input is not bound to the exact open task that owns the answer.');
   const payload={kind:'chatgpt-answer-tool-read',obligationId:input.obligationId,requestId:input.requestId,
@@ -800,9 +810,7 @@ export function validateChatGptToolRead(input:{receiptId:string;obligationId:str
     ||!event||event.request_id!==proof.requestId||event.kind!=='final'||event.superseded_by_event_id
     ||createHash('sha256').update(event.payload_json).digest('hex')!==proof.payloadSha256)
     throw new Error('The retained answer or its exact task has changed since it was read.');
-  const taskBound=obligation.task_kind==='direct_input'
-    ?source.id===obligation.task_id||!!db.query('SELECT 1 FROM session_chatgpt_direct_task_inputs WHERE task_input_id=? AND source_input_id=?').get(obligation.task_id,source.id)
-    :source.request_id===obligation.task_id;
+  const taskBound=chatGptSourceServesTask(source,{kind:obligation.task_kind,id:obligation.task_id});
   if(!taskBound||!chatGptTaskHeldBy(input.askerSessionId,{kind:obligation.task_kind,id:obligation.task_id}))
     throw new Error('The confirming source input is not bound to the exact open task that owns the answer.');
   return {obligationId:input.obligationId,answerEventId:input.answerEventId,requestId:proof.requestId};

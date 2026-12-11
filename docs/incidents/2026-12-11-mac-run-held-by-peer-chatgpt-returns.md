@@ -31,12 +31,22 @@ The read receipt finds the answer's final in either ledger (both are written
 once and never rewritten), and the peer `sessions get` path issues it to the
 exact asking run, with the same task, run and answer-content checks.
 
+## Live check found a second gap
+
+After the first fix installed, Mac session 473 repeated the flow for a task
+delivered from the server (request `4019c48a`). The read still returned no
+receipt: that task is named `cloud:4019c48a…`, while the run's admitted input
+carries the bare request id, and the three copies of the task check compared
+the two directly. One shared rule now decides whether an input is a task's own
+input, joining a peer-delivered task through its delivery record.
+
 ## Acceptance scenario
 
 - **Seed:** an asking run with an open task, a settled peer ChatGPT request and
   its final in the peer event ledger, its obligation awaiting return.
 - **Action:** the asking run reads the request, then confirms handling with the
-  receipt; another session and changed answer content are tried first.
+  receipt; another session and changed answer content are tried first. A second
+  asking run whose own task was delivered from a peer does the same.
 - **Expected:** the read returns a receipt; the other session and changed
   content are refused; confirmation resolves the obligation without marking the
   return as received; the original task then completes.

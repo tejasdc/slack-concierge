@@ -197,9 +197,33 @@ try{
       .get('unrelated-open-answer'),{active_request_id:followup,state:'awaiting_answer'});
     assert.equal(db.query('SELECT 1 FROM session_chatgpt_obligations WHERE obligation_id=?').get(followup),null);
   }
+  // The live Mac check on 2026-12-11: the asking run's own task came from the server, so it is
+  // named cloud:<request> while its admitted input carries the bare request id.
+  const delivered=await owner.create({clientActionId:randomUUID(),provider:'codex',purpose:'chat',firstInput:{text:'Peer-delivered task asker'}});
+  const deliveredId=Number(delivered.session.id.slice(10));
+  const deliveredRun=run(deliveredId,[askerId,nativeSessionId]);
+  const deliveredRequest='peer-delivered-parent-task';
+  db.query('UPDATE session_inputs SET request_id=? WHERE id=?').run(deliveredRequest,deliveredRun.inputId);
+  db.query(`INSERT INTO session_peer_deliveries(request_id,peer,origin_session_id,origin_input_id,origin_run_id,target_session_id,target_input_id,
+    requested_effect,created_at_ms) VALUES(?,?,?,?,?,?,?,?,?)`).run(deliveredRequest,'cloud','concierge:1','request:origin','origin-run',
+      deliveredId,deliveredRun.inputId,'work',Date.now());
+  const deliveredTask={kind:'peer_delivery' as const,id:`cloud:${deliveredRequest}`};
+  const deliveredAsk='peer-delivered-chatgpt-request',deliveredEvent='peer-delivered-chatgpt-event';
+  db.query(`INSERT INTO session_peer_requests(request_id,peer,source_session_id,source_turn_id,source_input_id,action_id,payload_json,payload_hash,
+    remote_session_id,remote_address,remote_operation_id,status,outcome,due_at_ms,created_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+    .run(deliveredAsk,'cloud',deliveredId,deliveredRun.turnId,deliveredRun.inputId,'chatgpt-delivered',JSON.stringify({provider:'chatgpt',text:'Delivered-task question',answerGuaranteeVersion:1}),
+      createHash('sha256').update(deliveredAsk).digest('hex'),'concierge:2','cloud/session:fixture-2','fixture-operation-2','settled','answered',0,Date.now());
+  db.query(`INSERT INTO session_peer_events(event_id,request_id,kind,payload_json,status,created_at_ms) VALUES(?,?,'final',?,'recorded',?)`)
+    .run(deliveredEvent,deliveredAsk,JSON.stringify({outcome:'answered',text:'ok'}),Date.now());
+  admitChatGptObligation({requestId:deliveredAsk,task:deliveredTask,askerSessionId:deliveredId,question:'Delivered-task question',targetSessionId:'cloud/concierge:2',now:Date.now()});
+  recordChatGptAttemptResult({requestId:deliveredAsk,outcome:'answered',answerEventId:deliveredEvent,now:Date.now()});
+  const deliveredRead=(communication.get({source:deliveredRun.source,request_id:deliveredAsk}) as any).tool_read_receipt;
+  assert.ok(deliveredRead?.readReceiptId,'a run whose task was delivered from a peer gets the read receipt');
+  answer('confirm-delivered-tool-read',deliveredRun.source,deliveredAsk,deliveredEvent,deliveredRead.readReceiptId);
+  assert.deepEqual(db.query('SELECT state FROM session_chatgpt_obligations WHERE obligation_id=?').get(deliveredAsk),{state:'resolved'});
   console.log(JSON.stringify({fixture:'chatgpt-tool-read-acceptance',status:'passed',toolReadHandled:true,
     providerReturnStillUnacknowledged:true,nativeReturnPreserved:true,wrongActorEventAndBytesRefused:true,
-    peerAnswerHandledInRun:true,originalTaskCompleted:true,unrelatedObligationOpen:true,queuedReturnUnchanged:true}));
+    peerAnswerHandledInRun:true,peerDeliveredTaskHandled:true,originalTaskCompleted:true,unrelatedObligationOpen:true,queuedReturnUnchanged:true}));
 }finally{
   communication.stop();
   db.close();
