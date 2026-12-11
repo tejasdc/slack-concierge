@@ -30,13 +30,13 @@ standing session. Keep earlier inputs and receipts intact.
 
 ## Acceptance scenario
 
-- **Seed** an accepted legacy notice, a pending notice that differs only after
+- **Seed:** an accepted legacy notice, a pending notice that differs only after
   the truncation boundary, and a newer Wi-Fi notice.
-- **Action** attempt to deliver while paused, then resume and force a receipt
+- **Action:** attempt to deliver while paused, then resume and force a receipt
   write failure. Clear the fault and run delivery twice.
-- **Expected** both waiting notices reach one queued input for the bound repair
+- **Expected:** both waiting notices reach one queued input for the bound repair
   session. No partial queue items or receipts survive the failed attempt. The
   original input and receipt stay intact and the second successful pass queues
   nothing.
-- **Replayable offline** yes. Run `bun run scripts/repair-notice-delivery-fixture.ts`
+- **Replayable offline:** yes. Run `bun run scripts/repair-notice-delivery-fixture.ts`
   from `bot`.
