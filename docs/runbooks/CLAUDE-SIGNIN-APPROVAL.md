@@ -62,8 +62,10 @@ available. The Mac checks for the active console, a visible Chrome window and
 a lock flag that is clear or absent from a successful session read. A visible
 window by itself cannot distinguish lock from unlock. The owner checks that
 the exact managed login still needs renewal, then records one new notice
-through the same browser worker. An unconfirmed desktop, a different failure,
-or an already open renewal keeps its usual behavior. See the [December 11
+through the same browser worker. A browser host failure keeps its cooldown
+even when the screen was locked. If the unlock retry fails, the usual retry
+rules apply. An unconfirmed desktop or an already open renewal also keeps
+its usual behavior. See the [December 11
 failure record](../incidents/2026-12-11-mac-unlock-renewal-cooldown.md).
 
 ### Reading a failed renewal's browser evidence

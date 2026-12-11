@@ -10,7 +10,7 @@ if (!process.argv.includes('--child')) {
     try {
         const home = join(state,'home');
         await mkdir(home);
-        for(const variant of ['diagnostic','unlock']){
+        for(const variant of ['diagnostic','unlock','host-outage']){
             const directory=join(state,variant);
             await mkdir(directory);
             const result = await runFixtureChild({command:process.execPath, args:[import.meta.path, '--child',variant], fixture:`renewal-${variant}`,
@@ -57,7 +57,8 @@ if (!process.argv.includes('--child')) {
             text:'Disposable renewal',requestedEffect:'work'});
     }
     try {
-        if(process.argv.includes('unlock')){
+        if(process.argv.includes('unlock')||process.argv.includes('host-outage')){
+            const hostOutage=process.argv.includes('host-outage');
             const account='unlock@example.test';
             const home=join(process.env.HOME!,'.claude-accounts','unlock');
             await mkdir(home,{recursive:true});
@@ -68,7 +69,8 @@ if (!process.argv.includes('--child')) {
                 JSON.stringify({loggedIn:signedIn,authMethod:signedIn?'claude.ai':'none',apiProvider:'firstParty',
                     configDirectory:home,...(signedIn?{email:account}:{})})
             }));process.exit(${signedIn?0:1});\n`,{mode:0o700});
-            const failure='PREAUTH_BROWSER_UNAVAILABLE: -10005 cgWindowNotFound.';
+            const failure=hostOutage?'PREAUTH_BROWSER_UNAVAILABLE: The browser access host is unavailable.'
+                :'PREAUTH_BROWSER_UNAVAILABLE: -10005 cgWindowNotFound.';
             const counts=()=> (db.query('SELECT count(*) AS count FROM repair_notices').get() as {count:number}).count;
             const fail=async (key:string,text:string)=>{
                 const request=localRenewal(key);
@@ -100,16 +102,25 @@ if (!process.argv.includes('--child')) {
                 await retryMacLockBlockedClaudeRenewal();
                 assert.equal(counts(),3,'missing observation evidence retains the cooldown');
                 await desktop('unknown',true);
+                if(hostOutage){
+                    await retryMacLockBlockedClaudeRenewal();
+                    assert.equal(counts(),3,'unlock does not prove a separate browser access host recovered');
+                    communication.stop();
+                    console.log(JSON.stringify({fixture:'renewal-host-outage',retainsHold:true}));
+                    process.exit(0);
+                }
                 await auth(true);
                 await retryMacLockBlockedClaudeRenewal();
                 assert.equal(counts(),3,'an independently restored login does not restart authorization');
                 await auth(false);
                 const other='claude-signin:other@example.test:1';
                 localRenewal(other);
+                const otherRun=run();
                 await retryMacLockBlockedClaudeRenewal();
                 assert.equal(counts(),4,'an existing renewal still owns the browser');
                 db.query("UPDATE session_external_requests SET outcome='cancelled' WHERE action_id=?").run(signInWorkerActionId(other));
                 db.query("UPDATE repair_notices SET resolved_at_ms=? WHERE key=?").run(Date.now(),other);
+                db.query("UPDATE turns SET status='done' WHERE id=?").run(otherRun.id);
                 await Promise.all([retryMacLockBlockedClaudeRenewal(),retryMacLockBlockedClaudeRenewal()]);
                 assert.equal(counts(),5,'a verified available desktop admits the exact held account once');
                 await retryMacLockBlockedClaudeRenewal();
@@ -118,6 +129,11 @@ if (!process.argv.includes('--child')) {
                 assert.match(recovered.key,/^claude-signin:unlock@example\.test:/);
                 assert.equal(signInRenewalOf({...recovered,kind:'claude_signin_expired'})?.afterUnlock,true);
                 assert.doesNotMatch(signInWorkerText('claude-code',account,true,true),/reply needs_decision|outcome needs_you/i);
+                await desktop('locked');
+                await fail(recovered.key,failure);
+                await desktop('unknown',true);
+                await retryMacLockBlockedClaudeRenewal();
+                assert.equal(counts(),5,'a failed unlock retry cannot earn another early retry');
             } finally { Object.defineProperty(process,'platform',platform); }
             console.log(JSON.stringify({fixture:'renewal-unlock',locked:true,unknown:true,providerRejection:true,alreadySignedIn:true,active:true,once:true}));
             communication.stop();

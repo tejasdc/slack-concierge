@@ -4,7 +4,7 @@ import { ensureTable, recordRepairNotice } from "./repair-notices";
 import { claudeAccountFolders } from "./account-home-resolver";
 import { CLAUDE_TOKEN_NOTICE_MS, usableClaudeToken } from "./claude-token-login";
 import { signInWorkerActionId } from "./signin-hold-view";
-import { preauthFailure, readRenewalDesktop, renewalDiagnosticInstructions } from "./signin-renewal-diagnostic";
+import { isRenewalWindowUnavailable, preauthFailure, readRenewalDesktop, renewalDiagnosticInstructions } from "./signin-renewal-diagnostic";
 import { macClaudeHomeSignIn } from "./claude-account-facts";
 import { readClaudeHomeProvenAt } from "./provider-account-selection";
 
@@ -89,7 +89,9 @@ function renewalFailureEvidence(resultJson: string | null): Pick<RenewalFailure,
     const diagnostic=result?.renewalDiagnostic;
     if (preauth === "browser-unavailable") return {kind:"preauth_browser_unavailable",confirmedLock:
       diagnostic?.kind==="mac-signin-preauth-v1"&&diagnostic.failure===preauth
-      &&diagnostic.console==="on-console"&&diagnostic.screenLocked==="locked"};
+      &&diagnostic.console==="on-console"&&diagnostic.screenLocked==="locked"
+      &&(diagnostic.browserConnection==="connected"||diagnostic.browserConnection==="unknown")
+      &&isRenewalWindowUnavailable(body)};
     if (preauth === "entrance-blocked") return {kind:"preauth_entrance_blocked",confirmedLock:false};
   } catch { /* Missing or malformed records keep the conservative cooldown. */ }
   return {kind:"other",confirmedLock:false};
@@ -282,7 +284,7 @@ export async function retryMacLockBlockedClaudeRenewal():Promise<void> {
       {key:string;kind:string}[];
     const matches=notices.filter(candidate=>signInWorkerActionId(candidate.key)===latest.actionId);
     const renewal=matches.length===1?signInRenewalOf(matches[0]!):null;
-    if(!renewal||spentUntil(renewal.provider,renewal.account)!==null)return;
+    if(!renewal||renewal.afterUnlock||spentUntil(renewal.provider,renewal.account)!==null)return;
     const prefix=signInWorkerActionId(`${PREFIX[renewal.provider]}${renewal.account}:`);
     const hold=workerHold(prefix).hold;
     if(!hold?.startsWith("mac_obstacle_")||workerHold(prefix,latest.seenAtMs).hold)return;
