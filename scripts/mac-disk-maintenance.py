@@ -351,7 +351,8 @@ def low_space(state, free):
         prior['pending'].remove(episode)
         write_state(path, prior)
     for notice in urgent_pending[:]:
-        recovered = (notice['episode'] != prior.get('urgentEpisode')
+        recovered = (notice['episode'] != prior['episode']
+                     or notice['episode'] != prior.get('urgentEpisode')
                      or notice['urgentCrossing'] != prior['urgentCrossing'])
         send_pressure(notice['episode'], free, recovered, urgent=notice)
         urgent_pending.remove(notice)

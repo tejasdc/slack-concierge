@@ -270,13 +270,17 @@ class Maintenance(unittest.TestCase):
         # also observes the next early crossing at 19 GiB, it advances the episode.
         original = json.loads(state.read_text())
         for older_read_19 in (False, True):
-            with self.subTest(older_read_19=older_read_19):
-                state.write_text(json.dumps({**original, 'low': older_read_19,
-                                             'episode': 2 if older_read_19 else 1}))
-                with patch.object(m, 'send_pressure') as send:
-                    m.low_space(self.root, 8 * m.GIB)
-                self.assertEqual([(call.args[0], call.args[2], call.kwargs['urgent']['urgentCrossing'])
-                                  for call in send.call_args_list], [(1, True, 1), (2, False, 2)])
+            for readings in ((8,), (14, 8)):
+                with self.subTest(older_read_19=older_read_19, readings=readings):
+                    state.write_text(json.dumps({**original, 'low': older_read_19,
+                                                 'episode': 2 if older_read_19 else 1}))
+                    with patch.object(m, 'send_pressure') as send:
+                        for free in readings:
+                            m.low_space(self.root, free * m.GIB)
+                    urgent_calls = [call for call in send.call_args_list if 'urgent' in call.kwargs]
+                    self.assertEqual([(call.args[0], call.args[2], call.kwargs['urgent']['urgentCrossing'],
+                                       call.kwargs['urgent']['observedFreeBytes'] // m.GIB)
+                                      for call in urgent_calls], [(1, True, 1, 10), (2, False, 2, 8)])
 
     def test_failed_rotation_keeps_all_history_and_interruption_does_not_age_again(self):
         log = self.root / 'concierge.log'
