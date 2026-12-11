@@ -31,13 +31,17 @@ except OSError as error:
  if error.errno not in (1,6,13): raise
 else: raise RuntimeError("masked image still opens")
 s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[2]); s.send(b"api"); s.close()
+if len(sys.argv) > 3:
+ # Package installs hand extracted files to other owners; every id must be mapped.
+ owned=sys.argv[3]+"/owned-by-1000"; open(owned,"w").close(); os.chown(owned,1000,1000)
+ if os.stat(owned).st_uid != 1000: raise RuntimeError("chown to another owner did not apply")
 print("denied-open; api-reached")`;
   const socket = join(root, 'api.sock');
   let reached = false;
   const server = Bun.listen({ unix: socket, socket: { data(_socket, data) { reached = data.toString() === 'api'; } } });
   try {
     // Retained mount/DAC capabilities are intentional: private code checks need them.
-    const command = agentLedgerImageCommand(['python3', '-c', probe, image, socket], [image]);
+    const command = agentLedgerImageCommand(['python3', '-c', probe, image, socket, root], [image]);
     const child = Bun.spawn(command, { stdout: 'pipe', stderr: 'pipe' });
     const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
     assert.equal(code, 0, stderr); assert.match(stdout, /denied-open; api-reached/); assert(reached);
@@ -49,8 +53,16 @@ print("denied-open; api-reached")`;
     const nestedError = await new Response(nestedChild.stderr).text();
     assert.equal(await nestedChild.exited, 0, nestedError);
   } finally { server.stop(true); }
+  // The launch step must not leave its own ignored signals (Python's SIGPIPE) on the command.
+  const ignored = async (command: string[]) => {
+    const child = Bun.spawn(command, { stdout: 'pipe', stderr: 'pipe' });
+    const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    assert.equal(code, 0, err); return out.trim();
+  };
+  const signalProbe = ['grep', '^SigIgn', '/proc/self/status'];
+  assert.equal(await ignored(agentLedgerImageCommand(signalProbe, [image])), await ignored(signalProbe));
   // A daemon starter exits after detaching its child. The child must still answer once
-  // both bubblewrap starter processes have exited; no production daemon is involved.
+  // the bubblewrap starter process has exited; no production daemon is involved.
   const daemonSocket = join(root, 'detached.sock');
   const detached = `import socket,sys
 s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1)
@@ -80,5 +92,5 @@ print(p.pid)`;
   // The caller (owner/backup analogue) remains in its original namespace.
   closeSync(openSync(image, 'r'));
   assertSourceCoverage();
-  console.log('PASS: open/unmount denied, API reachable, nested private mounts preserved, detached daemon survives starter exit, caller unchanged, launch coverage present');
+  console.log('PASS: open/unmount denied, API reachable, chown to other owners works, signal dispositions unchanged, nested private mounts preserved, detached daemon survives starter exit, caller unchanged, launch coverage present');
 } finally { rmSync(root, { recursive: true, force: true }); }
