@@ -112,7 +112,8 @@ export function chooseAccountObservation(provider:AccountIdentityProvider,localU
   // The peer contributes usage, never this machine's sign-in state. A Mac home can be
   // signed out while the same account still has a good reading on the server.
   const borrowed=():AccountUsage=>({...peer,current:local.current,signedOut:local.signedOut,
-    ...(local.signedOut?{problem:local.problem}:{})});
+    signedOutObservedAt:local.signedOutObservedAt,
+    ...(local.signedOut&&!local.signedOutObservedAt?{problem:local.problem}:{})});
   if(!local.windows.length)return borrowed();
   if(!peer.windows.length)return local;
   const localFresh=accountReadingFresh(provider,local.viaPeer?{...localUsage,problem:null}:localUsage,local,now);

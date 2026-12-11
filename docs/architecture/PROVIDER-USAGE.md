@@ -208,6 +208,12 @@ until a Concierge restart's startup check ran it. Record:
 
 ## Sign-in holds
 
+A Mac Claude sign-out carries the time of the local auth check. A borrowed
+allowance reading carries its own read time. When Concierge has later proof
+that the same home can run, it discards the obsolete sign-out before saving
+usage or asking for renewal. The borrowed allowance still applies to launch
+selection, including a full window and its reset.
+
 A runner's Claude usage reading marks an account signed out, and so starts a browser
 renewal on the Mac, only when its own home's read fails, claude-swap reports
 `relogin_required`, and that home's own login no longer holds an unexpired refresh token.
