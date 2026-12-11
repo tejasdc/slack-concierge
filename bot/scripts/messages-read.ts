@@ -25,8 +25,8 @@ import { ledgerRows } from '../src/ledger-rows';
 import { attachmentRefusal, exportAttachment, listAttachments, messageWords } from '../src/messages-attachments';
 
 const usage = 'usage: router-actions.sh messages [--with <number, address or chat name> | --chat-guid <exact conversation GUID>]'
-  + ' [--days <n, default 7> | --all | --from YYYY-MM-DD --before YYYY-MM-DD] [--q <words>] [--limit <n, default 50, max 500>]'
-  + ' | --attachment <attachment id from a read> --to <folder>. Dates are UTC; before is exclusive. Searches read only what this Mac retains.';
+  + ' [--days <n> | --all | --from YYYY-MM-DD --before YYYY-MM-DD] [--q <words>] [--limit <n, default 50, max 500>]'
+  + ' | --attachment <attachment id from a read> --to <folder>. Without dates, word searches cover all local history and other reads cover seven days. Dates are UTC; before is exclusive.';
 
 function option(args: string[], name: string): string | undefined {
   const at = args.indexOf(name);
@@ -62,7 +62,8 @@ const selectedChatGuid = option(args, '--chat-guid')?.trim() || null;
 const from = option(args, '--from');
 const before = option(args, '--before');
 const historical = args.includes('--from') || args.includes('--before');
-const all = args.includes('--all');
+const explicitAll = args.includes('--all');
+const all = explicitAll || (query !== null && !historical && !args.includes('--days'));
 function dateStart(value: string | undefined): number | null {
   if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
   const time = Date.parse(`${value}T00:00:00Z`);
@@ -70,8 +71,8 @@ function dateStart(value: string | undefined): number | null {
 }
 const fromTime = dateStart(from);
 const beforeTime = dateStart(before);
-if ((historical && (fromTime === null || beforeTime === null || beforeTime <= fromTime || all))
-    || ((historical || all) && args.includes('--days'))
+if ((historical && (fromTime === null || beforeTime === null || beforeTime <= fromTime || explicitAll))
+    || ((historical || explicitAll) && args.includes('--days'))
     || (args.includes('--chat-guid') && (!selectedChatGuid || withWhom))) {
   console.error(agentJson({ error: 'INVALID_HISTORICAL_MESSAGES_WINDOW', usage }));
   process.exit(2);

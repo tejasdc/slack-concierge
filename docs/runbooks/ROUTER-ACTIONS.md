@@ -522,12 +522,13 @@ reports through the installed service-notice script, run as root with
 ## Reading his texts (Mac)
 
 `router-actions.sh messages` answers JSON with his local texts, received and sent,
-newest first. Select `--all` to search the Mac's whole retained history, `--days <n>` to
+newest first. Select `--all` to read the Mac's whole retained history, `--days <n>` to
 look back from now, or `--from YYYY-MM-DD --before YYYY-MM-DD` for a date window.
 Both dates use UTC, with `from` inclusive and `before` exclusive. Omit the date
-options for the usual seven days. Any date option works across all chats or with
+options for the usual seven days, or use `--q <words>` to search visible text across
+the whole retained history by default. Any date option works across all chats or with
 `--with <number, address or chat name>` or `--chat-guid <exact conversation GUID>`.
-Use `--q <words>` to filter visible text. The default is 50 shown messages and the
+The default is 50 shown messages and the
 maximum is 500. `window.truncated` and `olderThanThisNotRead` identify a read that
 stopped at the result limit. Narrow the date window or conversation to continue.
 
