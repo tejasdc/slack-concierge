@@ -607,18 +607,19 @@ linked, while an earlier attempt's completion closed the only tracked task.
 
 ### Work briefs for spoken captures
 
-Work briefs for spoken captures carry the router's transcript review. A rewritten
-brief from Pebble, Monologue, Alexa, Voice Memos or a thnkr.ing capture with a
-recording requires
+Rewritten work briefs for human Inbox messages carry the router's transcript
+review, including dictated replies whose accepted input has no recording marker.
+The same contract applies to marked agent test captures. Send
 `--transcript-corrections '[{"heard":"quotes","corrected":"codes","confidence":"likely"}]'`
 or an explicit `[]` after review if no terms changed or are doubtful. Confidence is
 `confirmed`, `likely` or `uncertain`. An uncertain term can have a null replacement.
-Each heard phrase must occur in the exact retained message, including when that
-message was routed into a secondary topic. The owner retains the review with the
+Each heard phrase must occur in the exact retained source. The owner follows a
+reply in the active thread or an agent's retained delegation back to the human
+message, including when it was routed into a secondary topic. The owner retains the review with the
 request and puts the phrases next to the brief in the receiver's prompt. It preserves
 the input's authorship and the existing answer destination. Verbatim forwarding needs
 no review declaration. A router may still annotate a doubtful term on such a forward
-or on another human Inbox message when the producer did not identify it as speech.
+when the exact Inbox source is available.
 
 An agent can use `sessions post --thread <message-id> --keep-working` to put a
 quiet update in the Conversation under its own name. An agent who needs Tejas to

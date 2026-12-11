@@ -85,7 +85,7 @@ if(process.argv.includes('--owner')){
     // Make the participant eligible using the canonical routed-work operation, then submit
     // the same incoming path the old Lab adapter used. The result must actually owe a reply.
     await communication.ask({source:boxRun.source,action_id:'participant-work',address:author.session.address,
-     summary:'Synthetic Lab participant',text:'Answer the synthetic Lab discussion',requestedEffect:'work',thread:boxRun.source.input_id});
+     summary:'Synthetic Lab participant',text:'Answer the synthetic Lab discussion',transcriptCorrections:[],requestedEffect:'work',thread:boxRun.source.input_id});
     const samples=[];
     for(const marked of [true,false]){
      const before=counts();

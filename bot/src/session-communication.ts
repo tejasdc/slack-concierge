@@ -1,5 +1,6 @@
 import {readHeldMessageSnapshot} from './held-message-resolution-capability';
 import {readTranscriptCorrections, TRANSCRIPT_REVIEW_REQUIRED, withTranscriptCorrections} from './transcript-corrections';
+import {retainedMaterialText} from './session-routed-material';
 import {isWebChat} from './web-chat';
 import {HELD_RESOLUTION_SCOPE,heldMessageBinding,heldResolutionIsCurrent,heldResolutionProgress} from './held-message-resolution';
 import {adoptContentSource,assertCommunicationContent,assertInputContent,contentReaderHeaders,outsideContentReader,withContentSource} from './lab-content-disclosure';
@@ -34,6 +35,27 @@ function bankedWorkThread(thread:unknown):string {
     const root=inboxRequestThread(inbox,thread);
     if(!root)throw new Error('That message is not in the Inbox. Nothing was sent.');
     return root;
+}
+/** Resolve the words this dispatch answers, independently of where the answer will be filed. */
+function inboxTranscriptSource(inbox:number,root:string,messageId:string|undefined,current:AcceptedSessionInput|null):AcceptedSessionInput|null {
+    const original=(input:AcceptedSessionInput|null):AcceptedSessionInput|null=>{
+        if(!input)return null;
+        if(humanAuthored(input)||(input.origin==='agent'&&JSON.parse(input.payload_json).capture?.source?.metadata?.agentSource))
+            return input;
+        const human=sessionInputProvenance(input)?.originatingHuman;
+        if(!human)return null;
+        const source=getAcceptedSessionInput(human.inputId);
+        return source&&human.sessionId===`concierge:${source.session_id}`&&humanAuthored(source)?source:null;
+    };
+    if(current&&(current.id===messageId||inboxThreadRoot(inbox,current.id)===root)){
+        const source=original(current);
+        if(source)return source;
+    }
+    const resolve=(id:string)=> {
+        const route=id.startsWith('topic-change:')?routedMessageFor(id):null;
+        return original(getAcceptedSessionInput(route?.destinationMessageId===id?route.sourceMessageId:id));
+    };
+    return (messageId?resolve(messageId):null)??(messageId!==root?resolve(root):null);
 }
 import { INBOX_LINEAGE_SQL } from './inbox-lineage-sql';
 import { holdsRequesterPlace } from './requester-place';
@@ -2578,22 +2600,13 @@ export class SessionCommunicationCoordinator {
         const currentInput=actor.inputId?getAcceptedSessionInput(actor.inputId):null;
         const threadSourceMessageId=routedFrom?.messageId??(threadRoot&&currentInput?.origin==='human'
             &&inboxThreadRoot(actor.session,currentInput.id)===threadRoot?currentInput.id:input.thread?.trim());
-        const transcriptMessageId=routedFrom?.messageId??input.thread?.trim();
-        const transcriptRoute=transcriptMessageId?.startsWith('topic-change:')?routedMessageFor(transcriptMessageId):null;
-        const transcriptSourceId=transcriptRoute&&transcriptRoute.destinationMessageId===transcriptMessageId
-            ?transcriptRoute.sourceMessageId:transcriptMessageId;
-        const transcriptSource=transcriptSourceId?getAcceptedSessionInput(transcriptSourceId):null;
-        const transcript=transcriptSource?JSON.parse(transcriptSource.payload_json):null;
-        const captureSource=transcript?.capture?.source;
-        const voiceCapture=['pebble','monologue','alexa','voice-memo'].includes(captureSource?.kind)
-            ||(captureSource?.kind==='thinkering'&&Array.isArray(captureSource.metadata?.recordings)&&captureSource.metadata.recordings.length>0);
-        const transcriptWork=!!threadRoot&&input.requestedEffect==='work'&&!input.saved&&!bankedForThread
-            &&!!transcriptSource&&(transcriptSource.origin==='human'||(voiceCapture&&!!captureSource?.metadata?.agentSource));
-        const sourceWords=typeof transcript?.text==='string'?transcript.text:'';
+        const transcriptWork=!!threadRoot&&input.requestedEffect==='work'&&!input.saved&&!bankedForThread;
+        const transcriptSource=transcriptWork?inboxTranscriptSource(actor.session,threadRoot!,threadSourceMessageId,routedFrom?null:currentInput):null;
+        const sourceWords=transcriptSource?retainedMaterialText(db,transcriptSource):null;
         const corrections=input.transcriptCorrections===undefined?undefined:
-            readTranscriptCorrections(input.transcriptCorrections,transcriptWork?sourceWords:null);
-        const transcriptReview=corrections===undefined?undefined:{sourceInputId:transcriptSource!.id,corrections};
-        const needsTranscriptReview=transcriptWork&&voiceCapture&&!routedFrom&&input.text!==sourceWords&&!transcriptReview;
+            readTranscriptCorrections(input.transcriptCorrections,sourceWords);
+        const transcriptReview=corrections&&transcriptSource?{sourceInputId:transcriptSource.id,corrections}:undefined;
+        const needsTranscriptReview=sourceWords!==null&&!routedFrom&&input.text!==sourceWords&&!transcriptReview;
         const requestWords=transcriptReview?withTranscriptCorrections(input.text,transcriptReview):input.text;
         if(input.return_to_requester!==undefined&&input.return_to_requester!==true)
             throw new Error('Requester returns must be explicitly enabled.');

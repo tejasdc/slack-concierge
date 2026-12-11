@@ -20,8 +20,8 @@ transcript review and no structured place for its corrections or doubts.
 
 ## Fix
 
-Concierge requires a review declaration when dispatching a rewritten brief from a known
-voice capture. It binds the entries to the retained speech, saves them with the request and
+Concierge requires a review declaration when dispatching a rewritten brief for a human
+Inbox message. It follows agent relays back to the originating words, saves the review with the request and
 displays them beside the brief the recipient receives. The router supplies its assessment.
 
 ## Acceptance scenario

@@ -52,7 +52,7 @@ try {
   // A worker (not the Inbox) with a live run of its own, as the designing agent was.
   const worker=await owner.create({clientActionId:randomUUID(),provider:'codex',purpose:'chat'});
   const assigned=await communication.ask({source:router.source,action_id:'assign',address:worker.session.address,thread:rootId,
-    summary:'Work for the thread',text:'Do the work.',requestedEffect:'work'});
+    summary:'Work for the thread',text:'Do the work.',transcriptCorrections:[],requestedEffect:'work'});
   await communication.idle();
   const workerRun=run();assert.equal(workerRun.sessionId,Number(worker.session.id.slice(10)));
 

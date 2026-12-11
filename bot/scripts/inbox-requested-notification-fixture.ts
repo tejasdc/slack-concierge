@@ -47,7 +47,7 @@ try{
  assert.equal(db.query('SELECT 1 FROM inbox_thread_notifications WHERE input_id=?').get(agent),null);
  const target=await owner.create({clientActionId:randomUUID(),provider:'codex',purpose:'chat'});
  const brief={source:router.source,action_id:'dispatch',address:target.session.address,thread:root,summary:'Answer the question',text:'Explain why Gmail codes do not appear above the keyboard.',requestedEffect:'work' as const};
- await assert.rejects(communication.ask(brief),/Review the voice transcript/);
+ await assert.rejects(communication.ask(brief),/Review the original Inbox words/);
  await assert.rejects(communication.ask({...brief,transcriptCorrections:[{heard:'keys',corrected:'codes',confidence:'likely'}]}),/must appear verbatim/);
  const corrections=[{heard:'quotes',corrected:'codes',confidence:'likely'}];
  const request=await communication.ask({...brief,transcriptCorrections:corrections});
@@ -80,7 +80,7 @@ try{
  finishRouting(root);
  const followup=capture('Notify me once recovery is explained.');place(followup);
  // A second exact question in the same run is a new arm, not a duplicate of its first answer.
- const second=await communication.ask({source:router.source,action_id:'dispatch-second',address:target.session.address,thread:followup,summary:'Explain recovery',text:'Explain recovery.',requestedEffect:'work'});await communication.idle();
+ const second=await communication.ask({source:router.source,action_id:'dispatch-second',address:target.session.address,thread:followup,summary:'Explain recovery',text:'Explain recovery.',transcriptCorrections:[],requestedEffect:'work'});await communication.idle();
  const secondPrompt={source:worker.source,action_id:'explicit-answer',request_id:second.request_id,text:'The retained input will recover through its existing request.',final:false,answers_question:true};
  assert.throws(()=>communication.reply({...secondPrompt,notify:true}),/Partial replies never ring/);
  const refusal=communication.inspect(second.request_id).replyRefusals.at(-1);
@@ -109,7 +109,7 @@ try{
  assert.equal(rings().length,2,'An obsolete notified prompt refiling stays silent even after final settlement');
  const unrelated=capture('Notify me about the other answer.');place(unrelated);
  const quiet=capture('Notify me when the send is confirmed.');place(quiet);
- const quietRequest=await communication.ask({source:router.source,action_id:'dispatch-quiet',address:target.session.address,thread:quiet,summary:'Check the send',text:'Check the send.',requestedEffect:'work'});await communication.idle();
+ const quietRequest=await communication.ask({source:router.source,action_id:'dispatch-quiet',address:target.session.address,thread:quiet,summary:'Check the send',text:'Check the send.',transcriptCorrections:[],requestedEffect:'work'});await communication.idle();
  finishRouting(quiet);
  communication.reply({source:worker.source,action_id:'quiet-close',request_id:quietRequest.request_id,text:'The send was accepted.',final:true,workDisposition:'completed',summary:'Send accepted',all_done:true,checked:'Disposable send receipt.',quiet_because:'The send went exactly as requested.'});await communication.idle();
  assert.equal(rings().length,3);
@@ -133,11 +133,22 @@ try{
  recordTurnOutcome({eventId:'outcome:quiet',sessionId:inboxId,turnId:router.actor.turnId,inputId:quietOutcome,outcome:'done',text:null,quiet:'The send went as requested.'});
  assert.equal(rings().length,6);assert.equal(rings()[5].notificationInputId,quietOutcome);
  assert.equal(rings()[5].question,'The receipt is retained.','Quiet router outcome delivers his explicit request');
- const noticeRoot=capture("Check the direct notices.");
+ const noticeRoot=capture("Check the direct notices for Gmail quotes.");
  const noticeTopic=topicsCommand(router.actor,{verb:"create",action_id:"notice-topic",title:"Direct notices",roots:[noticeRoot],area_ids:[area.id]}).topic.topicId;
  const parentTarget=await owner.create({clientActionId:randomUUID(),provider:"codex",purpose:"chat"});
  const parent=await communication.ask({source:router.source,action_id:"dispatch-notice-work",address:parentTarget.session.address,routeMessageId:noticeRoot,summary:"Check direct notices",requestedEffect:"work"});
  await communication.idle();const parentRun=run();
+ // Simulate the Gmail incident: the input has no audio marker and arrives back at the
+ // Inbox through a working agent. Its original words are established by the retained route.
+ const relay=await communication.ask({source:parentRun.source,action_id:'relay-quoted-words',address:inbox.session.address,
+   summary:'Relay a brief',text:'Send Gmail quotes to the appropriate agent.',requestedEffect:'work'});
+ const relayId=relay.target_input_id!;
+ topicsCommand(router.actor,{verb:'create',action_id:'relay-topic',title:'Relayed dictated words',roots:[relayId],area_ids:[area.id]});
+ const relayedBrief={...brief,action_id:'dispatch-relayed-words',thread:relayId};
+ await assert.rejects(communication.ask(relayedBrief),/Review the original Inbox words/);
+ const relayed=await communication.ask({...relayedBrief,transcriptCorrections:corrections});
+ const deliveredRelay=JSON.parse(getAcceptedSessionInput(relayed.target_input_id!)!.payload_json);
+ assert.deepEqual(deliveredRelay.transcriptReview,{sourceInputId:noticeRoot,corrections});
  const childTarget=await owner.create({clientActionId:randomUUID(),provider:"codex",purpose:"chat"});
  const child=await communication.ask({source:parentRun.source,action_id:"delegate-notice-work",address:childTarget.session.address,summary:"Check a delegated notice",text:"Post and notify in the marked test thread.",requestedEffect:"work"});
  await communication.idle();const childRun=run();
@@ -166,7 +177,7 @@ try{
    const key=label.toLowerCase().replaceAll(' ','-');
    topicsCommand(router.actor,{verb:'create',action_id:`topic-${key}`,title:label,roots:[root],area_ids:[area.id]});
    const dispatch=await communication.ask({source:router.source,action_id:`dispatch-${key}`,address:target.session.address,
-     thread:root,summary:'Answer this question',text:'Answer this question.',requestedEffect:effect});
+     thread:root,summary:'Answer this question',text:'Answer this question.',transcriptCorrections:[],requestedEffect:effect});
    await communication.idle();
    finishRouting(root);
    return {root,request_id:dispatch.request_id,source:worker.source,action_id:`reply-${key}`,final:true,summary:'Here is the answer'};
@@ -207,7 +218,7 @@ try{
  const joint=topicsCommand(router.actor,{verb:'request.add',topic_id:topic,action_id:'joint-checks',
    title:'Three checks',brief:'Finish the three checks and deliver one outcome.',sources:[multiple,repeated]}).request;
  const gather=(action_id:string)=>communication.ask({source:router.source,action_id,address:target.session.address,
-   thread:multiple,summary:'Check the result',text:'Check one part of the retained request.',requestedEffect:'work'});
+   thread:multiple,summary:'Check the result',text:'Check one part of the retained request.',transcriptCorrections:[],requestedEffect:'work'});
  const firstCheck=await gather('dispatch-first-check');await communication.idle();
  const linkCheck=(id:string)=>topicsCommand(router.actor,{verb:'request.link',request_id:joint.requestId,
    action_id:`link:${id}`,dispatch:id});
@@ -255,7 +266,7 @@ try{
    title:'Recover the report',brief:'Recover the report from an available copy.',sources:[recoverable]}).request;
  const recoveryDispatch=async(action_id:string)=>{
    const dispatch=await communication.ask({source:router.source,action_id,address:target.session.address,thread:recoverable,
-     summary:'Recover the report',text:'Recover the report from the retained copy.',requestedEffect:'work'});
+     summary:'Recover the report',text:'Recover the report from the retained copy.',transcriptCorrections:[],requestedEffect:'work'});
    await communication.idle();
    topicsCommand(router.actor,{verb:'request.link',request_id:recoveryRequest.requestId,action_id:`link:${action_id}`,dispatch:dispatch.request_id});
    return dispatch.request_id;
@@ -284,7 +295,7 @@ try{
    action_id:`link:${key}`,dispatch});
  const askAbout=async(key:string,root:string)=>{
    const dispatch=await communication.ask({source:router.source,address:target.session.address,action_id:`ask-${key.toLowerCase().replaceAll(' ','-')}`,
-     thread:root,text:'Complete this exact retained obligation.',summary:key,requestedEffect:'work'});
+     thread:root,text:'Complete this exact retained obligation.',summary:key,transcriptCorrections:[],requestedEffect:'work'});
    await communication.idle();
    return dispatch.request_id as string;
  };
@@ -493,6 +504,17 @@ try{
      assert.equal((display?.author as {inputId?:string}|undefined)?.inputId,worker.source.input_id);
    }
  }
+ const earlierRoot=capture('An earlier typed message.');place(earlierRoot);
+ recordSessionEvent({eventId:'active-dictation-fixture',sessionId:inboxId,inputId:router.source.input_id,
+   kind:'inbox_capture',payload:{}});
+ recordSessionEvent({eventId:'active-dictation-link',sessionId:inboxId,inputId:router.source.input_id,
+   kind:'thread_link',payload:{root:earlierRoot,thread:earlierRoot,attached:true}});
+ const followupCorrections=[{heard:'Disposable',corrected:'Disposable',confidence:'uncertain'}];
+ const rootedBrief={...brief,action_id:'dispatch-under-earlier-root',thread:earlierRoot,
+   transcriptCorrections:followupCorrections};
+ const rootedDispatch=await communication.ask(rootedBrief);
+ const deliveredFollowup=JSON.parse(getAcceptedSessionInput(rootedDispatch.target_input_id!)!.payload_json);
+ assert.deepEqual(deliveredFollowup.transcriptReview,{sourceInputId:router.source.input_id,corrections:followupCorrections});
  assert.deepEqual(errors,[]);
  const results=rings();
  const receipt=(ring:any)=>({eventId:ring.eventId,postId:ring.postId,createdAtUtc:ring.createdAtUtc,
