@@ -65,11 +65,16 @@ export async function acquireClaudeTranscriptLock(sessionUUID:string|null,option
 /** True only for a server home whose projects path is the shared retired-transcript source. */
 export async function usesServerClaudeTranscriptArchive(configDir:string):Promise<boolean>{
   if(process.platform!=='linux')return false;
-  try{
-    const {realpath,stat}=await import('node:fs/promises');
-    const [projects,archive]=await Promise.all([realpath(`${configDir}/projects`),stat('/root/transcript-archive/claude-projects')]);
-    return projects==='/root/.claude/projects'&&archive.isDirectory();
-  }catch(error){
+  const {realpath,stat}=await import('node:fs/promises');
+  let projects:string;
+  try{projects=await realpath(`${configDir}/projects`);}
+  catch(error){
+    if((error as NodeJS.ErrnoException).code==='ENOENT')return false;
+    throw error;
+  }
+  if(projects!=='/root/.claude/projects')return false;
+  try{return (await stat('/root/transcript-archive/claude-projects')).isDirectory();}
+  catch(error){
     if((error as NodeJS.ErrnoException).code==='ENOENT')return false;
     throw error;
   }

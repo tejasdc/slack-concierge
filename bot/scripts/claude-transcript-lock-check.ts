@@ -3,7 +3,7 @@ import {mkdtemp,chmod,mkdir,rm,symlink,lstat,writeFile,readFile} from 'node:fs/p
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {spawnSync} from 'node:child_process';
-import {acquireClaudeTranscriptLock,claudeTranscriptLockTarget} from '../src/claude-transcript-lock';
+import {acquireClaudeTranscriptLock,claudeTranscriptLockTarget,usesServerClaudeTranscriptArchive} from '../src/claude-transcript-lock';
 
 const root=await mkdtemp(join(tmpdir(),'claude-transcript-flock-'));
 await chmod(root,0o700);
@@ -16,6 +16,9 @@ try{
   assert.deepEqual(claudeTranscriptLockTarget(['--continue'],null),{kind:'unscoped'},'--continue has no canonical UUID and must use the legacy fence');
   assert.deepEqual(claudeTranscriptLockTarget(['--resume','legacy-id'],null),{kind:'unscoped'},'legacy --resume must not guess an archive UUID');
   assert.equal(claudeTranscriptLockTarget(['--print','prompt'],null),null,'fresh noninteractive print needs no transcript lock');
+  const privateHome=join(root,'private-home');
+  await mkdir(join(privateHome,'projects'),{recursive:true,mode:0o700});
+  assert.equal(await usesServerClaudeTranscriptArchive(privateHome),false,'private projects must be ruled out before probing the root-only server archive');
   const held=await acquireClaudeTranscriptLock(a,{directory:createdDirectory});
   assert.ok(held);
   const directoryStat=await lstat(createdDirectory);
