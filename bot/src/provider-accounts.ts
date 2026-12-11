@@ -304,6 +304,9 @@ function installedAccounts(provider: ProviderKey): { id: string; path: string }[
       // counting only the file hid every Mac Claude home, so the Mac never chose between accounts
       // and a newly signed-in one never appeared in Accounts (2026-10-08).
       .filter(entry => entry.id.length > 0 && (existsSync(entry.path)
+        // A named Mac home still belongs to Concierge after its Keychain item is gone.
+        // Keep it eligible for browser renewal and keep Terminal outside the managed pool.
+        || (provider === "claude-code" && process.platform === "darwin" && !!profileAccountEmail(provider, entry.id))
         || (provider === "claude-code" && (!!usableClaudeToken(join(root, entry.id)) || claudeKeychainMayHoldLogin(join(root, entry.id))))))
       // A Claude credential names no account, so a home we cannot put an address to is not
       // offered: switching to an unnamed credential is how he was nearly moved onto the wrong

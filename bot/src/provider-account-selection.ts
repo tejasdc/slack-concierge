@@ -27,7 +27,11 @@ if (process.env.CONCIERGE_READ_WORKER !== "1") db.exec(`CREATE TABLE IF NOT EXIS
   proven_at_ms INTEGER NOT NULL
 )`);
 export function claudeHomeProven(home:string):boolean {
-  return !!db.query('SELECT 1 FROM claude_home_proof WHERE home=?').get(home);
+  return readClaudeHomeProvenAt(home)!==null;
+}
+export function readClaudeHomeProvenAt(home:string):number|null {
+  const row=db.query('SELECT proven_at_ms FROM claude_home_proof WHERE home=?').get(home) as {proven_at_ms:number}|null;
+  return row?.proven_at_ms??null;
 }
 export function recordClaudeHomeProof(home:string,proven:boolean):void {
   if(proven)db.query('INSERT INTO claude_home_proof(home,proven_at_ms) VALUES(?,?) ON CONFLICT(home) DO UPDATE SET proven_at_ms=excluded.proven_at_ms').run(home,Date.now());

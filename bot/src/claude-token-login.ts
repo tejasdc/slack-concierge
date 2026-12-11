@@ -13,7 +13,7 @@
  * `claude` launcher use it.
  */
 import { createHash } from "node:crypto";
-import { linkSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { linkSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 export const CLAUDE_TOKEN_FILE = ".oauth-token.json";
@@ -118,6 +118,21 @@ export function claudeStatusAccount(status: unknown, home: string): string | nul
   if (answer?.loggedIn !== true) return null;
   if (answer.authMethod === "oauth_token") return usableClaudeToken(home) ? claudeHomeRecordedAccount(home) : null;
   return typeof answer.email === "string" && answer.email ? answer.email : null;
+}
+
+export type ClaudeHomeSignIn = 'signed-in' | 'signed-out' | 'unverified';
+
+/** Classify the CLI launched with this exact home. An unanswered probe cannot revoke a login. */
+export function claudeHomeSignInStatus(output:string,code:number|null,home:string,account:string):ClaudeHomeSignIn {
+  try {
+    const status=JSON.parse(output);
+    if(typeof status?.configDirectory!=='string'||realpathSync(status.configDirectory)!==realpathSync(home))return 'unverified';
+    if(code===1&&status?.loggedIn===false&&status?.authMethod==='none'&&status?.apiProvider==='firstParty')
+      return 'signed-out';
+    if(code!==0||!['claude.ai','oauth_token'].includes(status?.authMethod)||status.apiProvider!=='firstParty'
+      ||claudeStatusAccount(status,home)!==account)return 'unverified';
+    return 'signed-in';
+  } catch { return 'unverified'; }
 }
 
 /**

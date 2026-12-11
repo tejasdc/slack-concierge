@@ -32,7 +32,9 @@ const unansweredSaid = new Set<string>();
  */
 export function claudeKeychainLogin(home: string): "present" | "absent" | "unanswered" {
   if (process.platform !== "darwin") return "absent";
-  const found = spawnSync(SECURITY, ["find-generic-password", "-s", claudeKeychainService(home)], { stdio: "ignore", timeout: 5_000 });
+  const service=claudeHomeKeychainService(home);
+  const found=keychainProbeForTesting?{status:keychainProbeForTesting(service),signal:null,error:undefined}
+    :spawnSync(SECURITY, ["find-generic-password", "-s", service], { stdio: "ignore", timeout: 5_000 });
   if (found.status === 0) { unansweredSaid.delete(home); return "present"; }
   if (found.status === ITEM_NOT_FOUND) return "absent";
   if (!unansweredSaid.has(home)) {

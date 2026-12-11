@@ -35,12 +35,13 @@
  * facts are refreshed every thirty minutes, not with every three-minute bar reading.
  */
 
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { log } from "./log";
 import { CLAUDE_EXECUTABLE, accountHome, credentialPath, currentAccount, listProfiles } from "./provider-accounts";
-import { claudeKeychainOauth } from "./claude-keychain";
+import { claudeKeychainLogin, claudeKeychainOauth } from "./claude-keychain";
+import { applyClaudeHomeSignIn, claudeHomeSignInStatus, type ClaudeHomeSignIn } from "./claude-token-login";
 
 export type UsageCreditsFacts = Readonly<{
   line: string;
@@ -222,20 +223,22 @@ export async function macClaudeSignIn(account: string): Promise<"signed-in" | "s
   if (process.platform !== "darwin") return "unverified";
   const home = macClaudeHome(account);
   if (!home) return "signed-out";
+  return macClaudeHomeSignIn(home, account);
+}
+
+export async function macClaudeHomeSignIn(home:string,account:string):Promise<ClaudeHomeSignIn> {
   try {
+    const env=claudeHomeEnvironment(home);
+    applyClaudeHomeSignIn(env,home);
     const child = Bun.spawn([CLAUDE_EXECUTABLE, "auth", "status"], {
-      env: claudeHomeEnvironment(home), stdin: "ignore", stdout: "pipe", stderr: "ignore",
+      env, stdin: "ignore", stdout: "pipe", stderr: "ignore",
     });
     const deadline = setTimeout(() => child.kill(), 15_000);
     try {
       const [code, output] = await Promise.all([child.exited, new Response(child.stdout).text()]);
-      const status = JSON.parse(output);
-      if (status?.loggedIn === false) return "signed-out";
-      if (code !== 0) return "unverified";
-      if (status?.loggedIn !== true || status?.authMethod !== "claude.ai" || status?.apiProvider !== "firstParty"
-        || status?.email !== account || typeof status?.configDirectory !== "string"
-        || realpathSync(status.configDirectory) !== realpathSync(home)) return "unverified";
-      return "signed-in";
+      const signIn=claudeHomeSignInStatus(output,code,home,account);
+      if(signIn==='signed-out'&&claudeKeychainLogin(home)==='unanswered')return 'unverified';
+      return signIn;
     } finally { clearTimeout(deadline); }
   } catch { return "unverified"; }
 }

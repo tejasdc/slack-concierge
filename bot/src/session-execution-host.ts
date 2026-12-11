@@ -39,7 +39,7 @@ import {isProcessIdentityAlive} from './runtime-identity';
 import {ProviderCapabilityUnavailableError} from './provider-policy';
 import {OwnerDrainBeforeProviderAdmissionError,ProviderDispatchError} from './provider-failures';
 import {providerRetryDelayMs} from './provider-failures';
-import {chooseClaudeDispatch} from './provider-account-dispatch';
+import {chooseClaudeLaunch} from './provider-account-dispatch';
 import {maybeStartStandingRoleFailover} from './standing-role-provider-failover';
 import {isAstraModel,CHATGPT_THINKING_LEVELS,HIS_CHATGPT_PREFIX,PROVIDER_ALIASES, providerDisplayName } from './aliases';
 import {recordRepairNotice} from './repair-notices';
@@ -379,7 +379,7 @@ export class SessionExecutionHost {
       requeueProvenUnacknowledgedCodex:(session,operation,input)=>this.requeueProvenUnacknowledgedCodex(session,operation,input),
       proveRejectedChatGptAttachment:(session,operation)=>this.proveRejectedChatGptAttachment(session,operation),
       auth:{ephemera:()=>this.authEphemera(),refreshEphemera:()=>this.refreshAuthEphemera(),status:(fresh?:boolean)=>this.providerAuthStatus(fresh===true),start:(provider,profileId,longLivedAccount)=>this.startProviderAuthRefresh(provider,profileId,longLivedAccount),complete:(provider,code)=>this.completeProviderAuthRefresh(provider,code),
-        chooseClaudeLaunch:model=>chooseClaudeDispatch(null,0,undefined,model),
+        chooseClaudeLaunch,
         saveProfile:(provider,label)=>this.saveProviderAuthProfile(provider,label),switchProfile:(provider,profileId)=>this.switchProviderAuthProfile(provider,profileId),
         useResetCredit:(provider,account)=>this.useProviderResetCredit(provider,account),
         retryHeldUsage:()=>this.retryHeldUsage()},
