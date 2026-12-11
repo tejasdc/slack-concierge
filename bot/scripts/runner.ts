@@ -35,6 +35,8 @@ import {rewriteRelayedCodexRequest,writeRunnerConnection,type RunnerMachine} fro
 import {runnerAccountHome,runnerAccountHomes,runnerTranscriptHomes,runnerClaudeAccountEmail,findRunnerProviderSessionHome,runnerCodexRepairActive,serveRunnerAccountCall} from '../src/runner-provider-accounts';
 import {serveProviderHistoryCall} from '../src/runner-provider-history';
 import {runnerTurnEnvironment} from '../src/runner-turn-environment';
+import {restoreArchivedClaudeTranscript} from '../src/claude-archive-resume';
+import {claudeConfigDir} from '../src/claude-transcript-watch';
 import {serveRunnerProviderForkCall} from '../src/runner-provider-fork';
 import {serveProjectCall} from '../src/runner-projects';
 import {serveRunnerProviderCall} from '../src/runner-providers';
@@ -335,6 +337,11 @@ class Turn {
           throw new HostNotStartedError('The selected Claude account does not match this runner’s effective login. No request was sent.');
       }
       const args=manifest.args.map((arg:string)=>resolveRunnerArg(String(arg),this.executionId));
+      const resume = args.indexOf('--resume');
+      if (this.environment.CONCIERGE_PROVIDER_ID === 'claude-code' && resume >= 0 && args[resume + 1]) {
+        try { await restoreArchivedClaudeTranscript(claudeConfigDir(this.environment), args[resume + 1], manifest.cwd); }
+        catch { throw new HostNotStartedError('Concierge could not restore this Claude Code conversation from the server archive.'); }
+      }
       hostLaunchAttempted=true;
       await startHost({stateDir:stateDir!,executionId:this.executionId,routerBotDir:botDir,
         hiddenPaths:(process.env.CONCIERGE_RUNNER_HIDE_PATHS??'').split(':').filter(Boolean),

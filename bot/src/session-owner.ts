@@ -18,6 +18,7 @@ import {askAsideOnce} from './session-asides';
 import {resolveRunnerProjectLocation} from './runner-project-location';
 import {serveProjectCall} from './runner-projects';
 import {restoreRunnerProviderTranscript} from './runner-provider-history-client';
+import {archivedClaudeTranscript} from './claude-archive-resume';
 import {sessionTouch} from './prepared-session-cards';
 import {randomUUID,createHash} from 'node:crypto';
 import {peerLabRequest} from './commons-board-service';
@@ -5145,7 +5146,7 @@ ${input.text}`;
     if(runner){
       location=await resolveRunnerProjectLocation(runner,{project:cwd,cwd});
       const found=await runnerMachineCall<{account:string|null;resolution:'unique'|'shared'|'missing'|'ambiguous'}>(runner,'accounts.transcript',
-        {provider,account:null,nativeId});
+        {provider,account:null,nativeId,...(provider==='claude-code'?{includeLocalArchive:true}:{})});
       if(found.resolution==='ambiguous')throw new SessionOwnerError('This provider conversation has more than one account copy on its runner.',409,'NATIVE_TRANSCRIPT_AMBIGUOUS');
       account=found.resolution==='unique'?found.account:null;
       if(found.resolution==='shared'){
@@ -5177,7 +5178,9 @@ ${input.text}`;
       catch{throw new SessionOwnerError(`The original folder ${cwd} is not available in this machine's workspace.`,409,'RESUME_FOLDER_UNAVAILABLE');}
       const transcript=provider==='claude-code'?join(homedir(),'.claude','projects',cwd.replace(/[\\/.]/g,'-'),`${nativeId}.jsonl`):null;
       const codexTranscript=(directory:string):boolean=>{let entries:import('node:fs').Dirent[];try{entries=readdirSync(directory,{withFileTypes:true});}catch{return false;}return entries.some(entry=>entry.isFile()&&entry.name.endsWith('.jsonl')&&entry.name.includes(nativeId)||entry.isDirectory()&&codexTranscript(join(directory,entry.name)));};
-      if(!(transcript?existsSync(transcript):codexTranscript(join(homedir(),'.codex','sessions')))){
+      const localClaude = transcript && (existsSync(transcript)
+        || await archivedClaudeTranscript(join(homedir(),'.claude'), nativeId, cwd));
+      if(!(transcript?localClaude:codexTranscript(join(homedir(),'.codex','sessions')))){
         if(!restore)throw new SessionOwnerError('The original provider conversation is not in this machine’s history yet.',409,'NATIVE_TRANSCRIPT_UNAVAILABLE');
         this.restoreNativeTranscript(provider,nativeId,transcript,restore);
       }

@@ -51,6 +51,9 @@ wording and Tejas's quoted reasons as dated evidence, not current operating auth
   exact pinned export and the source adapter's verified dialogue proof.
 - Agent session commands use each machine's installed wrapper, which selects
   the current release; see [runner command paths](docs/architecture/RUNNERS.md#agent-session-commands).
+- Server Claude Code resume and fork restore missing live transcripts from their exact
+  archive when the selected account uses the shared projects directory. See
+  [runner transcript recovery](docs/architecture/RUNNERS.md#provider-history-and-transcript-restores).
 - Claude history payload retirement preserves full SDK rows and the runner
   mirror until the [exact-generation maintenance gate](docs/runbooks/DEPLOYMENT.md#history-cache-maintenance)
   proves production custody, recovery, and page/detail behavior. The

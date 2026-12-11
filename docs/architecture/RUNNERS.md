@@ -815,6 +815,16 @@ selection count or failure category. The lookup creates no Reader items or user 
 
 ## Provider history and transcript restores (runner calls)
 
+On the server, Claude Code accounts whose projects directories resolve to the main server
+projects directory can read a missing conversation from that directory's append-only archive.
+A resume or native fork restores the transcript on the machine that starts Claude Code.
+It publishes a private writable copy with the exact archived bytes and nanosecond modification
+time, without replacing an existing live file or sharing the archive's inode. A conflicting
+archive identity refuses recovery. History reads can use the archive without reviving the live
+transcript. Private account directories and the Mac use their existing provider history paths.
+Claude Code retention is a separate host operation. The sweep also affects non-transcript data
+and requires custody evidence for that data before installing a shorter retention window.
+
 Provider histories stay in the provider account home on the runner. The owner keeps the parsed
 history index and its allowance decisions. It asks the runner for metadata tied to one exact
 provider account and native conversation ID; transcript reads return at most 256 KiB and pin the
