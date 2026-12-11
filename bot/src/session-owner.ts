@@ -1856,8 +1856,14 @@ export class SessionOwner {
    * pending at that moment, so a burst of crashes is one turn, not one each.
    */
   async deliverRepairNotices():Promise<number> {
-    const pending=pendingRepairNotices(db);
-    if(!pending.length)return 0;
+    // Receipt custody precedes dispatch. Retry that handoff after an interruption
+    // or Pause. Once dispatch attaches execution, its ordinary recovery takes over.
+    const waiting=db.query(`SELECT * FROM session_inputs
+      WHERE scope='service:repair-notice' AND turn_id IS NULL AND steering_id IS NULL
+      AND NOT EXISTS (SELECT 1 FROM turns WHERE accepted_input_id=session_inputs.id)
+      ORDER BY rowid`).all() as AcceptedSessionInput[];
+    for(const input of waiting)this.dispatch(input);
+    if(!pendingRepairNotices(db).length)return 0;
     let session=standingAgentSession(this.defaultCwd,'concierge-repair')??unboundRepairAgentSession(this.defaultCwd);
     if(!session) {
       const project=await this.standingProjectLocation('concierge-repair');
@@ -1872,11 +1878,30 @@ export class SessionOwner {
         payload:{...target,title:REPAIR_AGENT_TITLE}}).input;
       this.recordCreation(session,created,false);
     }
-    const inputId=`repair-notice:${pending[0].key}`.slice(0,200);
-    const admitted=this.admit({sessionId:session.id,inputId,origin:'service',sourceInputId:inputId,sourceRunId:inputId,requestId:inputId,
-      text:repairNoticeText(pending,ms=>noticeTime(db,ms))});
-    markRepairNoticesDelivered(db,pending.map(notice=>notice.key),inputId);
-    this.sendSignInRenewals(session,admitted,pending);
+    const sessionId=session.id;
+    const batch=db.transaction(()=>{
+      const pending=pendingRepairNotices(db);
+      if(!pending.length)return null;
+      const destination=getSessionById(sessionId);
+      if(!destination||destination.status==='archived'||
+        supersededBy(sessionId)||withdrawnSuccessor(sessionId))return null;
+      // The full key of the oldest notice identifies this batch. Its receipt and
+      // the retained input commit together, so a retry can never reuse that key
+      // with a different membership after only part of the delivery persisted.
+      const inputId=`repair-notice:v2:${hash(pending[0].key)}`;
+      const retained=retainSessionInput({id:inputId,sessionId,scope:'service:repair-notice',actionId:inputId,kind:'input',origin:'service',
+        sourceInputId:inputId,sourceRunId:inputId,requestId:inputId,payload:{text:repairNoticeText(pending,ms=>noticeTime(db,ms))}}).input;
+      markRepairNoticesDelivered(db,pending.map(notice=>notice.key),retained.id);
+      return {retained,pending};
+    }).immediate();
+    if(!batch)return 0;
+    const {retained,pending}=batch;
+    let admitted=retained;
+    try {
+      admitted=this.dispatch(retained);
+    } finally {
+      this.sendSignInRenewals(session,admitted,pending);
+    }
     return pending.length;
   }
   /**
