@@ -1545,14 +1545,21 @@ export class SessionExecutionHost {
   }
   /** An intent survives a coordinator restart; an unfinished check is retried by the sweep above. */
   async reconcileCodexProcessAudits() {
-    const pending=db.query(`SELECT intent.turn_id FROM session_owner_events intent
-      JOIN turns turn ON turn.id=intent.turn_id AND turn.status IN ('done','error','cancelled')
-      WHERE intent.event_id>='codex-process-audit-intent:' AND intent.event_id<'codex-process-audit-intent;'
-        AND EXISTS (SELECT 1 FROM session_owner_events terminal WHERE terminal.turn_id=intent.turn_id
+    // Every audit ever recorded stays in the ledger (6,454 intents on 2026-12-11), and fetching each
+    // intent's table row every minute read ~100 MB of ledger pages on the owner loop; on a busy disk
+    // that one statement blocked the owner 8.3 s. The intent and done ids carry the turn, so the
+    // event-id index alone (no table rows) finds the few unfinished turns, and only those are joined.
+    const turnOf=(eventId:string,prefix:string)=>Number(eventId.slice(prefix.length).split(':')[0]);
+    const ids=(prefix:string)=>(db.query(`SELECT event_id FROM session_owner_events
+      WHERE event_id>=? AND event_id<?`).all(`${prefix}`,`${prefix.slice(0,-1)};`) as {event_id:string}[])
+      .map(row=>turnOf(row.event_id,prefix));
+    const done=new Set(ids('codex-process-audit-done:'));
+    const unfinished=[...new Set(ids('codex-process-audit-intent:'))].filter(turn=>Number.isSafeInteger(turn)&&!done.has(turn));
+    const pending=unfinished.length===0?[]:db.query(`SELECT turn.id AS turn_id FROM turns turn
+      WHERE turn.id IN (${unfinished.map(()=>'?').join(',')}) AND turn.status IN ('done','error','cancelled')
+        AND EXISTS (SELECT 1 FROM session_owner_events terminal WHERE terminal.turn_id=turn.id
           AND terminal.kind='run' AND terminal.event_id>='terminal:' AND terminal.event_id<'terminal;')
-        AND NOT EXISTS (SELECT 1 FROM session_owner_events done
-          WHERE done.event_id='codex-process-audit-done:'||intent.turn_id)
-      ORDER BY intent.turn_id LIMIT 50`).all() as {turn_id:number}[];
+      ORDER BY turn.id LIMIT 50`).all(...unfinished) as {turn_id:number}[];
     for(const row of pending)await this.auditCodexTurn(row.turn_id).catch(error=>
       log('warn','codex_process_audit_recovery_failed',{turn_id:row.turn_id,...errorFields(error)}));
     await this.followCodexProcessSightings().catch(error=>log('warn','codex_process_sighting_failed',errorFields(error)));
