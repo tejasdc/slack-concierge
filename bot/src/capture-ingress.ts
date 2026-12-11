@@ -1034,6 +1034,7 @@ export function startCaptureIngress(
   recoverHumanCommands();
   const queueServer = startCaptureQueueServer(config.queue);
   const handler = createCaptureRequestHandler(config, services);
+  const lagMonitor = monitorEventLoopLag();
   const server = Bun.serve({
     hostname: config.server.host,
     port: config.server.port,
@@ -1056,6 +1057,7 @@ export function startCaptureIngress(
     if (!stopPromise) {
       stopPromise = (async () => {
         log("info", "capture_ingress_drain_started", { signal });
+        clearInterval(lagMonitor);
         await server.stop(false);
         await queueServer.stop(false);
         await services.close();
@@ -1065,6 +1067,24 @@ export function startCaptureIngress(
     return stopPromise;
   };
   return { server, queueServer, services, stop };
+}
+
+/**
+ * The intake answers command custody, command status and the worker's claims from one event loop
+ * with synchronous SQLite on the root filesystem. On 2026-12-11 03:16 UTC two status reads waited
+ * 6.7 s and nothing here recorded why; the owner's log showed the root journal stalled by another
+ * cgroup's writeback. This record names such a stall so a slow read can be joined to it.
+ */
+function monitorEventLoopLag(intervalMs = 100, reportAtMs = 200) {
+  let expected = performance.now() + intervalMs;
+  const timer = setInterval(() => {
+    const now = performance.now();
+    const lag = Math.round(now - expected);
+    expected = now + intervalMs;
+    if (lag >= reportAtMs) log("warn", "capture_ingress_event_loop_lag", { lag_ms: lag });
+  }, intervalMs);
+  timer.unref();
+  return timer;
 }
 
 if (import.meta.main) {
