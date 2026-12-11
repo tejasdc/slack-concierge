@@ -313,7 +313,18 @@ for(const need of [canvasNeed,recoveryNeed])for(const code of ["await cua.getApp
   "var thnkrCanvasInspectionApp = await cua.getApp('Safari'); await thnkrCanvasInspectionApp.getAXState()",
   "var thnkrCanvasInspectionApp = await cua.getApp('com.apple.Safari.WebApp.B2D24369-268D-4CD1-9961-C6BFB0388792'); await thnkrCanvasInspectionApp.click(42)"])
   assert.ok(macSurfaceRefusal({command:null,need,platform:'darwin',toolName:'mcp__cua_repl__js',toolInput:{code}}),code);
+// 2026-12-11 saving repair: his current page, not the November 3 page, with the exact
+// recorded need text (the page ID glued to "page") and its originating capture.
+const savingRepairNeed={kind:'mac-app',effectScope:'work',
+  humanInputId:'capture:2c99b2aa5213a880085a624e0276aff812ce51299b5ce246a928e67a99d744a7',
+  why:'com.apple.Safari.WebApp.B2D24369-268D-4CD1-9961-C6BFB0388792 page 4a7823eb-63dc-4cd5-a821-234cbeff4e49 live saving repair authorized by capture2c99b2aa'};
+for(const why of [savingRepairNeed.why,savingRepairNeed.why.replace('page ','page')])
+  for(const code of [webAppCall,`var thnkrCanvasInspectionApp = await cua.getApp('com.apple.Safari.WebApp.B2D24369-268D-4CD1-9961-C6BFB0388792'); await thnkrCanvasInspectionApp.getAXStateAndScreenshot()`])
+    assert.equal(macSurfaceRefusal({command:null,need:{...savingRepairNeed,why},platform:'darwin',toolName:'mcp__cua_repl__js',toolInput:{code}}),null,code);
+for(const code of ['await cua.getState()',"var thnkrCanvasInspectionApp = await cua.getApp('com.apple.Safari.WebApp.B2D24369-268D-4CD1-9961-C6BFB0388792'); await thnkrCanvasInspectionApp.click(42)"])
+  assert.ok(macSurfaceRefusal({command:null,need:savingRepairNeed,platform:'darwin',toolName:'mcp__cua_repl__js',toolInput:{code}}),code);
 for(const need of [{...canvasNeed,why:'Inspect the exact app without a page ID'},
+  {...canvasNeed,why:'Inspect com.apple.Safari.WebApp.B2D24369-268D-4CD1-9961-C6BFB0388792 with only its bundle ID'},
   {...canvasNeed,why:canvasNeed.why.replace('com.apple.Safari.WebApp.B2D24369-268D-4CD1-9961-C6BFB0388792','com.apple.Safari.WebApp.other')},
   {...recoveryNeed,effectScope:'informational'},
   {...recoveryNeed,effectScope:''},
