@@ -53,6 +53,14 @@ print("denied-open; api-reached")`;
     const nestedError = await new Response(nestedChild.stderr).text();
     assert.equal(await nestedChild.exited, 0, nestedError);
   } finally { server.stop(true); }
+  // The launch step must not leave its own ignored signals (Python's SIGPIPE) on the command.
+  const ignored = async (command: string[]) => {
+    const child = Bun.spawn(command, { stdout: 'pipe', stderr: 'pipe' });
+    const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    assert.equal(code, 0, err); return out.trim();
+  };
+  const signalProbe = ['grep', '^SigIgn', '/proc/self/status'];
+  assert.equal(await ignored(agentLedgerImageCommand(signalProbe, [image])), await ignored(signalProbe));
   // A daemon starter exits after detaching its child. The child must still answer once
   // the bubblewrap starter process has exited; no production daemon is involved.
   const daemonSocket = join(root, 'detached.sock');
@@ -84,5 +92,5 @@ print(p.pid)`;
   // The caller (owner/backup analogue) remains in its original namespace.
   closeSync(openSync(image, 'r'));
   assertSourceCoverage();
-  console.log('PASS: open/unmount denied, API reachable, chown to other owners works, nested private mounts preserved, detached daemon survives starter exit, caller unchanged, launch coverage present');
+  console.log('PASS: open/unmount denied, API reachable, chown to other owners works, signal dispositions unchanged, nested private mounts preserved, detached daemon survives starter exit, caller unchanged, launch coverage present');
 } finally { rmSync(root, { recursive: true, force: true }); }

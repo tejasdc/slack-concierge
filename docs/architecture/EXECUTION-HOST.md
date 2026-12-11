@@ -521,7 +521,9 @@ and from 2026-11-17 to 2026-12-11 agents ran with root as the only mapped id: ev
 another owner failed with `EINVAL` (npm and prebuild-install extracting packages, breaking new
 Cortex worktrees) and files owned by other ids, such as those synced from the Mac as uid 501,
 appeared as `nobody` and could not be written. The step execs the agent command in the same
-process, so signals and bubblewrap's parent-death signal still reach it. The owner and backup processes retain their original namespace. API sockets and
+process, so signals and bubblewrap's parent-death signal still reach it, after restoring the
+SIGPIPE and SIGXFSZ defaults Python ignores. The outer layer no longer creates a user namespace,
+so the launcher must run as real root with `/usr/bin/python3`; otherwise it refuses to launch. The owner and backup processes retain their original namespace. API sockets and
 network entrances are unchanged. This targeted image boundary does not claim to contain
 root agents against every privileged host escape.
 
