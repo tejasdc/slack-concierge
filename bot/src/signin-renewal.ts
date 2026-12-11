@@ -166,14 +166,7 @@ function workerHold(actionPrefix: string): { hold: string | null; retry: boolean
   if (pending) return held("notice_pending");
   // A delivered notice's request is created asynchronously; until its row exists (or the episode
   // window passes after a send that failed), it is still the one renewal with the Mac.
-  const unsent = WORKER_NOTICE_PATTERNS.some(pattern =>
-    (db.query(`SELECT key FROM repair_notices WHERE key LIKE ? AND created_at_ms>? AND resolved_at_ms IS NULL`).all(pattern, now - SAME_EPISODE_MS) as { key: string }[])
-      .some(({ key }) => {
-        const actionId = signInWorkerActionId(key);
-        return !db.query(`SELECT 1 FROM session_peer_requests WHERE action_id=?
-          UNION ALL SELECT 1 FROM session_external_requests WHERE agent_name='signin-renewal' AND action_id=? LIMIT 1`).get(actionId, actionId);
-      }));
-  if (unsent) return held("notice_unsent");
+  if (unsentSignInRenewals(now).length) return held("notice_unsent");
   for (const prefix of WORKER_ACTION_PREFIXES) {
     const [from, to] = actionRange(prefix);
     const open = db.query(`SELECT 1 FROM session_peer_requests WHERE outcome IS NULL AND action_id>=? AND action_id<?
@@ -182,6 +175,25 @@ function workerHold(actionPrefix: string): { hold: string | null; retry: boolean
     if (open) return held("renewal_open");
   }
   return { hold: null, retry: !!latest };
+}
+
+/**
+ * Renewal notices of the current episode whose browser-worker request does not exist yet. Each one
+ * holds back any new renewal (`workerHold`), so the owner retries handing it over until the request
+ * exists (`SessionOwner.deliverRepairNotices`): on 2026-12-11 the Mac's first delivery pass after
+ * startup ran before session communication accepted requests and the renewal was dropped. An older
+ * one no longer holds anything back, and a sign-in that still fails raises a fresh notice instead.
+ */
+export function unsentSignInRenewals(now = Date.now()): { key: string; kind: string; delivered_input_id: string | null }[] {
+  ensureTable(db);
+  return WORKER_NOTICE_PATTERNS.flatMap(pattern =>
+    db.query(`SELECT key,kind,delivered_input_id FROM repair_notices WHERE key LIKE ? AND created_at_ms>? AND resolved_at_ms IS NULL ORDER BY created_at_ms,key`)
+      .all(pattern, now - SAME_EPISODE_MS) as { key: string; kind: string; delivered_input_id: string | null }[])
+    .filter(({ key }) => {
+      const actionId = signInWorkerActionId(key);
+      return !db.query(`SELECT 1 FROM session_peer_requests WHERE action_id=?
+        UNION ALL SELECT 1 FROM session_external_requests WHERE agent_name='signin-renewal' AND action_id=? LIMIT 1`).get(actionId, actionId);
+    });
 }
 
 export function signInRenewalOf(notice: { key: string; kind: string }): { provider: RenewableProvider; account: string } | null {
