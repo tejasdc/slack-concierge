@@ -521,15 +521,24 @@ reports through the installed service-notice script, run as root with
 
 ## Reading his texts (Mac)
 
-`router-actions.sh messages [--with <number, address or chat name>] [--q <words>] [--days <n>]
-[--limit <n>]` answers JSON with his texts, received and sent, newest first (default 7 days,
-50 shown messages; at most 365 and 500). For older group or direct
-conversations, first use a named read to obtain the exact `chatGuid`, then use
-`router-actions.sh messages --chat-guid <guid> --from YYYY-MM-DD --before YYYY-MM-DD
-[--q <words>] [--limit <n>]`. The dates are UTC; `from` is inclusive, `before` exclusive,
-and one request spans at most 45 days. The exact GUID selects only that conversation.
-Divide a longer history into dated requests; `window.truncated` and
-`olderThanThisNotRead` identify a window that needs narrowing. Shown messages carry their
+`router-actions.sh messages` answers JSON with his local texts, received and sent,
+newest first. Select `--all` to search the Mac's whole retained history, `--days <n>` to
+look back from now, or `--from YYYY-MM-DD --before YYYY-MM-DD` for a date window.
+Both dates use UTC, with `from` inclusive and `before` exclusive. Omit the date
+options for the usual seven days. Any date option works across all chats or with
+`--with <number, address or chat name>` or `--chat-guid <exact conversation GUID>`.
+Use `--q <words>` to filter visible text. The default is 50 shown messages and the
+maximum is 500. `window.truncated` and `olderThanThisNotRead` identify a read that
+stopped at the result limit. Narrow the date window or conversation to continue.
+
+`localHistory` reports the oldest and newest retained dates for the selected scope
+and whether any local message rows were in the requested window. These facts are
+independent of a keyword match or code withholding. An empty local window or a
+window beginning before local history comes with a plain-language explanation
+and points to Messages on the iPhone or Photos for a saved image. The dates mark
+observed rows and cannot establish continuous coverage or iCloud sync.
+
+Shown messages carry their
 Messages GUID as `id` and their `chatGuid`; `chats` gives shown conversations' exact identifier
 and participant addresses when Messages has them. Withheld messages have no ID or text in the
 answer. These identities describe this Mac's Messages database.
