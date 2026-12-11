@@ -93,7 +93,7 @@ import {codexAdmissionHoldFact} from './codex-admission-holds';
 import {withdrawChatGptTasksForStoppedTurnByTejas} from './chatgpt-obligations';
 import {noticeTime} from './provider-free-notice';
 import {movedToCodex} from './provider-exhaustion-recovery';
-import {SIGNIN_WORKER,signInRenewalOf,signInWorkerActionId,signInWorkerText} from './signin-renewal';
+import {SIGNIN_WORKER,signInRenewalOf,signInWorkerActionId,signInWorkerText,unsentSignInRenewals} from './signin-renewal';
 import {kickSignInHold} from './signin-hold';
 import {signInHoldView} from './signin-hold-view';
 import {markRepairNoticesDelivered,pendingRepairNotices,repairNoticeText,REPAIR_AGENT_PROVIDER,REPAIR_AGENT_TITLE} from './repair-notices';
@@ -1863,6 +1863,7 @@ export class SessionOwner {
       AND NOT EXISTS (SELECT 1 FROM turns WHERE accepted_input_id=session_inputs.id)
       ORDER BY rowid`).all() as AcceptedSessionInput[];
     for(const input of waiting)this.dispatch(input);
+    this.retryUnsentSignInRenewals();
     if(!pendingRepairNotices(db).length)return 0;
     let session=standingAgentSession(this.defaultCwd,'concierge-repair')??unboundRepairAgentSession(this.defaultCwd);
     if(!session) {
@@ -1909,6 +1910,26 @@ export class SessionOwner {
    * without waiting for a provider turn: when every Claude account here is signed out, the repair
    * agent itself cannot run until this renewal lands. Its answer returns to the repair agent.
    */
+  /** Renewals whose asynchronous peer request is on its way, so the next pass does not send them again. */
+  private readonly renewalsInFlight=new Set<string>();
+  /**
+   * A renewal admitted with its batch whose worker request never came to exist (communication not yet
+   * accepting requests at startup, the peer unreachable, no turn yet) is handed over again, with the
+   * same request identity, until it exists or its episode ends (`unsentSignInRenewals`).
+   */
+  private retryUnsentSignInRenewals(){
+    const byInput=new Map<string,{key:string;kind:string}[]>();
+    for(const notice of unsentSignInRenewals()){
+      if(!notice.delivered_input_id||this.renewalsInFlight.has(notice.key))continue;
+      byInput.set(notice.delivered_input_id,[...(byInput.get(notice.delivered_input_id)??[]),notice]);
+    }
+    for(const [inputId,notices] of byInput){
+      const admitted=getAcceptedSessionInput(inputId),session=admitted?getSessionById(admitted.session_id):null;
+      if(!admitted||!session)continue;
+      log('info','signin_renewal_retry',{count:notices.length,input:inputId});
+      this.sendSignInRenewals(session,admitted,notices);
+    }
+  }
   private sendSignInRenewals(session:SessionRow,admitted:AcceptedSessionInput,pending:{key:string;kind:string}[]){
     const renewals=pending.map(notice=>({notice,renewal:signInRenewalOf(notice)})).filter(each=>each.renewal);
     if(!renewals.length)return;
@@ -1932,13 +1953,14 @@ export class SessionOwner {
     if(!peers||!turn){log('error','signin_renewal_not_sent',{reason:peers?'no_turn':'no_peers',count:renewals.length});return;}
     for(const {notice,renewal} of renewals){
       const {provider,account}=renewal!;
+      this.renewalsInFlight.add(notice.key);
       void peers.ask({session:session.id,turn,inputId:admitted.id},{peer:SIGNIN_WORKER.peer,address:SIGNIN_WORKER.address,
         action_id:signInWorkerActionId(notice.key),text:signInWorkerText(provider,account),requestedEffect:'work',
         machineNeed:{kind:'provider-renewal',why:'Renew the provider account through the saved Mac browser sign-in'}})
         .then(receipt=>log('info','signin_renewal_sent',{provider,account,status:(receipt as {status?:string})?.status??null}))
         .catch(error=>log('error','signin_renewal_not_sent',{provider,account,error:String((error as Error)?.message??error).slice(0,300)}))
         // Whether the Mac is asleep decides what held sessions say and whether he is told now.
-        .finally(kickSignInHold);
+        .finally(()=>{this.renewalsInFlight.delete(notice.key);kickSignInHold();});
     }
   }
   savedWorkList(cursor:string|null=null){return savedWorkListPage(db,cursor);}
