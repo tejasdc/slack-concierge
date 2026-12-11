@@ -3,7 +3,15 @@ import { parseShell } from './history-rewrite-policy';
 const CHROME_CONTROL=/claude[-_]in[-_]chrome/i;
 const COMPUTER_CONTROL=/cua[_-]?repl|computer[._-]?use|skycomputeruse/i;
 export const AUTHORIZED_WEB_APP='com.apple.Safari.WebApp.B2D24369-268D-4CD1-9961-C6BFB0388792';
-export const AUTHORIZED_PAGE='faf63877-6536-4ac6-86e9-5d63e03d3369';
+/**
+ * Whether a recorded need names a thnkr.ing page ID besides the bundle's own ID. Computer Use
+ * selects by bundle and cannot verify a page, so the page ID is the requester's declared scope,
+ * not a capability. On 2026-12-11 a constant pinned to the November 3 recovery page refused
+ * every later page Tejas had open, including his live saving repair.
+ */
+export function namesWebAppPage(why:string):boolean {
+  return /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.test(why.split(AUTHORIZED_WEB_APP).join(' '));
+}
 export const UPDATE_WORKSPACE_COMMAND='"$CONCIERGE_ROUTER_BOT_DIR/scripts/mac-update-ax.swift" open-workspace';
 export const UPDATE_FIRST_TAP_COMMAND='"$CONCIERGE_ROUTER_BOT_DIR/scripts/mac-update-ax.swift" update-now';
 export const FOCUS_START_COMMAND='"$CONCIERGE_ROUTER_BOT_DIR/scripts/mac-focus-ax.swift" start';
@@ -215,7 +223,7 @@ function authorizedWebAppNeed(need:RecordedNeed,toolName:string):need is Exclude
   return typeof need!=='string'&&need.kind==='mac-app'
     &&typeof need.humanInputId==='string'&&need.humanInputId.length>0
     &&!retirementHumanInput(need.humanInputId)&&need.effectScope==='work'
-    &&typeof need.why==='string'&&need.why.includes(AUTHORIZED_WEB_APP)&&need.why.includes(AUTHORIZED_PAGE)
+    &&typeof need.why==='string'&&need.why.includes(AUTHORIZED_WEB_APP)&&namesWebAppPage(need.why)
     &&COMPUTER_CONTROL.test(toolName);
 }
 
