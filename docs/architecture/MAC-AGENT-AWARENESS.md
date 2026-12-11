@@ -38,7 +38,11 @@ Mac browser request cannot claim the renewal exception. The worker can inspect
 its local outside-agent renewal with the same `sessions get` command it uses for
 peer requests, while the request remains owed until an explicit final reply.
 For Tejas's directly authorized, already-open thnkr.ing Safari web app and old-page
-work, a Mac-app request must name its exact bundle and page IDs. Its retained provenance must
+work, a Mac-app request must name its exact bundle and page IDs. The page may be any
+thnkr.ing page ID (a UUID besides the bundle's own): Computer Use selects by bundle and
+cannot verify a page, so the ID records the requester's declared scope. Until December 11,
+2026 a constant pinned to the November 3 page refused every later page, including his
+live saving repair. Its retained provenance must
 lead to a human input and a work effect; an informational request cannot grant
 Computer Use. The Mac owner returns that provenance and reason to the hook,
 rather than checking a list of past human input IDs. Computer Use admits a
