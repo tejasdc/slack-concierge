@@ -39,6 +39,10 @@ function preauthErrorLine(body: string) {
     return body.slice(prefix.length).split('\n', 1)[0]!.trim().replace(/\.$/, '');
 }
 
+export function isRenewalWindowUnavailable(body:string):boolean {
+    return preauthErrorLine(body)==='-10005 cgWindowNotFound';
+}
+
 function browserConnection(body: string, browser: RegExpExecArray | null) {
     return browser?.[1] ?? (preauthErrorLine(body) === HOST_UNAVAILABLE ? 'host-unavailable' : UNKNOWN);
 }

@@ -56,6 +56,18 @@ failed renewal counts
 ([failure record](../incidents/2026-11-12-queued-renewal-failure-hidden-from-hold.md)). The November 7 first failure used a complete no-action attestation
 before the typed prefix existed; the owner recognizes that retained result once.
 
+For a Claude login kept on the Mac, a confirmed locked-screen browser failure
+can resume through the existing repair pass as soon as the desktop is
+available. The Mac checks for the active console, a visible Chrome window and
+a lock flag that is clear or absent from a successful session read. A visible
+window by itself cannot distinguish lock from unlock. The owner checks that
+the exact managed login still needs renewal, then records one new notice
+through the same browser worker. A browser host failure keeps its cooldown
+even when the screen was locked. If the unlock retry fails, the usual retry
+rules apply. An unconfirmed desktop or an already open renewal also keeps
+its usual behavior. See the [December 11
+failure record](../incidents/2026-12-11-mac-unlock-renewal-cooldown.md).
+
 ### Reading a failed renewal's browser evidence
 
 On either pre-authentication failure, Concierge retains the failure prefix and

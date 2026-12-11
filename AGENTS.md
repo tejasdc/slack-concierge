@@ -54,6 +54,8 @@ wording and Tejas's quoted reasons as dated evidence, not current operating auth
 - Fresh Mac Claude commands verify the exact managed login before selection,
   reselect when the launcher cannot verify it, and use existing browser renewal;
   see [Claude account state flow](docs/architecture/PROVIDER-STATE-FLOW.md).
+- Mac-hosted Claude renewal resumes once the desktop returns after a confirmed
+  lock blocked the browser. See [sign-in approval](docs/runbooks/CLAUDE-SIGNIN-APPROVAL.md).
 - Server Claude Code resume and fork restore missing live transcripts from their exact
   archive when the selected account uses the shared projects directory. Shared UUID-shard
   advisory locks fence these readers from the host retirement tool. See

@@ -4,7 +4,9 @@ import { ensureTable, recordRepairNotice } from "./repair-notices";
 import { claudeAccountFolders } from "./account-home-resolver";
 import { CLAUDE_TOKEN_NOTICE_MS, usableClaudeToken } from "./claude-token-login";
 import { signInWorkerActionId } from "./signin-hold-view";
-import { preauthFailure, renewalDiagnosticInstructions } from "./signin-renewal-diagnostic";
+import { isRenewalWindowUnavailable, preauthFailure, readRenewalDesktop, renewalDiagnosticInstructions } from "./signin-renewal-diagnostic";
+import { macClaudeHomeSignIn } from "./claude-account-facts";
+import { readClaudeHomeProvenAt } from "./provider-account-selection";
 
 /**
  * An account whose sign-in on this server has expired, Claude or Codex, is renewed by the Mac's
@@ -27,6 +29,7 @@ export const SIGNIN_RENEWAL_KINDS: Readonly<Record<RenewableProvider, string>> =
 /** The Mac session that runs his Chrome for this, chosen by that session itself (request b0ae7ffd). */
 export const SIGNIN_WORKER = { peer: "mac", address: "session:WzIsMTAwLDFd" } as const;
 const PREFIX: Readonly<Record<RenewableProvider, string>> = { "claude-code": "claude-signin:", codex: "codex-signin:" };
+const UNLOCK_RETRY_SUFFIX="-after-unlock";
 const NAME: Readonly<Record<RenewableProvider, string>> = { "claude-code": "Claude", codex: "Codex" };
 /** Where he is signed in, in the browser, for each provider. */
 const SITE: Readonly<Record<RenewableProvider, string>> = { "claude-code": "claude.ai", codex: "chatgpt.com (OpenAI)" };
@@ -76,18 +79,22 @@ function spentUntil(provider: RenewableProvider, account: string): number | null
  * needs_decision asks him to fix Chrome's own sign-in, after which a renewal should follow at once.
  */
 type RenewalFailureKind = "preauth_browser_unavailable" | "preauth_entrance_blocked" | "other";
-type RenewalFailure = { actionId: string; kind: RenewalFailureKind; seenAtMs: number };
+type RenewalFailure = { actionId: string; kind: RenewalFailureKind; seenAtMs: number; confirmedLock: boolean };
 
-function renewalFailureKind(resultJson: string | null): RenewalFailureKind {
-  if (!resultJson) return "other";
+function renewalFailureEvidence(resultJson: string | null): Pick<RenewalFailure,"kind"|"confirmedLock"> {
   try {
-    const result = JSON.parse(resultJson) as { replyBody?: unknown };
-    const body = typeof result.replyBody === "string" ? result.replyBody : "";
+    const result = JSON.parse(resultJson??"null") as { replyBody?: unknown; renewalDiagnostic?:Record<string,unknown> } | null;
+    const body = typeof result?.replyBody === "string" ? result.replyBody : "";
     const preauth = preauthFailure(body);
-    if (preauth === "browser-unavailable") return "preauth_browser_unavailable";
-    if (preauth === "entrance-blocked") return "preauth_entrance_blocked";
-    return "other";
-  } catch { return "other"; }
+    const diagnostic=result?.renewalDiagnostic;
+    if (preauth === "browser-unavailable") return {kind:"preauth_browser_unavailable",confirmedLock:
+      diagnostic?.kind==="mac-signin-preauth-v1"&&diagnostic.failure===preauth
+      &&diagnostic.console==="on-console"&&diagnostic.screenLocked==="locked"
+      &&(diagnostic.browserConnection==="connected"||diagnostic.browserConnection==="unknown")
+      &&isRenewalWindowUnavailable(body)};
+    if (preauth === "entrance-blocked") return {kind:"preauth_entrance_blocked",confirmedLock:false};
+  } catch { /* Missing or malformed records keep the conservative cooldown. */ }
+  return {kind:"other",confirmedLock:false};
 }
 
 /** Action names after this prefix sort below it plus "~", the highest character an action name can hold. */
@@ -112,12 +119,17 @@ function recentFailures(prefix: string, windowMs: number): RenewalFailure[] {
   const recentRows = db.query(`SELECT action_id,seen_at_ms FROM signin_renewal_failures WHERE action_id>=? AND action_id<? AND seen_at_ms>? ORDER BY seen_at_ms DESC`)
     .all(from, to, now - windowMs) as { action_id: string; seen_at_ms: number }[];
   return recentRows.map(row => ({ actionId: row.action_id, seenAtMs: row.seen_at_ms,
-    kind: renewalFailureKind(failed.find(item => item.action_id === row.action_id)?.result_json ?? null) }));
+    ...renewalFailureEvidence(failed.find(item => item.action_id === row.action_id)?.result_json ?? null) }));
 }
 
 /** Every renewal the Mac's browser agent is asked to do, whatever the provider or account. */
 const WORKER_NOTICE_PATTERNS = Object.values(PREFIX).map(prefix => `${prefix}%`);
 const WORKER_ACTION_PREFIXES = Object.values(PREFIX).map(prefix => signInWorkerActionId(prefix));
+function workerFailures():RenewalFailure[] {
+  // Two windows back, so failures straddling a window still hold six hours from the second.
+  return WORKER_ACTION_PREFIXES.flatMap(prefix => recentFailures(prefix,2*AFTER_UNFINISHED_MS))
+    .sort((a,b)=>b.seenAtMs-a.seenAtMs);
+}
 
 /** Whether a renewal was answered after `sinceMs` as completed or as needing him: the worker got past the Mac. Undelivered or cancelled outcomes prove nothing. */
 function answeredPastObstacleAfter(sinceMs: number, failures: RenewalFailure[]): boolean {
@@ -143,15 +155,15 @@ function answeredPastObstacleAfter(sinceMs: number, failures: RenewalFailure[]):
  * past the obstacle in between. A provider refusal stays with its account. One renewal is with
  * the Mac at a time, so two sign-ins never run together in his Chrome.
  */
-function workerHold(actionPrefix: string): { hold: string | null; retry: boolean } {
+function workerHold(actionPrefix: string, desktopReadyAfter?:number): { hold: string | null; retry: boolean } {
   const now = Date.now();
   const held = (hold: string) => ({ hold, retry: false });
-  // Two windows back, so a pair of failures straddling the window's edge still holds six hours from the second.
-  const failures = WORKER_ACTION_PREFIXES.flatMap(prefix => recentFailures(prefix, 2 * AFTER_UNFINISHED_MS))
-    .sort((a, b) => b.seenAtMs - a.seenAtMs);
+  const failures = workerFailures();
   if (failures.some(failure => failure.actionId.startsWith(actionPrefix) && failure.kind === "other"
     && now - failure.seenAtMs < AFTER_UNFINISHED_MS)) return held("account_failed");
-  const obstacles = failures.filter(failure => failure.kind !== "other" && !answeredPastObstacleAfter(failure.seenAtMs, failures));
+  const obstacles = failures.filter(failure => failure.kind !== "other"
+    && !(desktopReadyAfter!==undefined&&failure.confirmedLock&&failure.seenAtMs<=desktopReadyAfter)
+    && !answeredPastObstacleAfter(failure.seenAtMs, failures));
   const latest = obstacles[0] && now - obstacles[0].seenAtMs < AFTER_UNFINISHED_MS ? obstacles[0] : undefined;
   if (latest) {
     if (obstacles.filter(failure => latest.seenAtMs - failure.seenAtMs < AFTER_UNFINISHED_MS).length >= 2)
@@ -196,11 +208,11 @@ export function unsentSignInRenewals(now = Date.now()): { key: string; kind: str
     });
 }
 
-export function signInRenewalOf(notice: { key: string; kind: string }): { provider: RenewableProvider; account: string } | null {
+export function signInRenewalOf(notice: { key: string; kind: string }): { provider: RenewableProvider; account: string; afterUnlock:boolean } | null {
   const provider = (Object.keys(SIGNIN_RENEWAL_KINDS) as RenewableProvider[]).find(each => SIGNIN_RENEWAL_KINDS[each] === notice.kind);
   if (!provider || !notice.key.startsWith(PREFIX[provider])) return null;
   const rest = notice.key.slice(PREFIX[provider].length), end = rest.lastIndexOf(":");
-  return end > 0 ? { provider, account: rest.slice(0, end) } : null;
+  return end > 0 ? { provider, account: rest.slice(0, end), afterUnlock:rest.endsWith(UNLOCK_RETRY_SUFFIX) } : null;
 }
 export { signInWorkerActionId };
 
@@ -213,22 +225,29 @@ export { signInWorkerActionId };
  * account's week is spent until well after now; the background check asks again on its next pass.
  */
 export function needSignInRenewal(provider: RenewableProvider, account: string | null, why: string): boolean {
+  return recordSignInRenewal(provider,account,why);
+}
+
+function recordSignInRenewal(provider:RenewableProvider,account:string|null,why:string,desktopReadyAfter?:number):boolean {
   if (!account) return false;
   const name = NAME[provider];
   try {
     ensureTable(db);
     const like = `${PREFIX[provider]}${account}:%`;
-    const { hold, retry } = workerHold(signInWorkerActionId(`${PREFIX[provider]}${account}:`));
+    const { hold, retry } = workerHold(signInWorkerActionId(`${PREFIX[provider]}${account}:`),desktopReadyAfter);
     if (hold) return false;
     const recent = db.query(`SELECT 1 FROM repair_notices WHERE key LIKE ? AND created_at_ms>? LIMIT 1`)
-      .get(like, Date.now() - (retry ? PREAUTH_RETRY_MS : SAME_EPISODE_MS));
+      .get(like, desktopReadyAfter??Date.now() - (retry ? PREAUTH_RETRY_MS : SAME_EPISODE_MS));
     if (recent) return false;
     if (spentUntil(provider, account) !== null) return false;
     const onWorkerMachine = process.platform === "darwin";
-    const recorded = recordRepairNotice(db, { key: `${PREFIX[provider]}${account}:${Date.now()}`, kind: SIGNIN_RENEWAL_KINDS[provider],
+    const afterUnlock=desktopReadyAfter!==undefined;
+    const recorded = recordRepairNotice(db, { key: `${PREFIX[provider]}${account}:${Date.now()}${afterUnlock?UNLOCK_RETRY_SUFFIX:""}`, kind: SIGNIN_RENEWAL_KINDS[provider],
       text: `The ${name} account ${account} is not ready on ${onWorkerMachine ? 'the Mac' : 'the server'} (${why}). Concierge sent the Mac's browser agent `
         + `(mac/${SIGNIN_WORKER.address}) a request to sign it in through thnkr.ing Accounts in his Chrome`
-        + (onWorkerMachine
+        + (afterUnlock
+          ? "; it runs on this Mac using the saved Chrome sign-in. This retry ends if that saved sign-in requires intervention. "
+          : onWorkerMachine
           ? `; it runs on this same Mac, so its answer stays with the request and it tells Tejas itself if only he can act. Check Accounts later shows ${account} signed in; nothing else is yours. `
           : `; its answer comes back to you. When it answers completed, check Accounts shows ${account} signed in and end done. If it answers needs_decision because Chrome's own `
             + `${SITE[provider]} sign-in for that account has expired, that is the one thing only he can do: declare needs_you --summary "<one line: what to sign in to, as whom>" --only-he-can sign-in, `
@@ -239,6 +258,51 @@ export function needSignInRenewal(provider: RenewableProvider, account: string |
   } catch (error) {
     log("error", "signin_renewal_record_failed", { provider, account, error: error instanceof Error ? error.message : String(error) });
     return false;
+  }
+}
+
+function desktopReady(raw:unknown):boolean {
+  const observation=raw as Record<string,unknown>|null;
+  return observation?.console==="on-console"&&observation.chromeWindow==="present"
+    &&(observation.screenLocked==="unlocked"
+      ||observation.screenLocked==="unknown"&&observation.lockFlagAbsent===true);
+}
+
+/** Reuse the repair-notice pass to resume the latest local Claude renewal once its desktop returns. */
+export async function retryMacLockBlockedClaudeRenewal():Promise<void> {
+  if(process.platform!=="darwin")return;
+  try {
+    ensureTable(db);
+    const failures=workerFailures();
+    const latest=failures[0];
+    if(!latest?.confirmedLock||latest.seenAtMs<=Date.now()-AFTER_UNFINISHED_MS
+      ||answeredPastObstacleAfter(latest.seenAtMs,failures))return;
+    // The failed answer may have arrived long after the original notice was recorded.
+    const notices=db.query(`SELECT key,kind FROM repair_notices
+      WHERE key>=? AND key<? AND created_at_ms<=? AND kind=?`)
+      .all(PREFIX["claude-code"],`${PREFIX["claude-code"]}~`,latest.seenAtMs,SIGNIN_RENEWAL_KINDS["claude-code"]) as
+      {key:string;kind:string}[];
+    const matches=notices.filter(candidate=>signInWorkerActionId(candidate.key)===latest.actionId);
+    const renewal=matches.length===1?signInRenewalOf(matches[0]!):null;
+    if(!renewal||renewal.afterUnlock||spentUntil(renewal.provider,renewal.account)!==null)return;
+    const prefix=signInWorkerActionId(`${PREFIX[renewal.provider]}${renewal.account}:`);
+    const hold=workerHold(prefix).hold;
+    if(!hold?.startsWith("mac_obstacle_")||workerHold(prefix,latest.seenAtMs).hold)return;
+    if(db.query("SELECT 1 FROM repair_notices WHERE key LIKE ? AND created_at_ms>? LIMIT 1")
+      .get(`${PREFIX[renewal.provider]}${renewal.account}:%`,latest.seenAtMs))return;
+    const homes=claudeAccountFolders(renewal.account);
+    if(homes.length!==1||!desktopReady(await readRenewalDesktop()))return;
+    const home=homes[0]!;
+    const checkedAt=Date.now();
+    if(await macClaudeHomeSignIn(home,renewal.account)!=="signed-out")return;
+    // The provider probe may take time. Recheck the desktop and the current
+    // renewal gate before enqueueing an approval into the existing worker.
+    if(!desktopReady(await readRenewalDesktop()))return;
+    if((readClaudeHomeProvenAt(home)??0)>=checkedAt)return;
+    if(workerFailures()[0]?.actionId!==latest.actionId)return;
+    recordSignInRenewal(renewal.provider,renewal.account,"the Mac desktop is available after its locked-screen failure",latest.seenAtMs);
+  } catch(error) {
+    log("warn","signin_unlock_recovery_unavailable",{error_name:error instanceof Error?error.name:"unknown"});
   }
 }
 /**
@@ -297,7 +361,7 @@ export function noticeExpiringClaudeSignIns(accounts: readonly { label: string; 
  * names the Mac, never the server. It said "the server's" for both until 2026-11-02, so the agent renewed
  * the server's healthy tejas@chann.app login, reported success, and the Mac's stayed signed out all evening.
  */
-export function signInWorkerText(provider: RenewableProvider, account: string, local = false): string {
+export function signInWorkerText(provider: RenewableProvider, account: string, local = false, afterUnlock = false): string {
   const name = NAME[provider], site = SITE[provider];
   const machine = local ? "this Mac" : "the server";
   const approve = provider === "codex"
@@ -312,10 +376,11 @@ export function signInWorkerText(provider: RenewableProvider, account: string, l
     + `file and reply. Before you switch ${site}'s account, note which account Chrome was signed in to there; when you finish or give up, `
     + `switch ${site} back to that account, because it is his own browser. If ${site} says it couldn't verify your browser, do not approve again: `
     + `switch back and reply failed with its exact words, and Concierge waits hours before asking again. `
-    + `Reply completed once Accounts shows ${account} signed in on ${machine}. Reply needs_decision --only-he-can sign-in only `
-    + `if Chrome's own ${site} sign-in for ${account} has expired and needs him`
-    + (local ? `, and because this request comes from this Mac's own Concierge with nobody reading its answer, then also declare `
-      + `sessions outcome needs_you --summary "<one line>" --only-he-can sign-in telling him to sign in to ${site} as ${account} in Chrome on his Mac` : ``)
+    + `Reply completed once Accounts shows ${account} signed in on ${machine}. `
+    + (afterUnlock ? `If the saved Chrome sign-in needs human action, reply failed with the observed blocker and raise no question or notification to Tejas`
+      : `Reply needs_decision --only-he-can sign-in only if Chrome's own ${site} sign-in for ${account} has expired and needs him`
+        + (local ? `, and because this request comes from this Mac's own Concierge with nobody reading its answer, then also declare `
+          + `sessions outcome needs_you --summary "<one line>" --only-he-can sign-in telling him to sign in to ${site} as ${account} in Chrome on his Mac` : ``))
     + `. Do not start a second sign-in while one is waiting. If browser control fails before any task tab, link, code, `
     + `or account switch, reply failed and begin the body with PREAUTH_BROWSER_UNAVAILABLE: followed by what failed. `
     + `If Chrome opens thnkr.ing but Journal to open today covers Settings, open the command palette with Command-Shift-K and choose Provider Accounts. `
