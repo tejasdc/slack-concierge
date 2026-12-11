@@ -4565,7 +4565,12 @@ ${input.text}`;
             unix:join(stateDir,'requests.sock'),method:'POST',headers:{...contentReaderHeaders(),'content-type':'application/json'},
             body:JSON.stringify({body:input,routingSource,searchId,materialized}),signal:AbortSignal.timeout(OWNER_READ_RESPONSE_MS),
           } as RequestInit);
-          if(!response.ok){fallbackReason='refused';await response.body?.cancel();throw new Error('SEARCH_READ_REFUSED');}
+          if(!response.ok){
+            const refusal=await response.json().catch(()=>null) as {error?:{code?:string;message?:string}}|null;
+            if(response.status<500&&refusal?.error?.code&&refusal.error.message)
+              throw new SessionOwnerError(refusal.error.message,response.status,refusal.error.code);
+            fallbackReason='refused';throw new Error('SEARCH_READ_REFUSED');
+          }
           const value=await response.json() as SearchReadAnswer;
           if(!value||!Array.isArray(value.pending)||!Array.isArray(value.sources)||!value.timing||(!value.pending.length&&!value.response)){fallbackReason='invalid';throw new Error('SEARCH_READ_INVALID');}
           workerMs+=value.worker_ms??0;
@@ -4588,15 +4593,21 @@ ${input.text}`;
         if(answer.pending.length){fallbackReason='source_changed';throw new Error('SEARCH_READ_SOURCE_CHANGED');}
       }
     } catch(error) {
-      // Availability wins over isolation only on this explicit failure path. Never log search words.
+      if(error instanceof SessionOwnerError)throw error;
+      // The search never runs on the owner loop. A read that timed out or was refused is the
+      // expensive one, and repeating it here froze every page for 153 s on 2026-12-11 07:11 UTC
+      // (a looping Lab-disclosure walk). The caller gets an explicit, retryable refusal instead.
+      // Never log search words.
       if(error instanceof Error&&['TimeoutError','AbortError'].includes(error.name))fallbackReason='timeout';
       // Search shares the archive lane's single reader with the owed-replies check and
       // whole-transcript reads. A fallback that spent its budget queueing is a capacity problem,
       // not a broken executor, and only this distinction tells us whether that lane needs its own.
       const waited=Math.max(0,Math.round(executorMs-workerMs));
       if(['timeout','unavailable'].includes(fallbackReason)&&waited>=executorMs/2&&executorMs>=1000)fallbackReason='queued';
-      log('warn','session_search_executor_fallback',{reason:fallbackReason,executor_ms:Math.round(executorMs),executor_wait_ms:waited});
-      answer=await this.localSearch(input,routingSource,()=>meaning,false);
+      log('warn','session_search_executor_refused',{reason:fallbackReason,executor_ms:Math.round(executorMs),executor_wait_ms:waited});
+      throw new SessionOwnerError(fallbackReason==='queued'||fallbackReason==='timeout'
+        ?'Session search is busy; try again in a moment.':'Session search is unavailable right now; try again in a moment.',
+        503,'SEARCH_READ_UNAVAILABLE');
     }
     Object.assign(timing,answer!.timing,{meaning_ms:timing.meaning_ms,meaning_embed_ms:timing.meaning_embed_ms,meaning_rank_ms:timing.meaning_rank_ms});
     const response=answer!.response!,durationMs=Math.round(performance.now()-started);
