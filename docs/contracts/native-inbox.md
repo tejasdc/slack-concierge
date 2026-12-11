@@ -604,6 +604,21 @@ own request sourced to the exact message; sharing a thread does not prove that t
 messages ask for the same work. This covers
 the November 4 failure in which an exact human reply went to an agent without being
 linked, while an earlier attempt's completion closed the only tracked task.
+
+### Work briefs for spoken captures
+
+Work briefs for spoken captures carry the router's transcript review. A rewritten
+Pebble, Monologue, Alexa or Voice Memos brief requires
+`--transcript-corrections '[{"heard":"quotes","corrected":"codes","confidence":"likely"}]'`
+or an explicit `[]` after review if no terms changed or are doubtful. Confidence is
+`confirmed`, `likely` or `uncertain`. An uncertain term can have a null replacement.
+Each heard phrase must occur in the exact retained message, including when that
+message was routed into a secondary topic. The owner retains the review with the
+request and puts the phrases next to the brief in the receiver's prompt. It preserves
+the input's authorship and the existing answer destination. Verbatim forwarding needs
+no review declaration. A router may still annotate a doubtful term on such a forward
+or on another human Inbox message when the producer did not identify it as speech.
+
 An agent can use `sessions post --thread <message-id> --keep-working` to put a
 quiet update in the Conversation under its own name. An agent who needs Tejas to
 unblock the work can use the blocking-question path.

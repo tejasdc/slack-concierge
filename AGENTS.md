@@ -80,6 +80,8 @@ wording and Tejas's quoted reasons as dated evidence, not current operating auth
 
 ## Session and Inbox obligations
 
+- Rewritten voice work briefs carry a source-bound [transcript review](docs/contracts/native-inbox.md#work-briefs-for-spoken-captures).
+
 - Keep the Inbox in its current Claude Code conversation unless Tejas explicitly
   directs a move; see [Inbox conversation pin](docs/architecture/PROVIDER-STATE-FLOW.md#inbox-conversation-pin).
 - Route agent issue reports through `router-actions.sh report`, which opens the

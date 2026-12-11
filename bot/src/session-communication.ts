@@ -1,4 +1,5 @@
 import {readHeldMessageSnapshot} from './held-message-resolution-capability';
+import {readTranscriptCorrections, TRANSCRIPT_REVIEW_REQUIRED, withTranscriptCorrections} from './transcript-corrections';
 import {isWebChat} from './web-chat';
 import {HELD_RESOLUTION_SCOPE,heldMessageBinding,heldResolutionIsCurrent,heldResolutionProgress} from './held-message-resolution';
 import {adoptContentSource,assertCommunicationContent,assertInputContent,contentReaderHeaders,outsideContentReader,withContentSource} from './lab-content-disclosure';
@@ -39,7 +40,7 @@ import { holdsRequesterPlace } from './requester-place';
 import { BUG_REPORT_OWN_THREAD, followForwardedReply, forwardedReplyFraming, isBugReportInput } from './session-inbox';
 import { followerFraming } from './thread-followers';
 import { requestIdFor as peerRequestId } from './session-peers';
-import { expireQuestionsForFinalReply, fileWorkerNeedInThread, fileWorkerNeedWithoutThread, inboxPostTopicRoot, placeFirstInboxPost, resolveInboxPostPromise, linkForwardedReplyWork, refreshRootMemo, linkInboxDispatchWork, postAgentAnswer, notifyFiledAgentAnswer, recordSessionMessageRoute, releaseFocusForPost, routableMessage, topicOfRoot, topicsCommand } from './session-topics';
+import { expireQuestionsForFinalReply, fileWorkerNeedInThread, fileWorkerNeedWithoutThread, inboxPostTopicRoot, placeFirstInboxPost, resolveInboxPostPromise, linkForwardedReplyWork, refreshRootMemo, linkInboxDispatchWork, postAgentAnswer, notifyFiledAgentAnswer, recordSessionMessageRoute, releaseFocusForPost, routableMessage, routedMessageFor, topicOfRoot, topicsCommand } from './session-topics';
 import type {unfiledReceivedInputs} from './session-topics';
 import { PeerError, type SessionPeers, type PeerActor } from './session-peers';
 import { answersHisOwnMessage, QUIET_REASON_REQUIRED, recordRequesterDecisionReturn, recordTurnOutcome, turnDeclaredByAction, withdrawOpenNeed, type DeclaredTurnOutcome } from './session-turn-outcome';
@@ -2364,6 +2365,7 @@ export class SessionCommunicationCoordinator {
         thread?:string;
         /** Route this exact accepted Inbox message into the addressed session. */
         routeMessageId?:string;
+        transcriptCorrections?:unknown;
         /** A session a new one should consult for context; its address is put in the first input. */
         consult?:string;
         saved?:{kind:'scheduled'|'banked';atMs?:number;expiresAtMs?:number;repeatEveryMs?:number;daily?:{time:string;timeZone:string};quietOnly?:boolean};
@@ -2382,6 +2384,7 @@ export class SessionCommunicationCoordinator {
         action(input.action_id);
         if(input.responseMode!==undefined&&input.responseMode!=='context')throw new Error('Unknown response mode.');
         if(input.responseMode==='context') {
+            if(input.transcriptCorrections!==undefined)throw new Error('Transcript corrections belong to an Inbox work request.');
             if(input.provider||input.role||input.saved||input.after?.length||input.pace?.length||input.return_to_requester
                 ||(!input.address&&!input.peer))
                 throw new Error('Saved context names an existing session without a work request or return destination.');
@@ -2574,7 +2577,22 @@ export class SessionCommunicationCoordinator {
             throw new Error('A thread request needs a one-line summary for its visible handoff.');
         const currentInput=actor.inputId?getAcceptedSessionInput(actor.inputId):null;
         const threadSourceMessageId=routedFrom?.messageId??(threadRoot&&currentInput?.origin==='human'
-            &&inboxThreadRoot(actor.session,currentInput.id)===threadRoot?currentInput.id:input.thread);
+            &&inboxThreadRoot(actor.session,currentInput.id)===threadRoot?currentInput.id:input.thread?.trim());
+        const transcriptMessageId=routedFrom?.messageId??input.thread?.trim();
+        const transcriptRoute=transcriptMessageId?.startsWith('topic-change:')?routedMessageFor(transcriptMessageId):null;
+        const transcriptSourceId=transcriptRoute&&transcriptRoute.destinationMessageId===transcriptMessageId
+            ?transcriptRoute.sourceMessageId:transcriptMessageId;
+        const transcriptSource=transcriptSourceId?getAcceptedSessionInput(transcriptSourceId):null;
+        const transcript=transcriptSource?JSON.parse(transcriptSource.payload_json):null;
+        const voiceCapture=['pebble','monologue','alexa','voice-memo'].includes(transcript?.capture?.source?.kind);
+        const transcriptWork=!!threadRoot&&input.requestedEffect==='work'&&!input.saved&&!bankedForThread
+            &&!!transcriptSource&&(transcriptSource.origin==='human'||(voiceCapture&&!!transcript?.capture?.source?.metadata?.agentSource));
+        const sourceWords=typeof transcript?.text==='string'?transcript.text:'';
+        const corrections=input.transcriptCorrections===undefined?undefined:
+            readTranscriptCorrections(input.transcriptCorrections,transcriptWork?sourceWords:null);
+        const transcriptReview=corrections===undefined?undefined:{sourceInputId:transcriptSource!.id,corrections};
+        const needsTranscriptReview=transcriptWork&&voiceCapture&&!routedFrom&&input.text!==sourceWords&&!transcriptReview;
+        const requestWords=transcriptReview?withTranscriptCorrections(input.text,transcriptReview):input.text;
         if(input.return_to_requester!==undefined&&input.return_to_requester!==true)
             throw new Error('Requester returns must be explicitly enabled.');
         const title=normalizeSessionTitle(input.title);
@@ -2637,10 +2655,11 @@ export class SessionCommunicationCoordinator {
             const retainedPeer=askedPeer?JSON.parse(askedPeer.payload_json):null;
             const originalRequestText=input.requestedEffect==='work'&&(!retainedPeer||typeof retainedPeer.originalRequestText==='string')
                 ?input.text:undefined;
-            if(retainedPeer)input={...input,text:retainedPeer.text??input.text};
+            if(needsTranscriptReview&&!retainedPeer)throw new Error(TRANSCRIPT_REVIEW_REQUIRED);
+            if(retainedPeer)input={...input,text:retainedPeer.text??requestWords};
             else {
                 const history=await this.earlierWork(actor,input,routedFrom?.root??topicRootFor(threadRoot,actor.inputId),null);
-                if(history?.text)input={...input,text:`${history.text}\n\n${input.text}`};
+                input={...input,text:history?.text?`${history.text}\n\n${requestWords}`:requestWords};
             }
             if(input.requestedEffect==='work'){
                 const current=this.authority(live);
@@ -2650,7 +2669,7 @@ export class SessionCommunicationCoordinator {
             return this.peers().ask(this.peerActor(actor),{peer:input.peer,action_id:input.action_id,address:input.address,provider:input.provider,effort:input.effort,escalationReason:input.escalationReason,purpose:input.purpose,providerReason:input.providerReason,project:input.project,title,summary:input.summary,text:input.text,
                 forTask:input.for_task,recoveryOf:input.recovery_of,correctionOf:input.correction_of,
                 requestedEffect:input.requestedEffect,authorityInputId:input.requestedEffect==='work'?sender.authorityInputId:undefined,files:input.files,attachments:input.attachments,captureId:input.captureId,evidence:input.evidence,threadRoot,threadSourceMessageId,returnToRequester:input.return_to_requester,
-                originalRequestText,
+                originalRequestText,transcriptReview,
                 ...(machineNeed?{machineNeed}:{}),
                 ...(routedFrom?{routedFrom}:{})});
         }
@@ -2691,7 +2710,7 @@ export class SessionCommunicationCoordinator {
         if(declaresNone&&requirementIds.length)throw new Error('--requirements none cannot be combined with record ids: name the records this work delivers, or declare none.');
         if(declaresNone&&!saysSomething(noneWhy))throw new Error('--requirements none needs --requirements-why "<why this work delivers none of the thread\'s requirement records>".');
         if(!declaresNone&&input.requirements_why!==undefined)throw new Error('--requirements-why belongs to --requirements none.');
-        const extraWith=(authorityInputId:string|undefined)=>({...(input.attachments?{attachments:input.attachments}:{}),...(input.evidence?{evidence:input.evidence}:{}),...(input.requestedEffect?{requestedEffect:input.requestedEffect}:{}),...(input.purpose?{purpose:input.purpose}:{}),...(input.providerReason?{providerReason:input.providerReason}:{}),...(input.requestedEffect==='work'&&authorityInputId?{authorityInputId}:{}),...(localMachineNeed?{machineNeed:localMachineNeed}:{}),...(routedFrom?{routedMessage:{sourceInputId:routedFrom.messageId},routedFrom}:{})});
+        const extraWith=(authorityInputId:string|undefined)=>({...(transcriptReview?{transcriptReview}:{}),...(input.attachments?{attachments:input.attachments}:{}),...(input.evidence?{evidence:input.evidence}:{}),...(input.requestedEffect?{requestedEffect:input.requestedEffect}:{}),...(input.purpose?{purpose:input.purpose}:{}),...(input.providerReason?{providerReason:input.providerReason}:{}),...(input.requestedEffect==='work'&&authorityInputId?{authorityInputId}:{}),...(localMachineNeed?{machineNeed:localMachineNeed}:{}),...(routedFrom?{routedMessage:{sourceInputId:routedFrom.messageId},routedFrom}:{})});
         const extra=extraWith(sender.authorityInputId);
         const encodedWith=(extra:ReturnType<typeof extraWith>)=>JSON.stringify({ ...(requestedRole?{role:requestedRole}:input.provider?{provider:input.provider}:{address:input.address}),
             ...((requestedRole?requestedTitle:title)===undefined?{}:{title:requestedRole?requestedTitle:title}), text: input.text, after,...(pace.length?{pace}:{}),...extra,...(threadRoot?{thread:threadRoot}:{}),
@@ -2719,6 +2738,7 @@ export class SessionCommunicationCoordinator {
                 throw new Error('Idempotency conflict: this source/action already names a different request.');
             return this.receipt(previous);
         }
+        if(needsTranscriptReview)throw new Error(TRANSCRIPT_REVIEW_REQUIRED);
         let target = input.provider?null:this.address(input.address!);
         const targetSession=target?getSessionById(target.session)!:null;
         if(targetSession)this.dependencies.owner!.assertNewChatgptInput(targetSession);
@@ -2832,10 +2852,10 @@ export class SessionCommunicationCoordinator {
             // The context check comes first, where ChatGPT reads it before the question: at the end of a long
             // question it was read last, and Pro worked first and listed missing context afterwards (Tejas,
             // 2026-11-24: "The first step it has to do is ask for additional context, and only then start processing").
-            const chatgptText = isHisChat ? input.text : `${chatgptRequestLine()}\n\n${input.text}`;
+            const chatgptText = isHisChat ? requestWords : `${chatgptRequestLine()}\n\n${requestWords}`;
             // The Gemini app, like ChatGPT, gets only the asker's words.
             const toGemini=input.provider==='gemini-web'||targetSession?.provider_id==='gemini-web';
-            const firstInput={text:toChatgpt?chatgptText:toGemini?input.text:`Session request ${id} from concierge:${actor.session}. This is agent-authored input within the originating human task, not a new human message. Requested effect: ${input.requestedEffect??'informational'}. Close it with sessions reply ${id}${(input.requestedEffect??'informational')==='work'?' --work-disposition completed|failed|needs_decision':''} --summary "<one line>". ${REQUEST_PROTOCOL_POINTER}\n\n${input.summary?`Summary: ${input.summary}\n\n`:''}${fitNote?`${fitNote}\n\n`:''}${history?.text?`${history.text}\n\n`:''}${requirementText?`${requirementText}\n\n`:''}${input.text}`,...extra,...(input.escalationReason?{escalationReason:input.escalationReason}:{}),...(serviceReply?{delivery:'queue'}:{})};
+            const firstInput={text:toChatgpt?chatgptText:toGemini?requestWords:`Session request ${id} from concierge:${actor.session}. This is agent-authored input within the originating human task, not a new human message. Requested effect: ${input.requestedEffect??'informational'}. Close it with sessions reply ${id}${(input.requestedEffect??'informational')==='work'?' --work-disposition completed|failed|needs_decision':''} --summary "<one line>". ${REQUEST_PROTOCOL_POINTER}\n\n${input.summary?`Summary: ${input.summary}\n\n`:''}${fitNote?`${fitNote}\n\n`:''}${history?.text?`${history.text}\n\n`:''}${requirementText?`${requirementText}\n\n`:''}${requestWords}`,...extra,...(input.escalationReason?{escalationReason:input.escalationReason}:{}),...(serviceReply?{delivery:'queue'}:{})};
             if(routedFrom)firstInput.text=`This request carries Tejas’s exact Inbox message ${routedFrom.messageId} into this session. Reply to this request; the answer appears under that message in its original thread.\n\n${firstInput.text}`;
             if(input.provider) {
                 const created=this.dependencies.owner!.createRequestTarget({sourceInputId:sourceInput!,sourceRunId:nativeRunId(actor.turn),requestId:id,provider:input.provider,effort:input.effort,escalationReason:input.escalationReason,project:input.project,projectLocation,title,summary:input.summary,smallTask:input.smallTask,codexNativeTestFaultDeadlineMs:input.codexNativeTestFaultDeadlineMs,outside:input.outside,onRunner:input.onRunner,standingRole,implementation:input.implementation,firstInput,saved:input.saved});

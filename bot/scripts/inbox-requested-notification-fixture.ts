@@ -10,7 +10,7 @@ for(const words of ['Why do you notify me with this?','You already notify me abo
 const scratch=mkdtempSync(join(tmpdir(),'concierge-requested-notification-'));
 Object.assign(process.env,{CONCIERGE_STATE_DIR:scratch,CONCIERGE_CAPTURE_STATE_DIR:join(scratch,'capture'),CONCIERGE_TEST_MODE:'1',CONCIERGE_TEST_AUTHORIZATION:LEGACY_TOPIC_COMPLETION_TEST_AUTHORIZATION});
 const [{db,claimNextQueuedTurn,markTurnProviderAdmissionIntended,acknowledgeTurnProviderInput},{SessionOwner},{SessionCommunicationCoordinator},
- {nativeRunId,updateSessionMetadata,recordSessionEvent,retainSessionInput},{topicsCommand},{hasPendingThreadNotification}]=await Promise.all([
+ {getAcceptedSessionInput,nativeRunId,updateSessionMetadata,recordSessionEvent,retainSessionInput},{topicsCommand},{hasPendingThreadNotification}]=await Promise.all([
  import('../src/state'),import('../src/session-owner'),import('../src/session-communication'),import('../src/session-inputs'),import('../src/session-topics'),import('../src/thread-notifications')]);
 const errors:unknown[]=[];
 const owner=new SessionOwner({available:()=>true,wake:()=>{},steer:()=>false,stop:async()=>false},scratch);
@@ -30,11 +30,12 @@ try{
  const finishRouting=(inputId:string)=>recordTurnOutcome({eventId:`outcome:routed:${inputId}`,
    sessionId:inboxId,turnId:router.actor.turnId,inputId,outcome:'done',text:null});
  const area=topicsCommand(router.actor,{verb:'area.create',action_id:'area',name:'Question notification checks'}).area;
- const capture=(text:string,origin:'human'|'agent'='human',replyToMessage?:object)=>{
-  const id=randomUUID();retainSessionInput({id,sessionId:inboxId,scope:'surface:thinkering',actionId:id,kind:'input',origin,payload:{text,replyToMessage}});
+ const capture=(text:string,origin:'human'|'agent'='human',replyToMessage?:object,spoken=false)=>{
+  const id=randomUUID();retainSessionInput({id,sessionId:inboxId,scope:'surface:thinkering',actionId:id,kind:'input',origin,
+    payload:{text,replyToMessage,...(spoken?{capture:{id,source:{kind:'monologue',id}}}:{})}});
   recordSessionEvent({eventId:`admitted:${id}`,sessionId:inboxId,inputId:id,kind:'inbox_capture',payload:{}});return id;
  };
- const root=capture('Notify me when the answer is ready.');
+ const root=capture('Explain why Gmail quotes do not appear above the keyboard. Notify me when the answer is ready.','human',undefined,true);
  const topic=topicsCommand(router.actor,{verb:'create',action_id:'topic',title:'Answer delivery',roots:[root],area_ids:[area.id]}).topic.topicId;
  const place=(id:string)=>topicsCommand(router.actor,{verb:'place',action_id:`place:${id}`,topic_id:topic,roots:[id]});
  assert.equal(hasPendingThreadNotification(inboxId,root),true,'Explicit human request arms delivery');
@@ -45,7 +46,17 @@ try{
  assert.equal(db.query('SELECT 1 FROM inbox_thread_notifications WHERE input_id=?').get(note),null);
  assert.equal(db.query('SELECT 1 FROM inbox_thread_notifications WHERE input_id=?').get(agent),null);
  const target=await owner.create({clientActionId:randomUUID(),provider:'codex',purpose:'chat'});
- const request=await communication.ask({source:router.source,action_id:'dispatch',address:target.session.address,thread:root,summary:'Answer the question',text:'Answer the retained question while repairing the issue.',requestedEffect:'work'});
+ const brief={source:router.source,action_id:'dispatch',address:target.session.address,thread:root,summary:'Answer the question',text:'Explain why Gmail codes do not appear above the keyboard.',requestedEffect:'work' as const};
+ await assert.rejects(communication.ask(brief),/Review the voice transcript/);
+ await assert.rejects(communication.ask({...brief,transcriptCorrections:[{heard:'keys',corrected:'codes',confidence:'likely'}]}),/must appear verbatim/);
+ const corrections=[{heard:'quotes',corrected:'codes',confidence:'likely'}];
+ const request=await communication.ask({...brief,transcriptCorrections:corrections});
+ const delivered=JSON.parse(getAcceptedSessionInput(request.target_input_id!)!.payload_json);
+ assert.deepEqual(delivered.transcriptReview,{sourceInputId:root,corrections});
+ assert.ok(delivered.text.includes('- Heard "quotes" → "codes" (likely)\n\n'+brief.text));
+ assert.ok(!delivered.text.includes('Explain why Gmail quotes'));
+ assert.equal((await communication.ask({...brief,transcriptCorrections:corrections})).request_id,request.request_id);
+ await assert.rejects(communication.ask({...brief,transcriptCorrections:[]}),/Idempotency conflict/);
  await communication.idle();const worker=run();
  const rings=()=>db.query("SELECT event_id,created_at,payload_json FROM session_owner_events WHERE kind='needs_you' AND json_extract(payload_json,'$.requestedNotification')=1 ORDER BY sequence")
    .all().map((row:any)=>({...JSON.parse(row.payload_json),eventId:row.event_id,createdAtUtc:row.created_at}));
