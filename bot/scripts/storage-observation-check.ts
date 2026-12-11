@@ -94,6 +94,10 @@ try {
   const readDeclared = ownerSource.lastIndexOf('const read=', searchRead);
   assert.ok(readDeclared > 0 && ownerSource.slice(readDeclared, searchRead).includes('awaitingOutside(async()=>{'),
     'the search read is awaited as outside work');
+  // A read that timed out was rerun on the owner loop and froze every page for 153 s
+  // (2026-12-11 07:11 UTC). The owner's search entrance answers from the reader or refuses.
+  const ownerSearch = ownerSource.slice(readDeclared, ownerSource.indexOf('async searchRead(', searchRead));
+  assert.ok(!ownerSearch.includes('this.localSearch('), 'the owner never runs a session search on its own loop');
 
   // Embeddings come from the embedding engine, another process. The first requirements read after
   // his taste profile changed waited 10.4 s for it with no loop lag and no ledger call, and was
