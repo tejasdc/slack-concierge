@@ -828,8 +828,11 @@ managed terminal launcher also holds `unscoped.lock` for legacy selectors and in
 managed fresh noninteractive print turns take no transcript lock. The host retirement tool takes
 the matching UUID shard and `unscoped.lock` exclusively and nonblocking while it revalidates and
 unlinks a candidate. Lock files in `/run/lock/concierge-claude-transcripts` are stable host
-coordination state: never truncate or prune them. A missing or unsafe lock directory refuses a
-server operation that needs a transcript lock. This fence covers the source-file race; it does not
+coordination state: never truncate or prune them. A missing directory is created lazily with
+root ownership and mode `0700`; an existing directory is never repaired or chmodded, and an
+unsafe directory refuses a server operation that needs a transcript lock. Legacy `--continue`
+and non-UUID `--resume` selectors take only the unscoped lock; Concierge does not guess an archive
+path for them. This fence covers the source-file race; it does not
 change account selection, archive custody, or Mac behavior. Check its real `flock` boundary with
 `bun run bot/scripts/claude-transcript-lock-check.ts`.
 Claude Code retention is a separate host operation. The sweep also affects non-transcript data

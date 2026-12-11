@@ -9,7 +9,7 @@ import {agentLedgerImageCommand} from '../src/agent-ledger-image-boundary';
 import {API_CREDITS_ACCOUNT,apiCreditsConfigDir,apiCreditsEnvironment} from '../src/claude-api-route';
 import {applyClaudeHomeSignIn,claudeHomeHasFileSignIn,claudeHomeRecordedAccount,claudeStatusAccount,usableClaudeToken} from '../src/claude-token-login';
 import {restoreArchivedClaudeTranscript} from '../src/claude-archive-resume';
-import {acquireClaudeTranscriptLock,usesServerClaudeTranscriptArchive,type ClaudeTranscriptLock} from '../src/claude-transcript-lock';
+import {acquireClaudeTranscriptLock,claudeTranscriptLockTarget,usesServerClaudeTranscriptArchive,type ClaudeTranscriptLock} from '../src/claude-transcript-lock';
 
 // When the owner places a launch on a runner, it names the account, not a path: the path is the
 // runner's own (runner-provider-accounts.ts). Passed through unresolved, Claude found no sign-in at
@@ -137,11 +137,9 @@ const exactResume=(()=>{
 // Managed fresh --print turns have no prior transcript to protect.
 let transcriptLock:ClaudeTranscriptLock|null=null;
 if(await usesServerClaudeTranscriptArchive(join(homedir(),'.claude'))){
-  const legacySessionSelector=args.some(arg=>arg==='--continue'||arg==='-c'||arg==='--fork-session'
-    ||arg==='--resume'||arg==='-r'||arg.startsWith('--resume=')||arg.startsWith('-r'));
-  const managedFreshPrint=!exactResume&&!legacySessionSelector&&args.includes('--print');
-  if(exactResume)transcriptLock=await acquireClaudeTranscriptLock(exactResume);
-  else if(!managedFreshPrint)transcriptLock=await acquireClaudeTranscriptLock(null,{unscoped:true});
+  const target=claudeTranscriptLockTarget(args,exactResume);
+  if(target?.kind==='uuid')transcriptLock=await acquireClaudeTranscriptLock(target.sessionUUID);
+  else if(target?.kind==='unscoped')transcriptLock=await acquireClaudeTranscriptLock(null,{unscoped:true});
 }
 const managedApiCreditsLaunch=process.env.CONCIERGE_CLAUDE_ROUTE===API_CREDITS_ACCOUNT&&!process.env.CONCIERGE_CLAUDE_LAUNCH_PARENT_PID;
 const passthrough=['auth','config','doctor','update','mcp','plugin','agents','setup-token'].includes(firstCommandArg??'')
