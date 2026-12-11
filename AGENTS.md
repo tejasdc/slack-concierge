@@ -125,6 +125,8 @@ wording and Tejas's quoted reasons as dated evidence, not current operating auth
   [filing before stopping](docs/contracts/native-inbox.md#filing-before-stopping),
   and [requested phone delivery](docs/contracts/requested-phone-notifications.md)
   for quiet partial replies and explicit delivery when work settles.
+- The Mac updater's [disk warning](docs/runbooks/MAC-DISK-MAINTENANCE.md#pressure-exchange-state-card)
+  warns again about renewed urgent pressure even within the same early episode.
 
 - The server owner keeps the standing Reader sorting watch armed. Late Reader
   shares retain their source and arrival times in the Inbox byline. See

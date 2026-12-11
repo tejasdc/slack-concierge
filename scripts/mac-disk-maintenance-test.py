@@ -234,6 +234,33 @@ class Maintenance(unittest.TestCase):
         self.assertEqual(calls, [(1, 19, False), (1, 21, False), (1, 26, True)])
         self.assertEqual(json.loads((self.root / 'mac-disk-pressure.json').read_text())['pending'], [])
 
+    def test_existing_early_episode_warns_on_both_urgent_descents(self):
+        state = self.root / 'mac-disk-pressure.json'
+        state.write_text(json.dumps({'episode': 19, 'low': True, 'pending': []}))
+        with patch.object(m, 'send_pressure') as send:
+            for free in (11, 0, 15, 11, 16, 11, 7, 0):
+                m.low_space(self.root, free * m.GIB)
+        self.assertEqual([(call.args[0], call.args[2], call.kwargs['urgent']['urgentCrossing'])
+                          for call in send.call_args_list], [(19, False, 1), (19, False, 2)])
+        self.assertEqual(json.loads(state.read_text())['urgentPending'], [])
+
+    def test_urgent_only_first_notice_survives_refusal_and_later_crossing(self):
+        state = self.root / 'mac-disk-pressure.json'
+        with patch.object(m, 'send_pressure', side_effect=OSError('old server or missing receipt')):
+            for free in (10, 17):
+                with self.assertRaises(OSError):
+                    m.low_space(self.root, free * m.GIB)
+        pressure = json.loads(state.read_text())
+        self.assertEqual(pressure['pending'], [])
+        self.assertEqual(pressure['urgentPending'], [
+            {'episode': 1, 'urgentCrossing': 1, 'observedFreeBytes': 10 * m.GIB}])
+        with patch.object(m, 'send_pressure') as send:
+            m.low_space(self.root, 8 * m.GIB)
+        self.assertEqual([(call.args[2], call.kwargs['urgent']['urgentCrossing'],
+                           call.kwargs['urgent']['observedFreeBytes'] // m.GIB)
+                          for call in send.call_args_list], [(True, 1, 10), (False, 2, 8)])
+        self.assertEqual(json.loads(state.read_text())['urgentPending'], [])
+
     def test_failed_rotation_keeps_all_history_and_interruption_does_not_age_again(self):
         log = self.root / 'concierge.log'
         log.write_bytes(b'current' * 100)
