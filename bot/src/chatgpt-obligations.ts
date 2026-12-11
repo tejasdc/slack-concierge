@@ -735,6 +735,18 @@ export function recordChatGptReturnReceipt(input:{eventId:string;returnInputId:s
     answerReturnInputId:input.returnInputId,evidence:{eventId:input.eventId,returnInputId:input.returnInputId}});
 }
 
+type ChatGptAnswerEvent={request_id:string;kind:string;payload_json:string;superseded_by_event_id:string|null};
+/** The retained final that carries an answer. A question asked on this machine keeps it in the
+ * communication ledger; one a peer answered (a Mac ask that ChatGPT on the server took) keeps it
+ * in the peer event ledger. Both are written once and never rewritten, so either is the exact
+ * bytes a tool read supplied. */
+export function chatGptAnswerEvent(eventId:string):ChatGptAnswerEvent|null {
+  return db.query(`SELECT request_id,kind,payload_json,superseded_by_event_id FROM session_communication_events WHERE event_id=?`)
+    .get(eventId) as ChatGptAnswerEvent|null
+    ??db.query(`SELECT request_id,kind,payload_json,superseded_by_event_id FROM session_peer_events WHERE event_id=?`)
+      .get(eventId) as ChatGptAnswerEvent|null;
+}
+
 /** Prepare proof for the exact bytes supplied by a supported tool read. The asker must
  * explicitly confirm it; issuance alone neither closes the duty nor acknowledges a provider. */
 export function recordChatGptToolRead(input:{obligationId:string;askerSessionId:number;sourceInputId:string;
@@ -743,9 +755,7 @@ export function recordChatGptToolRead(input:{obligationId:string;askerSessionId:
   if(!obligation||obligation.asker_session_id!==input.askerSessionId||obligation.active_request_id!==input.requestId
     ||obligation.answer_event_id!==input.eventId||!['return_pending','resolution_pending'].includes(obligation.state))
     throw new Error('This exact ChatGPT answer is not available for a tool-read receipt.');
-  const event=db.query(`SELECT event_id,request_id,kind,status,payload_json,superseded_by_event_id FROM session_communication_events
-    WHERE event_id=?`).get(input.eventId) as {event_id:string;request_id:string;kind:string;status:string;payload_json:string;
-      superseded_by_event_id:string|null}|null;
+  const event=chatGptAnswerEvent(input.eventId);
   if(!event||event.request_id!==input.requestId||event.kind!=='final'||event.superseded_by_event_id)
     throw new Error('The answer event is not the current final for this exact request.');
   const digest=createHash('sha256').update(event.payload_json).digest('hex');
@@ -784,8 +794,7 @@ export function validateChatGptToolRead(input:{receiptId:string;obligationId:str
     ||proof.answerEventId!==input.answerEventId||proof.sourceInputId!==input.sourceInputId||proof.sourceRunId!==input.sourceRunId)
     throw new Error('The tool-read receipt does not match this exact answer and source.');
   const obligation=db.query('SELECT * FROM session_chatgpt_obligations WHERE obligation_id=?').get(input.obligationId) as ObligationRow|null;
-  const event=db.query(`SELECT request_id,kind,payload_json,superseded_by_event_id FROM session_communication_events WHERE event_id=?`)
-    .get(input.answerEventId) as {request_id:string;kind:string;payload_json:string;superseded_by_event_id:string|null}|null;
+  const event=chatGptAnswerEvent(input.answerEventId);
   if(!obligation||obligation.asker_session_id!==input.askerSessionId||obligation.active_request_id!==proof.requestId
     ||obligation.answer_event_id!==input.answerEventId||!['return_pending','resolution_pending'].includes(obligation.state)
     ||!event||event.request_id!==proof.requestId||event.kind!=='final'||event.superseded_by_event_id

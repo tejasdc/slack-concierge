@@ -102,7 +102,7 @@ import {CURRENT_SOL_MODEL,isAstraModel,modelDisplayName,providerDisplayName} fro
 import type {ProviderId} from './state';
 
 const SOL_LABEL=modelDisplayName(CURRENT_SOL_MODEL);
-import {admitChatGptAttachmentCorrection,admitChatGptContextFollowUp,admitChatGptObligation,bindDirectChatGptTaskSource,chatGptAnswerCommand,chatGptAttachmentCorrectionPending,chatGptObligationForAttempt,classifyLegacyChatGptAsk,holdUnmessageableChatGptAsker,migrateOpenLegacyChatGptAsks,openChatGptObligations,recordChatGptAttemptResult,recordChatGptOriginalRequeued,recordChatGptReturnReceipt,recordChatGptToolRead,reconcileCanceledChatGptObligations,reconcileHandoffChatGptObligations,requireChatGptTaskDisposition,requireChatGptTaskResolved,resolveChatGptAnswer,resolveChatGptTask,resumeMessageableChatGptAsker,validateChatGptToolRead,withdrawCanceledChatGptAttempt,type ChatGptObligationRow} from './chatgpt-obligations';
+import {admitChatGptAttachmentCorrection,admitChatGptContextFollowUp,admitChatGptObligation,bindDirectChatGptTaskSource,chatGptAnswerCommand,chatGptAttachmentCorrectionPending,chatGptObligationForAttempt,classifyLegacyChatGptAsk,holdUnmessageableChatGptAsker,migrateOpenLegacyChatGptAsks,openChatGptObligations,recordChatGptAttemptResult,recordChatGptOriginalRequeued,recordChatGptReturnReceipt,recordChatGptToolRead,chatGptAnswerEvent,reconcileCanceledChatGptObligations,reconcileHandoffChatGptObligations,requireChatGptTaskDisposition,requireChatGptTaskResolved,resolveChatGptAnswer,resolveChatGptTask,resumeMessageableChatGptAsker,validateChatGptToolRead,withdrawCanceledChatGptAttempt,type ChatGptObligationRow} from './chatgpt-obligations';
 import { AWAITING_INSPECTION, PROMPT_ANSWER_REMINDER_MS, PROMPT_ANSWER_OVERDUE_MS, REMINDERS_SINCE_MS, STILL_WAITING_AFTER_MS, STILL_WAITING_MINUTES, updateDraining, replyCommand, reportBackNotice, strandedStep, stalledNotice, tellWorkerCanceled, cancelQueuedWithdrawnRequest, endRepeatingScheduleForInput, waitingOnLiveRequest, waitingOnDependency, sessionWillWake, type OwedRequest } from './request-liveness';
 import { KEEP_WORKING_STUCK_REASON, KEEP_WORKING_WAKE_PREFIX, OWNER_ACTOR, keepWorkingState, recordKeepWorking, stopReminderText, wakeText } from './keep-working';
 import { PROGRESS_NOTIFICATION_REFUSAL, REQUEST_PROTOCOL_POINTER } from './request-protocol';
@@ -1944,26 +1944,34 @@ export class SessionCommunicationCoordinator {
             if(actor.session!==outside.target_session_id)throw new Error('Request is outside this session.');
             return this.externalGet(outside.agent_name,input.request_id);
         }
-        if (this.dependencies.peers && !this.local(input.request_id) && (this.dependencies.peers.owns(input.request_id) || this.dependencies.peers.hasDelivery(input.request_id)))
-            return this.dependencies.peers.get(this.peerActor(actor), input.request_id);
+        if (this.dependencies.peers && !this.local(input.request_id) && (this.dependencies.peers.owns(input.request_id) || this.dependencies.peers.hasDelivery(input.request_id))) {
+            const receipt=this.dependencies.peers.get(this.peerActor(actor), input.request_id);
+            // A Mac question that ChatGPT on the server answered is a peer request here; its asking
+            // run reads the answer the same way and needs the same read receipt to account for it
+            // before its queued return can arrive (2026-12-11, Mac repair run 473).
+            return this.dependencies.peers.owns(input.request_id)?this.withChatGptToolRead(actor,input.request_id,receipt):receipt;
+        }
         const row = this.row(input.request_id);
         if (!holdsRequesterPlace(actor.session,row.source_session_id) && actor.session !== row.target_session_id)
             throw new Error('Request is outside this session.');
-        const receipt=this.receipt(row);
+        return this.withChatGptToolRead(actor,input.request_id,this.receipt(row));
+    }
+    /** The asking run that reads its own settled ChatGPT answer gets a read receipt bound to that
+     * run, so it can account for the answer without waiting for the queued return. */
+    private withChatGptToolRead<T extends object>(actor:Actor,requestId:string,receipt:T):T|(T&{tool_read_receipt:ReturnType<typeof recordChatGptToolRead>}) {
         const obligation=db.query(`SELECT * FROM session_chatgpt_obligations WHERE active_request_id=? AND asker_session_id=?
-          AND state IN ('return_pending','resolution_pending')`).get(input.request_id,actor.session) as ChatGptObligationRow|null;
+          AND state IN ('return_pending','resolution_pending')`).get(requestId,actor.session) as ChatGptObligationRow|null;
         if(obligation&&actor.inputId){
             const source=getAcceptedSessionInput(actor.inputId);
             const currentRun=nativeRunId(actor.turn);
             const taskBound=obligation.task_kind==='direct_input'
                 ?source?.id===obligation.task_id||!!db.query('SELECT 1 FROM session_chatgpt_direct_task_inputs WHERE task_input_id=? AND source_input_id=?').get(obligation.task_id,source?.id)
                 :source?.request_id===obligation.task_id;
-            const answerEvent=obligation.answer_event_id?db.query(`SELECT 1 FROM session_communication_events
-                WHERE event_id=? AND request_id=? AND kind='final' AND superseded_by_event_id IS NULL`)
-                .get(obligation.answer_event_id,input.request_id):null;
-            if(source?.session_id===actor.session&&taskBound&&answerEvent){
+            const answerEvent=obligation.answer_event_id?chatGptAnswerEvent(obligation.answer_event_id):null;
+            if(source?.session_id===actor.session&&taskBound&&answerEvent?.request_id===requestId
+                &&answerEvent.kind==='final'&&!answerEvent.superseded_by_event_id){
                 const read=recordChatGptToolRead({obligationId:obligation.obligation_id,askerSessionId:actor.session,
-                    sourceInputId:source.id,sourceRunId:currentRun,requestId:input.request_id,eventId:obligation.answer_event_id!,now:this.now()});
+                    sourceInputId:source.id,sourceRunId:currentRun,requestId,eventId:obligation.answer_event_id!,now:this.now()});
                 return {...receipt,tool_read_receipt:read};
             }
         }

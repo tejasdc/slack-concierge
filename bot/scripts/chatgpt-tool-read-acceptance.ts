@@ -15,12 +15,15 @@ process.env.CONCIERGE_TEST_AUTHORIZATION=CHATGPT_TOOL_READ_ACCEPTANCE_TEST_AUTHO
 
 const [{db,claimNextQueuedTurn,markTurnProviderAdmissionIntended,acknowledgeTurnProviderInput,finishTurn},{SessionOwner},
   {SessionCommunicationCoordinator},{nativeRunId,retainSessionInput,enqueueSessionInput},
-  {admitChatGptObligation,migrateOpenLegacyChatGptAsks,recordChatGptAttemptResult}]=await Promise.all([
-  import('../src/state'),import('../src/session-owner'),import('../src/session-communication'),import('../src/session-inputs'),import('../src/chatgpt-obligations')]);
+  {admitChatGptObligation,migrateOpenLegacyChatGptAsks,recordChatGptAttemptResult},{SessionPeers}]=await Promise.all([
+  import('../src/state'),import('../src/session-owner'),import('../src/session-communication'),import('../src/session-inputs'),import('../src/chatgpt-obligations'),
+  import('../src/session-peers')]);
 
 const errors:unknown[]=[];
 const owner=new SessionOwner({available:()=>true,wake:()=>{},stop:async()=>false,steer:()=>false},scratch);
-const communication=new SessionCommunicationCoordinator({owner,isOwnerAlive:()=>true,onError:error=>errors.push(error)});
+// Never started: the peer ledger is read in place and nothing here contacts another machine.
+const peers=new SessionPeers({self:'mac',clients:new Map(),owner,onError:error=>errors.push(error),isOwnerAlive:()=>true});
+const communication=new SessionCommunicationCoordinator({owner,peers,isOwnerAlive:()=>true,onError:error=>errors.push(error)});
 owner.communication=communication;
 
 function run(expectedSession:number,excluded:number[]=[]){
@@ -119,6 +122,30 @@ try{
     'retrying explicit confirmation returns the retained disposition');
   assert.throws(()=>answer('confirm-tool-read',active.source,'tool-read-chatgpt-request','tool-read-chatgpt-event','changed-receipt'),
     'a retry cannot change the confirmed receipt');
+  // A Mac question that ChatGPT on the server answered lives in the peer ledger. The same asking
+  // run reads it and accounts for it while its return is still queued behind that run.
+  const peerRequest='tool-read-peer-chatgpt-request',peerEvent='tool-read-peer-chatgpt-event';
+  db.query(`INSERT INTO session_peer_requests(request_id,peer,source_session_id,source_turn_id,source_input_id,action_id,payload_json,payload_hash,
+    remote_session_id,remote_address,remote_operation_id,status,outcome,due_at_ms,created_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+    .run(peerRequest,'cloud',askerId,active.turnId,active.inputId,'chatgpt-peer',JSON.stringify({provider:'chatgpt',text:'Peer question',answerGuaranteeVersion:1}),
+      createHash('sha256').update(peerRequest).digest('hex'),'concierge:1','cloud/session:fixture','fixture-operation','settled','answered',0,Date.now());
+  db.query(`INSERT INTO session_peer_events(event_id,request_id,kind,payload_json,status,created_at_ms) VALUES(?,?,'final',?,'recorded',?)`)
+    .run(peerEvent,peerRequest,JSON.stringify({outcome:'answered',text:'Exact peer ChatGPT answer bytes'}),Date.now());
+  admitChatGptObligation({requestId:peerRequest,task,askerSessionId:askerId,question:'Peer question',targetSessionId:'cloud/concierge:1',now:Date.now()});
+  recordChatGptAttemptResult({requestId:peerRequest,outcome:'answered',answerEventId:peerEvent,now:Date.now()});
+  const peerRead=(communication.get({source:active.source,request_id:peerRequest}) as any).tool_read_receipt;
+  assert.ok(peerRead?.readReceiptId,'the asking run reading its peer-answered request gets the same read receipt');
+  assert.equal(peerRead.answerEventId,peerEvent);
+  assert.throws(()=>communication.get({source:other.source,request_id:peerRequest}),/outside this session/);
+  assert.throws(()=>answer('peer-wrong-actor',other.source,peerRequest,peerEvent,peerRead.readReceiptId));
+  const peerPayload=(db.query('SELECT payload_json FROM session_peer_events WHERE event_id=?').get(peerEvent) as {payload_json:string}).payload_json;
+  db.query('UPDATE session_peer_events SET payload_json=? WHERE event_id=?').run(JSON.stringify({text:'changed'}),peerEvent);
+  assert.throws(()=>answer('peer-changed-bytes',active.source,peerRequest,peerEvent,peerRead.readReceiptId));
+  db.query('UPDATE session_peer_events SET payload_json=? WHERE event_id=?').run(peerPayload,peerEvent);
+  answer('confirm-peer-tool-read',active.source,peerRequest,peerEvent,peerRead.readReceiptId);
+  assert.deepEqual(db.query('SELECT state,answer_return_input_id FROM session_chatgpt_obligations WHERE obligation_id=?').get(peerRequest),
+    {state:'resolved',answer_return_input_id:null},'the peer answer resolves without claiming its return arrived');
+  assert.deepEqual(db.query('SELECT status,accepted_input_id FROM session_peer_events WHERE event_id=?').get(peerEvent),{status:'recorded',accepted_input_id:null});
   const nativeSession=await owner.create({clientActionId:randomUUID(),provider:'codex',purpose:'chat',firstInput:{text:'Native return control'} });
   const nativeSessionId=Number(nativeSession.session.id.slice(10));
   const nativeActive=run(nativeSessionId);
@@ -172,7 +199,7 @@ try{
   }
   console.log(JSON.stringify({fixture:'chatgpt-tool-read-acceptance',status:'passed',toolReadHandled:true,
     providerReturnStillUnacknowledged:true,nativeReturnPreserved:true,wrongActorEventAndBytesRefused:true,
-    originalTaskCompleted:true,unrelatedObligationOpen:true,queuedReturnUnchanged:true}));
+    peerAnswerHandledInRun:true,originalTaskCompleted:true,unrelatedObligationOpen:true,queuedReturnUnchanged:true}));
 }finally{
   communication.stop();
   db.close();
