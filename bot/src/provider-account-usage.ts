@@ -363,6 +363,7 @@ async function readClaude(force = false): Promise<ProviderUsage> {
     const accounts: AccountUsage[] = [];
     for (const profile of profiles) {
       if (accounts.some(account => account.label === profile.label)) continue;
+      const signInCheckStartedAt=new Date().toISOString();
       const signIn = await macClaudeSignIn(profile.label);
       if (signIn !== "signed-in") {
         const kept = signIn === "unverified" ? previous.get(profile.label) : null;
@@ -371,7 +372,7 @@ async function readClaude(force = false): Promise<ProviderUsage> {
           problem: signIn === "signed-out" ? "This sign-in stopped working. It needs signing in again."
             : "Claude sign-in could not be confirmed on this machine.",
           ...(signIn === "signed-out" ? { signedOut: true } : {}),
-          readAt: kept && !kept.viaPeer ? kept.readAt ?? null : null,
+          readAt: signIn==="signed-out"?signInCheckStartedAt:kept&&!kept.viaPeer?kept.readAt??null:null,
           usageCredits: null, apiCredits: null });
         continue;
       }

@@ -7,7 +7,7 @@ import {requestApiResponse} from './router-request-client';
 import {LAUNCH_REFUSED_EXIT,LAUNCH_REFUSED_MARKER} from '../src/claude-launch-refusal';
 import {agentLedgerImageCommand} from '../src/agent-ledger-image-boundary';
 import {API_CREDITS_ACCOUNT,apiCreditsConfigDir,apiCreditsEnvironment} from '../src/claude-api-route';
-import {applyClaudeHomeSignIn,claudeHomeHasFileSignIn,claudeHomeRecordedAccount,claudeHomeSignInStatus,claudeStatusAccount,usableClaudeToken} from '../src/claude-token-login';
+import {applyClaudeHomeSignIn,claudeHomeHasFileSignIn,claudeHomeRecordedAccount,claudeHomeSignInStatus,usableClaudeToken} from '../src/claude-token-login';
 import {restoreArchivedClaudeTranscript} from '../src/claude-archive-resume';
 import {acquireClaudeTranscriptLock,claudeTranscriptLockTarget,usesServerClaudeTranscriptArchive,type ClaudeTranscriptLock} from '../src/claude-transcript-lock';
 
@@ -190,7 +190,8 @@ if(!passthrough){
     // invariant says per-account folder wins when both resolve to the same account; before
     // this fix the launcher's search started at defaultHome and would match it first, so
     // the launcher's binding resolution disagreed with `canTakeWork`'s home selection.
-    const homes=[...names.map(name=>join(root,'.claude-accounts',name)),defaultHome];
+    const homes=names.map(name=>join(root,'.claude-accounts',name));
+    if(process.platform!=='darwin'||!homes.some(home=>claudeHomeRecordedAccount(home)))homes.push(defaultHome);
     // F3-deep (2026-11-19): check the dispatcher-signed binding BEFORE reading the JSONL
     // `session-owner` header. If Concierge recorded a binding for this session UUID, the
     // header is informational and the binding wins. See bot/src/claude-session-binding.ts
@@ -214,7 +215,7 @@ if(!passthrough){
     const perHomeDiagnostics: string[] = [];
     try {
       const bindingResponse=await requestApiResponse(`/sessions/v1/auth/claude-resume-binding?sessionUUID=${encodeURIComponent(exactResume)}`);
-      const binding=(bindingResponse as any)?.binding;
+      const binding=bindingResponse.ok?bindingResponse.result?.binding:null;
       if(binding?.accountLabel===API_CREDITS_ACCOUNT){
         // An API-credit conversation resumes on the key in its own folder, never on a sign-in.
         Object.assign(environment,apiCreditsEnvironment());
@@ -248,7 +249,7 @@ if(!passthrough){
             else env.CLAUDE_CONFIG_DIR=home;
             applyClaudeHomeSignIn(env,home);
             const status=spawnSync(executable,['auth','status'],{env,encoding:'utf8',timeout:15_000});
-            if(status.status!==0||claudeStatusAccount(JSON.parse(status.stdout??'{}'),home)!==email){
+            if(claudeHomeSignInStatus(status.stdout??'',status.status,home,email)!=='signed-in'){
               perHomeDiagnostics.push(`${home}: auth status did not confirm login as ${email}`);
               continue;
             }
@@ -360,12 +361,11 @@ if(!passthrough){
         else env.CLAUDE_CONFIG_DIR=home;
         applyClaudeHomeSignIn(env,home);
         const status=spawnSync(executable,['auth','status'],{env,encoding:'utf8',timeout:15_000});
-        const identity=JSON.parse(status.stdout??'{}');
-        if(status.status===0&&identity.loggedIn===true&&['claude.ai','oauth_token'].includes(identity.authMethod)&&identity.apiProvider==='firstParty'
-          &&claudeStatusAccount(identity,home)===config.emailAddress&&typeof identity.configDirectory==='string'&&realpathSync(identity.configDirectory)===realpathSync(home)){
+        const signIn=claudeHomeSignInStatus(status.stdout??'',status.status,home,config.emailAddress);
+        if(signIn==='signed-in'){
           matches.push(home);
         }else{
-          headerPerHomeDiagnostics.push(`${home}: auth status did not confirm login (status=${status.status}, loggedIn=${identity.loggedIn}, method=${identity.authMethod})`);
+          headerPerHomeDiagnostics.push(`${home}: auth status did not confirm login (${signIn})`);
         }
       }catch(perHomeError){
         headerPerHomeDiagnostics.push(`${home}: ${perHomeError instanceof Error?perHomeError.message:String(perHomeError)}`);

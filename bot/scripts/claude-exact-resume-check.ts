@@ -20,9 +20,12 @@ chmodSync(fake,0o755);
 const macPlatform=join(root,'mac-platform.ts');
 writeFileSync(macPlatform,"Object.defineProperty(process,'platform',{value:'darwin'});");
 let macChoiceFixture=false;
+let macBindingFixture=false;
 let macAlternativeAvailable=true;
 const macExclusions:string[][]=[];
 const server=Bun.serve({port:0,fetch:request=>{
+  if(macBindingFixture&&new URL(request.url).pathname.endsWith('/claude-resume-binding'))
+    return Response.json({binding:{accountLabel:'original@example.test'}});
   if(!macChoiceFixture)return Response.json({choice:{account:'original@example.test',home:accountHome}});
   const excluded=new URL(request.url).searchParams.getAll('exclude');
   macExclusions.push(excluded);
@@ -101,6 +104,17 @@ try{
   result=await run(['--continue','-p','continued']); assert.equal(result.code,0,result.error);
   const continued=JSON.parse(readFileSync(log,'utf8').trim().split('\n').at(-1)!); assert.equal(continued.home,home);
   macChoiceFixture=true;
+  macBindingFixture=true;
+  writeFileSync(join(accountHome,'.account-email'),'original@example.test');
+  writeFileSync(join(root,'.claude.json'),JSON.stringify({
+    oauthAccount:{accountUuid:'terminal',organizationUuid:'org',emailAddress:'original@example.test'},
+  }));
+  writeFileSync(transcript,JSON.stringify({type:'session-owner',sessionId:id,accountUuid:'terminal',organizationUuid:'org'})+'\n');
+  result=await run(['--resume',id,'-p','bound'],true);
+  assert.equal(result.code,0,result.error);
+  assert.equal(JSON.parse(readFileSync(log,'utf8').trim().split('\n').at(-1)!).home,accountHome);
+  assert.deepEqual(macExclusions,[],'the exact binding wins over the Terminal header and current choice');
+  macBindingFixture=false;
   const beforeReselection=count();
   result=await run(['-p','reselected'],true);
   assert.equal(result.code,0,result.error);

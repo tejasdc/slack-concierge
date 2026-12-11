@@ -41,7 +41,13 @@ const home=process.env.CLAUDE_CONFIG_DIR,token=process.env.CLAUDE_CODE_OAUTH_TOK
 if(args[0]==='auth'&&args[1]==='status'){
   if(token)console.log(JSON.stringify({loggedIn:true,authMethod:'oauth_token',apiProvider:'firstParty',configDirectory:home}));
   else if(existsSync(home+'/.credentials.json'))console.log(JSON.stringify({loggedIn:true,authMethod:'claude.ai',apiProvider:'firstParty',email:readFileSync(home+'/.account-email','utf8').trim(),configDirectory:home}));
-  else{console.log(JSON.stringify({loggedIn:false}));process.exit(1);}
+  else{
+    if(existsSync(home+'/.hold-auth')){
+      await Bun.write(home+'/.auth-observed','');
+      while(!existsSync(home+'/.return-auth'))await Bun.sleep(5);
+    }
+    console.log(JSON.stringify({loggedIn:false,authMethod:'none',apiProvider:'firstParty',configDirectory:home}));process.exit(1);
+  }
 }else if(args[0]==='setup-token'){
   if(!process.stdin.isTTY){process.exit(0);}
   process.stdin.setRawMode(true);
@@ -125,6 +131,7 @@ assert.equal(run.home,both);assert.equal(run.token,null);
 passed('(e) a nested claude from a token turn drops the parent token and runs on the chosen home\'s own sign-in');
 choice='only@example.test';run=await nested(['-p','hello']);
 assert.equal(run.home,only);assert.equal(run.token,OLD);
+choice='both@example.test';
 run=await nested(['-p','--resume','11111111-1111-4111-8111-111111111111','hello']);
 assert.equal(run.home,only);assert.equal(run.token,OLD);
 passed('a nested claude choosing or resuming on the token home gets that home\'s own token');
@@ -212,4 +219,60 @@ passed('a second refusal two minutes later stops the token without rewriting its
 fileClaudeToken(only,'only@example.test',NEW);
 assert.equal(usableClaudeToken(only)?.token,NEW);
 passed('a newer token is untouched by the refusal of the old one');
+
+// Use the actual chooser with disposable Linux files standing in for Mac homes.
+Object.defineProperty(process,'platform',{value:'darwin'});
+delete process.env.CONCIERGE_TURN_RUNNER;
+const {setClaudeKeychainProbeForTesting}=await import('../src/claude-keychain');
+const {forgetAccountFiles}=await import('../src/account-files-memo');
+const {selectClaudeAccount,claudeHomeSignedOut}=await import('../src/provider-account-selection');
+const {usageAttempt,recordUsageExhaustion}=await import('../src/provider-usage');
+setClaudeKeychainProbeForTesting(()=>44);
+const missing=home('missing','missing@example.test',{});
+forgetAccountFiles();
+db.query(`DELETE FROM ${table} WHERE provider='claude-code'`).run();
+prepareRunnerClaudeAccountHome(both);
+dispatch.markClaudeHomeVerified(only);
+dispatch.markClaudeHomeVerified(both);
+selectClaudeAccount('only','only@example.test');
+const reset=Date.now()+86_400_000;
+recordUsageExhaustion(usageAttempt('claude-code','opus[1m]','only@example.test'),reset);
+assert.equal((await dispatch.chooseClaudeLaunch('opus[1m]',[]))?.account,'both@example.test');
+assert.equal(claudeHomeSignedOut(missing),true);
+assert.equal((db.query("SELECT count(*) AS n FROM repair_notices WHERE key LIKE 'claude-signin:missing@example.test:%'").get() as {n:number}).n,1);
+passed('Mac launch skips a model refusal even without usage and renews a named home with a missing Keychain item');
+
+const older=new Date(Date.now()-60_000).toISOString();
+db.query(`INSERT OR REPLACE INTO ${table}(provider,observed_at,usage_json) VALUES('claude-code',?,?)`).run(older,
+  JSON.stringify({observedAt:older,problem:null,accounts:[{label:'only@example.test',current:true,windows:[],signedOut:true,readAt:older}]}));
+assert.equal((await dispatch.chooseClaudeLaunch('opus[1m]',['only@example.test']))?.account,'both@example.test');
+db.query(`UPDATE ${table} SET usage_json=? WHERE provider='claude-code'`).run(JSON.stringify({
+  observedAt:older,problem:null,accounts:[{label:'both@example.test',current:false,windows:[],signedOut:true,readAt:older}],
+}));
+assert.equal((await dispatch.chooseClaudeLaunch('opus[1m]',['only@example.test']))?.account,'both@example.test');
+dispatch.markClaudeHomeRefused(both,false);
+assert.equal(await dispatch.chooseClaudeLaunch('opus[1m]',['only@example.test']),null);
+dispatch.markClaudeHomeVerified(both);
+recordUsageExhaustion(usageAttempt('claude-code','opus[1m]','both@example.test'),reset);
+await assert.rejects(dispatch.chooseClaudeLaunch('opus[1m]',['only@example.test']),{clearsAtMs:reset});
+passed('Mac launch considers an alternate without a usage row, preserves capability proof, and reports its allowance reset');
+
+const racing=home('racing','racing@example.test',{});
+writeFileSync(join(racing,'.hold-auth'),'');
+forgetAccountFiles();
+const pendingChoice=dispatch.chooseClaudeLaunch('opus[1m]',['only@example.test','both@example.test']);
+try {
+  const deadline=Date.now()+5_000;
+  while(!existsSync(join(racing,'.auth-observed'))&&Date.now()<deadline)await Bun.sleep(5);
+  assert.ok(existsSync(join(racing,'.auth-observed')),'the probe observed the old signed-out login');
+  home('racing','racing@example.test',{credentials:true});
+  prepareRunnerClaudeAccountHome(racing);
+  dispatch.markClaudeHomeVerified(racing);
+} finally {
+  writeFileSync(join(racing,'.return-auth'),'');
+}
+assert.equal(await pendingChoice,null,'the launch must discard evidence superseded during the probe');
+assert.equal(claudeHomeSignedOut(racing),false,'a late negative cannot revoke a replacement login');
+assert.equal((await dispatch.chooseClaudeLaunch('opus[1m]',['only@example.test','both@example.test']))?.account,'racing@example.test');
+passed('Mac launch retains a new verified login across an older negative probe');
 process.exit(0);

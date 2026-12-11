@@ -58,7 +58,7 @@ import {
   type RefusalProvider,
   type RefusalRecord,
 } from "./account-refusal-cache";
-import { claudeHomeProven, claudeHomeSignedOut } from "./provider-account-selection";
+import { claudeHomeProven, claudeHomeSignedOut, readClaudeHomeProvenAt } from "./provider-account-selection";
 import { codexAccountIdForLabel } from "./provider-accounts";
 import { claudeRefusalAttributedToAnotherAccount } from "./provider-usage";
 import { db } from "./state";
@@ -207,7 +207,9 @@ export function canTakeWork(
   const canonicalModel = provider === "claude-code" ? claudeUsageAllowanceModel(model) : model;
 
   // Step 1b — Account-reading-level signed-out verdict.
-  if (accountUsage?.signedOut) {
+  const proofAt=provider==="claude-code"&&homePath!==undefined?readClaudeHomeProvenAt(homePath):null;
+  const signOutReadAt=reading.readAtMs??Date.parse(usage?.observedAt??"");
+  if (accountUsage?.signedOut && !(proofAt!==null&&proofAt>signOutReadAt)) {
     return makeVerdict(false, "signed-out", null,
       "latest reading says credentials are invalid",
       { home: homePath, liveRootMirror, signedIn: false, readingReadAtMs: reading.readAtMs ?? undefined });
@@ -269,7 +271,7 @@ export function canTakeWork(
 
   // Step 4 — Proven-attempt override. If the home ran a real turn recently, allow one attempt.
   if (provider === "claude-code" && homePath !== undefined) {
-    const provenAt = readClaudeHomeProvenAt(homePath);
+    const provenAt = proofAt;
     if (provenAt !== null && (now - provenAt) < HOME_PROOF_WINDOW_MS) {
       return makeVerdict(true, "proven-attempt", null,
         `home proved by real turn at ${new Date(provenAt).toISOString()}`,
@@ -378,11 +380,6 @@ function resolveHomeFor(provider: ProviderId, label: string): HomeView {
   if (result.kind === "ambiguous") return { kind: "none" };
   if (result.kind === "new-account-in-live-root") return { kind: "new-account-in-live-root", path: result.record.liveRoot };
   return { kind: "resolved", path: result.record.canonicalHome, liveRootMirror: result.record.liveRootMirror };
-}
-
-function readClaudeHomeProvenAt(home: string): number | null {
-  const row = db.query("SELECT proven_at_ms FROM claude_home_proof WHERE home = ?").get(home) as { proven_at_ms: number } | null;
-  return row ? row.proven_at_ms : null;
 }
 
 function refusalFor(provider: ProviderId, label: string, model: string, _accountUsage: AccountUsage | null, now: number): RefusalRecord | null {
