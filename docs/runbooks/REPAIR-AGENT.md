@@ -15,7 +15,11 @@ delivery receipt in one transaction. Concierge then steers the input into the
 running repair session or queues it for the next turn. A later pass picks up the
 same accepted input if Pause or an interruption held its dispatch. The separate
 sign-in renewal request can still reach the Mac browser worker while repair is
-paused. To verify that the repair agent received a notice, check its linked turn
+paused. If that request could not be created (on the Mac, the first pass after
+startup can run before session communication accepts requests), each later pass
+sends it again with the same identity until it exists, for as long as the notice
+holds back new renewals (30 minutes); after that, a sign-in that still fails
+raises a fresh notice. To verify that the repair agent received a notice, check its linked turn
 or steered message for provider acknowledgement.
 
 The stuck-answer check counts results and stall notices still owed to a requester.
