@@ -1896,8 +1896,12 @@ export class SessionOwner {
     }).immediate();
     if(!batch)return 0;
     const {retained,pending}=batch;
-    const admitted=this.dispatch(retained);
-    this.sendSignInRenewals(session,admitted,pending);
+    let admitted=retained;
+    try {
+      admitted=this.dispatch(retained);
+    } finally {
+      this.sendSignInRenewals(session,admitted,pending);
+    }
     return pending.length;
   }
   /**

@@ -118,6 +118,23 @@ try {
   assert.equal(await owner.deliverRepairNotices(),0);
   assert.deepEqual(localRenewals,[SIGNIN_WORKER.address]);
 
+  // A failure inserting the repair turn happens after receipt custody. Its
+  // separate renewal still goes out, and retrying dispatch keeps the same input.
+  liveRepairTurn=null;
+  const blockedRenewal='claude-signin:second@example.test:456';
+  recordRepairNotice(db,{key:blockedRenewal,kind:'claude_signin_expired',text:'Renewal during a queue failure'});
+  db.exec(`CREATE TEMP TRIGGER fixture_refuse_repair_turn BEFORE INSERT ON turns
+    WHEN NEW.session_id = ${repair.id} BEGIN SELECT RAISE(ABORT,'fixture turn failure'); END`);
+  await assert.rejects(owner.deliverRepairNotices(),/fixture turn failure/);
+  assert.deepEqual(localRenewals,[SIGNIN_WORKER.address,SIGNIN_WORKER.address]);
+  const blockedId=receipt(blockedRenewal).delivered_input_id!;
+  assert.equal(getAcceptedSessionInput(blockedId)?.turn_id,null);
+  db.exec('DROP TRIGGER fixture_refuse_repair_turn');
+  assert.equal(await owner.deliverRepairNotices(),0);
+  assert.equal(receipt(blockedRenewal).delivered_input_id,blockedId);
+  assert.ok(getAcceptedSessionInput(blockedId)?.turn_id);
+  assert.deepEqual(localRenewals,[SIGNIN_WORKER.address,SIGNIN_WORKER.address]);
+
   // A mixed batch takes its ID from the non-renewal notice and remains valid
   // provenance at the actual Mac peer entrance for its renewal request.
   const incoming={requestId:randomUUID(),origin:{peer:'cloud',sessionId:'concierge:1',inputId:pausedId,runId:'fixture-run'},

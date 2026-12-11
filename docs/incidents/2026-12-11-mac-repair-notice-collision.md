@@ -36,10 +36,12 @@ Keep earlier inputs and receipts intact.
   the truncation boundary, and a newer Wi-Fi notice.
 - **Action:** force a receipt write failure and retry. Send another batch with a
   sign-in renewal while the repair session is paused, then let it resume.
+  Force a turn insertion failure after accepting a separate renewal notice.
 - **Expected:** both waiting notices reach one queued input for the bound repair
   session. No partial queue items or receipts survive the failed attempt. The
   original input and receipt stay intact and the second successful pass queues
-  nothing. Renewal reaches the separate browser worker while repair is paused.
-  A running repair session receives the accepted health input by steering.
+  nothing. Renewal reaches the separate browser worker during Pause and after
+  the turn insertion failure. The next pass dispatches the same accepted
+  repair input. A running repair session receives its input by steering.
 - **Replayable offline:** yes. Run `bun run scripts/repair-notice-delivery-fixture.ts`
   from `bot`.
