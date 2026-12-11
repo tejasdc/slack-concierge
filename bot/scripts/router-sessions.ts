@@ -58,6 +58,7 @@ router-actions.sh sessions edit-reason --reason "<why this turn still needs its 
 router-actions.sh sessions codex-maintenance --required-commit <full-sha> [--resume-operation <runtime:id>] <source-flags> --action-id A
 router-actions.sh sessions ask --outside --project <registered-project> [--provider <codex alias>] [--effort <level>] --session-name <title> --summary "<one line>" [--thread <message-id>] <source-flags> --action-id A [--file <path> ...] [--text-file F | -- <text>]
 router-actions.sh sessions ask --provider chatgpt [--effort light|medium|high|extra-high|pro] [--chatgpt-project <https://chatgpt.com/g/g-p-…/project|g-p-id>] [--his-chat] [--session-name <title>] [--for-task <kind>:<exact-id>] [--recovery-of <original-request-id> (missing-context follow-up only)] <source-flags> --action-id A [--file <path> ...] [--text-file F | -- <text>]
+router-actions.sh sessions ask --provider gemini-web [--session-name <title>] <source-flags> --action-id A [--text-file F | -- <text>]  (a new chat in his Gemini app; it gets only your words, has no tools or project, and its whole answer is the reply. Continue it, or any imported Gemini chat, with sessions ask <address>)
 router-actions.sh sessions ask <original-chatgpt-address> --for-task <kind>:<exact-id> --correction-of <original-request-id> <source-flags> --action-id A --summary "<one line>" --file <corrected-path> -- <original question>
 router-actions.sh sessions ask --peer mac --machine-need "<ios-native|mac-app|mac-file|mac-screen|messages|human-mac|browser-fallback>:<specific reason>" [--server-attempt-url <URL> --server-attempt-failure "<observed server failure>" (browser-fallback only)] --provider <alias> --project <peer-project> [--effort <level>] --session-name <title> <source-flags> --action-id A -- <text>
 router-actions.sh sessions open <http(s)-link> [--on mac] [--browser chrome|safari|default] <source-flags> --action-id A
@@ -1360,7 +1361,7 @@ export function parseRouterSessionsArgs(argv: string[], environment: NodeJS.Proc
   // A one-line summary goes first on every request and final reply: what the reader sees before the body.
   const summary=flags.get('--summary')?.trim();
   if(summary!==undefined&&(summary.length>200||summary.includes('\n')))invalid('--summary is one line of at most 200 characters.');
-  if(operation==='ask'&&!contextOnly&&provider!=='chatgpt'&&!flags.has('--peer')&&!summary)invalid('ask needs --summary "<one line saying what you ask>"; the recipient and Tejas see it before your words.');
+  if(operation==='ask'&&!contextOnly&&provider!=='chatgpt'&&provider!=='gemini-web'&&!flags.has('--peer')&&!summary)invalid('ask needs --summary "<one line saying what you ask>"; the recipient and Tejas see it before your words.');
   if(also.length&&paths.length)invalid('--also sends one answer to several requests; attach files already retained with --attachment, or send the files with one request.');
   if(also.length&&partial)invalid('--also closes other requests with this one final answer; a partial reply names one request.');
   // A misplaced answer mark never stops the answer itself from being sent; the owner applies the
@@ -1378,7 +1379,7 @@ export function parseRouterSessionsArgs(argv: string[], environment: NodeJS.Proc
   if(operation==='reply'&&!partial&&notify&&!message.trim())invalid('--notify requires a new reply message with words.');
   const answerView=flags.get('--answer-view');
   if(answerView&&!['summary','full'].includes(answerView))invalid('--answer-view is summary or full.');
-  if(operation==='ask'&&(role?(!!identity||!!provider||!!project||!!peer||savedKind==='banked'):provider!==undefined?(provider!=='chatgpt'&&provider!=='auto'&&!parseProviderSelector(provider)||identity!==undefined):!identity?.trim())) {
+  if(operation==='ask'&&(role?(!!identity||!!provider||!!project||!!peer||savedKind==='banked'):provider!==undefined?(provider!=='chatgpt'&&provider!=='gemini-web'&&provider!=='auto'&&!parseProviderSelector(provider)||identity!==undefined):!identity?.trim())) {
     invalid('ask requires a discovered address, --role, or --provider with a supported alias; choose one destination.');
   }
   if(implementation){
@@ -1394,15 +1395,16 @@ export function parseRouterSessionsArgs(argv: string[], environment: NodeJS.Proc
     invalid('--role selects its existing session or creates it in its agent project; these new-session options cannot be combined with it.');
   if(flags.has('--route-message')&&flags.has('--thread'))invalid('--route-message owns one message destination; do not also name an Inbox thread.');
   if(smallTask&&(provider!=='auto'||peer||identity))invalid('--small-task requires a new local Automatic session.');
-  if(outside&&(identity||peer||savedKind||provider==='chatgpt'||provider==='auto'||!project))
+  if(outside&&(identity||peer||savedKind||provider==='chatgpt'||provider==='gemini-web'||provider==='auto'||!project))
     invalid('--outside starts a new Codex session on this machine: give --project (and optionally a Codex --provider alias), not an address, --peer, ChatGPT, Automatic or saved work.');
   if(codexNativeTestUntil!==undefined&&(!project||identity||role||peer||selectedProvider!=='codex'
     ||outside||onRunner||savedKind||implementation||!Number.isSafeInteger(codexNativeTestDeadlineMs)||codexNativeTestDeadlineMs!<=Date.now()))
     invalid('--codex-native-test-until requires a new local, unsaved Codex session and a finite future ISO-8601 deadline.');
   if(!provider&&!role&&(project||effort))invalid('--project and --effort require new session creation.');
-  if(provider&&provider!=='chatgpt'&&!project)invalid(peer?'New coding sessions on a peer require --project from sessions projects --peer <instance>.':'New coding sessions require --project from sessions projects.');
+  if(provider&&provider!=='chatgpt'&&provider!=='gemini-web'&&!project)invalid(peer?'New coding sessions on a peer require --project from sessions projects --peer <instance>.':'New coding sessions require --project from sessions projects.');
   if(peer&&(after.length||pace.length))invalid('A peer request cannot wait on --after-request or --after-settled.');
   if(provider==='chatgpt'&&project)invalid('ChatGPT accepts no project.');
+  if(provider==='gemini-web'&&(project||effort))invalid('Gemini accepts no project or effort; the Gemini app chooses its model.');
   if(flags.has('--recovery-of')&&!flags.get('--for-task'))invalid('--recovery-of needs the exact --for-task obligation.');
   if(flags.has('--resume-source-input')!==flags.has('--resume-source-run'))invalid('Resuming a frozen ask needs both --resume-source-input and --resume-source-run.');
   if(flags.has('--correction-of')&&(!flags.get('--for-task')||!identity||provider||flags.has('--recovery-of')||paths.length===0||custody.length))
@@ -1422,7 +1424,7 @@ export function parseRouterSessionsArgs(argv: string[], environment: NodeJS.Proc
   if(flags.has('--time-zone')&&!daily)invalid('--time-zone needs --daily-at.');
   const scheduledAt=daily?nextDailyWallClock(Date.now(),daily):Date.parse(flags.get('--at')??'');
   if(savedKind) {
-    if((!role&&(!provider||provider==='chatgpt'||!title))||identity||peer||after.length)
+    if((!role&&(!provider||provider==='chatgpt'||provider==='gemini-web'||!title))||identity||peer||after.length)
       invalid('Saved work needs a standing role or a named new local coding session.');
     if(savedKind==='scheduled'&&(!Number.isFinite(scheduledAt)||scheduledAt<=Date.now()))
       invalid('schedule requires --at with a future ISO-8601 time or --daily-at with a local time.');

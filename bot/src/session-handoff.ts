@@ -1,4 +1,5 @@
 import {createHash,randomUUID} from 'node:crypto';
+import {isWebChat} from './web-chat';
 import {readFile,readdir,stat} from 'node:fs/promises';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
@@ -72,7 +73,7 @@ function ledgerItems(sessionId:number):Item[] {
     const turn=request.target_input_id?db.query('SELECT t.provider_input_acknowledged_at,t.provider_turn_id,t.status FROM session_inputs i LEFT JOIN turns t ON t.id=i.turn_id WHERE i.id=?').get(request.target_input_id) as any:null;
     const target=getSessionById(request.target_session_id);
     items.push({id:`sent:${request.request_id}`,kind:'sent',ref:request.request_id,holder,target:canonical(request.target_session_id),status:request.status,
-      doNotRedispatch:!!turn?.provider_input_acknowledged_at||!!turn?.provider_turn_id||target?.provider_id==='chatgpt',
+      doNotRedispatch:!!turn?.provider_input_acknowledged_at||!!turn?.provider_turn_id||isWebChat(target?.provider_id),
       ...(undeliveredRequestState(requestRow(request.request_id))??{})});
   }
   // A worker can settle a request before its final return reaches the asker. That return is
@@ -359,7 +360,7 @@ export async function proposeHandoff(input:{actorSession:number;inputId:string;r
   assertInboxMove(source,{provider:selected.provider},input.inputId);
   const refused=escalationReason(input.model??selected.model,input.reason,humanChoseTopModel(input.inputId,input.model??selected.model??''));
   if(refused)throw new Error(refused);
-  if(selected.provider==='chatgpt')throw new Error('ChatGPT cannot acknowledge a handoff.');
+  if(isWebChat(selected.provider))throw new Error('A web chat cannot acknowledge a handoff.');
   const effort=input.effort?normalizeReasoningEffort(input.effort):selector.effort;
   if(input.effort&&!effort)throw new Error('Invalid reasoning effort.');
   const places=requesterPlacesHeldBy(input.actorSession);

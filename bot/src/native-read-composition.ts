@@ -1,10 +1,11 @@
 import {db,getChannel,type SessionRow} from './state';
+import {isWebChat,GEMINI_WEB_MODEL} from './web-chat';
 import {sessionMetadata} from './session-inputs';
 import {SessionOwner,type SessionOwnerRuntime} from './session-owner';
 import {providers} from './providers';
 import {ProviderHistoryPageClient} from './provider-history-page-client';
 import {readClaudeCachedMessage,readCodexHistoryMessage} from './provider-history';
-import {SessionCapabilityClient,chatGptCapabilities} from './session-capability-client';
+import {SessionCapabilityClient,chatGptCapabilities,geminiWebCapabilities} from './session-capability-client';
 import {thinkeringConfigured} from './thinkering-capability-target';
 import {CHATGPT_THINKING_LEVELS,HIS_CHATGPT_PREFIX,PROVIDER_ALIASES} from './aliases';
 import {peerSettings} from './session-peers';
@@ -37,10 +38,11 @@ export function createNativeReadComposition(defaultCwd:string,capabilitySocket:s
   const runtime:SessionOwnerRuntime={
     wake(){throw new Error('READ_ONLY');},steer(){throw new Error('READ_ONLY');},
     async stop(){throw new Error('READ_ONLY');},
-    available:provider=>provider==='chatgpt'?!!capabilityClient:!!providers[provider]&&providers[provider].capabilities?.send!==false,
+    available:provider=>isWebChat(provider)?!!capabilityClient:!!providers[provider]&&providers[provider].capabilities?.send!==false,
     peerForPath:path=>configuredPeers.peers.find(peer=>peer.paths.some(prefix=>path.startsWith(prefix)))?.name??null,
     requestReceipt:readRequestReceipt,
     capabilities:session=>{
+      if(session.provider_id==='gemini-web'&&capabilityClient)return {...geminiWebCapabilities,recover:true,models:[GEMINI_WEB_MODEL],attachments:[]};
       if(session.provider_id==='chatgpt'&&capabilityClient)return {...chatGptCapabilities,recover:true,
         models:['chat','work',...CHATGPT_THINKING_LEVELS,...CHATGPT_THINKING_LEVELS.map(level=>HIS_CHATGPT_PREFIX+level)],attachments:['*/*']};
       const provider=providers[session.provider_id],restricted=sessionMetadata(session).interactionPolicy==='consultation-only';
@@ -55,6 +57,11 @@ export function createNativeReadComposition(defaultCwd:string,capabilitySocket:s
         if(!sessionMetadata(session).nativeBinding)return null;
         if(!capabilityClient)throw new Error('ChatGPT history capability unavailable.');
         return capabilityClient.history({...readRef(session),cursor,limit},AbortSignal.timeout(CAPABILITY_READ_WAIT_MS));
+      }
+      if(session.provider_id==='gemini-web'){
+        if(!sessionMetadata(session).nativeBinding)return null;
+        if(!capabilityClient)throw new Error('Gemini history capability unavailable.');
+        return capabilityClient.geminiHistory({...readRef(session),cursor,limit},AbortSignal.timeout(CAPABILITY_READ_WAIT_MS));
       }
       const provider=providers[session.provider_id];
       if(!provider?.history||!session.agent_session_uuid)return null;

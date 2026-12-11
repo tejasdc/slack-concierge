@@ -1265,6 +1265,12 @@ one argument after `--`; the helper preserves its exact bytes. Missing values,
 repeated scalar flags, repeated dependency IDs, and extra positionals fail
 before contacting the service.
 
+His Gemini app is a provider too: `sessions ask --provider gemini-web [--session-name <title>] --
+<words>` starts a chat there (no `--project`, `--effort` or files), and `sessions ask <address>`
+continues it or any imported Gemini chat. Only your words are typed, so mark ones he did not
+dictate "(an agent, not Tejas)". See
+[Gemini app sessions](../architecture/PROVIDER-SESSIONS.md#gemini-app-sessions-gemini-web).
+
 For explicit human intent such as “ask ChatGPT for this information,” and for research and
 second opinions (the model-selection skill's "big guns", [decision: chatgpt-pro-is-the-big-guns]),
 the admitted agent uses the same ask command with `--provider chatgpt` instead of an address:

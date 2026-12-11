@@ -141,6 +141,8 @@ const MODEL_LABELS: Record<SelectableModel, string> = {
  * Superseded, not selectable: these never appear in a picker.
  */
 const RETIRED_MODEL_LABELS: Record<string, string> = {
+  // The Gemini app chooses its own model.
+  "gemini-app": "Gemini",
   "gemini-3.1-pro-high": "Gemini 3.1 Pro",
   "claude-opus-5": "Claude Opus 5",
   "gpt-5.6-sol": "GPT-5.6 Sol",
@@ -175,6 +177,7 @@ const PROVIDER_LABELS: Record<ProviderId | 'gemini', string> = {
   antigravity: "Gemini",
   gemini: "Gemini Takeout",
   chatgpt: "ChatGPT",
+  "gemini-web": "Gemini",
 };
 
 /** A provider he can read; an unknown or missing provider is null, never another provider's name. */
@@ -336,6 +339,7 @@ export const PROVIDER_DEFAULT_REASONING_EFFORT: Record<ProviderId, ReasoningEffo
   codex: "medium",
   "claude-code": undefined,
   antigravity: undefined,
+  "gemini-web": undefined,
 };
 
 // Aliases choose a model only. `cc-fast`, `cc-medium`, `cx-fast`, and
@@ -372,7 +376,7 @@ export const AUTOMATIC_PROVIDER_ALIASES = {
   'claude-code': 'cc-opus',
   codex: 'cx-sol',
   antigravity: 'google',
-} as const satisfies Record<Exclude<ProviderId, 'chatgpt'>, ProviderAliasKey>;
+} as const satisfies Record<Exclude<ProviderId, 'chatgpt'|'gemini-web'>, ProviderAliasKey>;
 
 /**
  * A moved session keeps its model tier: top is Claude Opus/Fable and Codex Sol/Astra, middle is Claude
@@ -398,7 +402,7 @@ export function modelTier(model: string | null | undefined): ModelTier | null {
   if (/haiku|terra/.test(value)) return "small";
   return null;
 }
-export function aliasKeepingTier(targetProvider: Exclude<ProviderId, "chatgpt">, sourceModel: string | null | undefined): ProviderAliasKey {
+export function aliasKeepingTier(targetProvider: Exclude<ProviderId, "chatgpt" | "gemini-web">, sourceModel: string | null | undefined): ProviderAliasKey {
   const tier = modelTier(sourceModel);
   return targetProvider === "antigravity" || !tier ? AUTOMATIC_PROVIDER_ALIASES[targetProvider] : TIER_ALIASES[targetProvider][tier];
 }

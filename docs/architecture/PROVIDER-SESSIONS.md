@@ -37,6 +37,24 @@ Run capability tokens and competing API credentials remain excluded, and consult
 remain disabled. The release's runner-account check guards this identity boundary. See the
 [consultation login failure](../incidents/2026-11-12-consultation-used-default-login.md).
 
+### Gemini app sessions (`gemini-web`)
+
+`gemini-web` (shown "Gemini") is a conversation in his Gemini app, run like ChatGPT: a web chat
+with no tools, project, files, stop, steering or fork, whose whole turn is its reply
+(`bot/src/web-chat.ts`; which providers are web chats comes from the provider contract). Concierge
+admits the run and records custody as `capability-host`; Thinkering's
+`/session-capabilities/v1/gemini-web/{start,observe,reconcile,history}` types it into the server's
+signed-in Chrome **once under the run id** and reads the answer back from Gemini's own record, so a
+retried start, a restart of either service or a recover control never sends a second message.
+`GEMINI_SEND_FAILED` (Send never pressed) retries within the usual budget, `GEMINI_NOT_SENT` waits,
+and `GEMINI_SEND_UNCONFIRMED` is only ever read again. The app picks the model (`gemini-app`); the
+binding is `{accountScope:'gemini:tejastej.dc@gmail.com', sessionId:'c_<hex>'}`.
+
+An imported Gemini app chat (source `gemini`, `conversation:c_<hex>`) becomes a `gemini-web` session
+bound to that chat when it is imported, so asking its address continues it; one chat has one
+session. AI Mode threads and loose Takeout activity stay read-only evidence under `gemini`. New
+chats: `sessions ask --provider gemini-web -- <words>`; only the asker's words are typed.
+
 ### Antigravity sessions
 
 Each Concierge instance can run Google's Antigravity CLI as a third native agent provider. A new

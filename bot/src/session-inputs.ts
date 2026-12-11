@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import {geminiChatId,GEMINI_WEB_MODEL,GEMINI_WEB_ACCOUNT_SCOPE} from './web-chat';
 import { db, executionChanged, finishTurn, settleTurnDependencies, getSessionById, type ProviderId, type SessionRow } from './state';
 import {DEFAULT_CHATGPT_THINKING,DEFAULT_HIS_CHATGPT_THINKING,HIS_CHATGPT_PREFIX,isHisChatGpt,resolveProviderAlias,resolveProviderDefault} from './aliases';
 import {purposeLine} from './session-purpose';
@@ -185,7 +186,7 @@ export function humanNamedSession(sessionId:number):boolean {
  * continued conversation is its opening words; a session with neither is refused.
  */
 export function createNativeSession(provider:ProviderId|'gemini', metadata:NativeSessionMetadata&{summary:string|undefined}):SessionRow {
-  if(provider==='gemini'&&(metadata.origin!=='imported'||metadata.source?.provider!=='gemini'||metadata.nativeBinding))
+  if(provider==='gemini'&&(geminiChatId(metadata.source)||metadata.origin!=='imported'||metadata.source?.provider!=='gemini'||metadata.nativeBinding))
     throw new Error('Gemini is available only as read-only imported evidence.');
   if(metadata.standingRole==='inbox'&&currentInboxHolder())throw new Error(INBOX_PIN_REFUSAL);
   if(provider==='claude-code'&&claudeAllowanceHeld())throw new Error(CLAUDE_ALLOWANCE_HOLD_MESSAGE);
@@ -475,7 +476,8 @@ export function enqueueSessionInput(inputId:string) {
       : DEFAULT_CHATGPT_THINKING;
     const currentDefault=session.provider_id==='codex'?resolveProviderDefault('codex'):
       session.provider_id==='antigravity'?resolveProviderAlias('google'):
-      session.provider_id==='chatgpt'?{model:defaultChatGptModel,reasoning_effort:null}:null;
+      session.provider_id==='chatgpt'?{model:defaultChatGptModel,reasoning_effort:null}:
+      session.provider_id==='gemini-web'?{model:GEMINI_WEB_MODEL,reasoning_effort:null}:null;
     const inserted=db.query(`INSERT INTO turns(session_id,slack_user_msg_ts,user_text,status,turn_kind,accepted_input_id,
       requested_by_user_id,provider_model,reasoning_effort,replay_text,queue_priority)
       VALUES(?,NULL,?,'queued','native',?,?,?,?,?,?)`).run(input.session_id,text,input.id,input.origin,

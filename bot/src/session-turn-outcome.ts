@@ -1,4 +1,5 @@
 import {db,executionChanged,getSessionById} from './state';
+import {isWebChat} from './web-chat';
 import {getAcceptedSessionInput,sessionMetadata,updateSessionMetadata,nativeRunId,recordSessionEvent} from './session-inputs';
 import {inboxThreadRoot} from './session-inbox';
 import {questionsDeclaredByRun,readsForTurn,waitingQuestionsFiledByRun,type ReadingText} from './session-topics';
@@ -227,7 +228,7 @@ export function recordResultTurnOutcome(result:{turnId:number;sessionId:number;i
   // Recording the outcome must never fail delivery of the answer it came with.
   const inputId=answeredInput(result.turnId,result.inputId);
   if(turnDeclaredByAction(result.turnId,session.id,inputId))return;
-  const declared:{outcome:DeclaredTurnOutcome;question?:string;message:string}|undefined=session.provider_id==='chatgpt'?{outcome:'done',message:result.text}:result.turnOutcome;
+  const declared:{outcome:DeclaredTurnOutcome;question?:string;message:string}|undefined=isWebChat(session.provider_id)?{outcome:'done',message:result.text}:result.turnOutcome;
   if(!declared)return;
   // A turn that answers his own message and ends `done` by marker, with no stated reason, is
   // raised to `response`: silence about his message needs the reason the action demands, and

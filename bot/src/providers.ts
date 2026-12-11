@@ -124,11 +124,10 @@ class ClaudeCodeProvider implements AgentProvider {
   }
 }
 
-class UnavailableChatGPTProvider implements AgentProvider {
-  id: ProviderId = "chatgpt";
+class UnavailableWebChatProvider implements AgentProvider {
+  constructor(readonly id: ProviderId, name: string) { this.capabilities.reason = `The ${name} capability adapter is not configured.`; }
   capabilities: ProviderCapabilities = { send: false, stop: false, steer: false, consultation: false,
-    history: false, fork: false, forkBoundary: null, consultationFork: false,
-    reason: "The native ChatGPT capability adapter is not configured." };
+    history: false, fork: false, forkBoundary: null, consultationFork: false, reason: null };
 
   async run(): Promise<RunResult> {
     throw new ProviderCapabilityUnavailableError("send", this.capabilities.reason!);
@@ -159,7 +158,8 @@ export const providers: Record<ProviderId, AgentProvider> = {
   codex: new CodexProvider(),
   "claude-code": new ClaudeCodeProvider(),
   antigravity: new AntigravityProvider(),
-  chatgpt: new UnavailableChatGPTProvider(),
+  chatgpt: new UnavailableWebChatProvider("chatgpt", "ChatGPT"),
+  "gemini-web": new UnavailableWebChatProvider("gemini-web", "Gemini"),
 };
 
 export function providerFromText(

@@ -45,7 +45,7 @@ export function providerTroubleText(status:number|null,offer:OutageFact=null):st
 
 /** ChatGPT's own words for why nothing was sent, without its code prefix, or null. */
 function chatGptHoldReason(reason:string):string|null {
-  const match=/\bCHATGPT_[A-Z_]+:\s*(.+)$/s.exec(reason.replace(/^(?:ProviderDispatchError|ChatGptDispatchError|Error):\s*/,''));
+  const match=/\b(?:CHATGPT|GEMINI)_[A-Z_]+:\s*(.+)$/s.exec(reason.replace(/^(?:ProviderDispatchError|ChatGptDispatchError|Error):\s*/,''));
   return match?match[1]!.trim().replace(/\s+/g,' ').slice(0,300):null;
 }
 

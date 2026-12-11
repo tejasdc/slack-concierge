@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import {isWebChat} from './web-chat';
 import { execFile } from "node:child_process";
 
 /**
@@ -85,7 +86,7 @@ export function startIsExempt(db: Database, turnId: number): boolean {
     FROM turns turn JOIN sessions session ON session.id=turn.session_id
     LEFT JOIN session_inputs input ON input.id=turn.accepted_input_id WHERE turn.id=?`).get(turnId) as
     { origin: string | null; provider: string; role: string | null } | null;
-  return !row || row.provider === "chatgpt" || row.origin === "human" || row.role === "project-router";
+  return !row || isWebChat(row.provider) || row.origin === "human" || row.role === "project-router";
 }
 
 function startsInWindow(db: Database, nowMs: number, windowMs: number): number[] {

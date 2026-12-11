@@ -1164,7 +1164,7 @@ initializeRouterSearchIndex(db);
 
 export type ChannelMode = "agent-auto" | "agent-tag" | "silent";
 export type SessionMode = "per-thread" | "single-persistent";
-export type ProviderId = "codex" | "claude-code" | "antigravity" | "chatgpt";
+export type ProviderId = "codex" | "claude-code" | "antigravity" | "chatgpt" | "gemini-web";
 
 export interface RecoverableTurnRow {
   id: number;

@@ -1,6 +1,7 @@
 import {CLAUDE_TERMINAL_SOURCE} from './claude-terminal-process';
+import {isWebChat} from './web-chat';
 import type {Database} from 'bun:sqlite';
-import {agentDisplayName} from './aliases';
+import {agentDisplayName,providerDisplayName} from './aliases';
 import {TURN_STATE} from './session-receipt-state';
 import {localSessionNumber} from './peer-identity';
 import {sessionCatalogueLabels} from './session-labels';
@@ -79,7 +80,7 @@ export function sessionExecution(source:Database,session:PresenceSession,meta:Pr
     ?humanStopForRun(source,latest.native_run_id):null;
   const paused=latest?.status==='cancelled'&&latest.stop_requested_at
     ?!!source.query('SELECT 1 FROM global_pause_targets WHERE turn_id=? LIMIT 1').get(latest.id):false;
-  const chatGptError=latest?.status==='cancelled'&&session.provider_id==='chatgpt'&&latest.id
+  const chatGptError=latest?.status==='cancelled'&&isWebChat(session.provider_id)&&latest.id
     ?source.query(`SELECT COALESCE(json_extract(receipt_json,'$.error.message'),json_extract(receipt_json,'$.error')) AS message
       FROM session_inputs WHERE id=(SELECT accepted_input_id FROM turns WHERE id=?)`).get(latest.id) as {message:string|null}|null:null;
   const cancellation=execution==='canceled'&&latest?.status==='cancelled'
@@ -91,7 +92,7 @@ export function sessionExecution(source:Database,session:PresenceSession,meta:Pr
       ?{by:'Tejas',reason:latest.agent_text==='Dropped by Tejas.'?'Dropped this saved work.':latest.agent_text.replace(/^Tejas /,'').trim()}
     :latest.agent_text?.startsWith('Agent session concierge:')
       ?{by:latest.agent_text.split(' canceled this saved work.')[0]!,reason:'Canceled this saved work.'}
-    :session.provider_id==='chatgpt'?{by:'ChatGPT',reason:chatGptError?.message||'ChatGPT did not report why it canceled this run.'}
+    :isWebChat(session.provider_id)?{by:providerDisplayName(session.provider_id)!,reason:chatGptError?.message||`${providerDisplayName(session.provider_id)} did not report why it canceled this run.`}
     :{by:latest.agent_text?.startsWith('The requesting session withdrew')?'The requesting agent':'Concierge',
       reason:latest.agent_text?.trim()||'The cancellation reason was not recorded.'}:null;
   return {latest,active,queued,external,execution,timing,cancellation};

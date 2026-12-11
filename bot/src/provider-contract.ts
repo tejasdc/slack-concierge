@@ -83,6 +83,15 @@ export const PROVIDER_CONTRACT: Readonly<Record<ProviderId, ProviderContract>> =
     fork: { met: false, platformLimit: "ChatGPT conversations cannot be branched from outside.", instead: "Start a new session." },
     namesItself: { met: true, how: "ChatGPT names its own conversation and its answer carries that name, which the owner adopts for a session nobody named; ChatGPT has no tools and cannot run the self-title command." },
   } },
+  "gemini-web": { runsIn: "capability-host", machineSetup: [], guarantees: {
+    steer: { met: false, platformLimit: "The Gemini app takes one message at a time.", instead: "The message waits and is sent when the current answer ends." },
+    stop: { met: false, platformLimit: "A message sent to the Gemini app cannot be taken back reliably.", instead: "The answer is kept when it arrives." },
+    carriesOnThroughUpdate: { met: true, how: "Thinkering sends once under the run id and reads the answer back from Gemini's own record." },
+    bothMachines: { met: false, platformLimit: "Gemini runs in the server's signed-in Chrome.", instead: "Gemini sessions live on the server." },
+    history: { met: true, how: "Thinkering reads the chat from the Gemini app." },
+    fork: { met: false, platformLimit: "Gemini chats cannot be branched from outside.", instead: "Start a new session." },
+    namesItself: { met: true, how: "Gemini names its own chat and its answer carries that name, which the owner adopts for a session nobody named." },
+  } },
 };
 
 export function guaranteeMet(provider: string, guarantee: ProviderGuarantee): boolean {

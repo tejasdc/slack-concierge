@@ -1,4 +1,5 @@
 import {recordCustodyNativeTerminal} from './codex-custody-terminal';
+import {isWebChat} from './web-chat';
 import {isClaudeSignInRefusedByProvider,markClaudeTokenRefused} from './claude-token-login';
 import { createHash, randomUUID } from "node:crypto";
 import {nativeInputClientMessageId} from './native-result-identity';
@@ -335,7 +336,7 @@ interface AgentSessionStatusProjectionResult {
 function moveAutomaticFirstTurnOffRefusingModel(input:TurnExecutionInput,dispatchAttempt:number,message:string,
   reason:'model_capacity_refusal'|'usage_refusal'='model_capacity_refusal'):boolean {
   if(input.presentation!=='native'||holdsInbox(input.session)||!sessionMetadata(input.session).automaticProviderChoice||
-    input.providerId==='chatgpt')return false;
+    isWebChat(input.providerId))return false;
   let other: keyof typeof AUTOMATIC_PROVIDER_ALIASES;
   try {
     other=chooseProviderForNewWork(provider=>provider!==input.providerId,input.inputId,Date.now(),null,
@@ -471,7 +472,7 @@ export async function executeAgentTurn(input: TurnExecutionInput): Promise<TurnE
   const dispatchAttempt = input.dispatchAttempt
     ?? getRunningTurnDispatchAttempt(input.turnId, input.ownerInstanceId)
     ?? 0;
-  const providerBreakerKey = `provider:${input.providerId}:${input.providerId === 'chatgpt'
+  const providerBreakerKey = `provider:${input.providerId}:${isWebChat(input.providerId)
     ? 'profile' : currentAccount(input.providerId)?.label ?? 'unavailable'}`;
   const chatGptNeverSentBreakerKey = `${providerBreakerKey}:turn:${input.turnId}`;
   const capacityBreakerKey = `${providerBreakerKey}:capacity:turn:${input.turnId}`;
@@ -892,7 +893,7 @@ export async function executeAgentTurn(input: TurnExecutionInput): Promise<TurnE
       interactionPolicy: input.interactionPolicy,
       cwd: input.cwd,
       additionalDirs: preparedTurn.additionalDirs,
-      sessionUUID: input.session.agent_session_uuid || (input.session.provider_id === 'chatgpt' ? sessionMetadata(input.session).nativeBinding?.sessionId : null) || null,
+      sessionUUID: input.session.agent_session_uuid || (isWebChat(input.session.provider_id) ? sessionMetadata(input.session).nativeBinding?.sessionId : null) || null,
       systemPrompt: preparedTurn.systemPrompt,
       model: input.providerId === "claude-code" ? claudeLaunchModel??undefined : dispatchModel,
       ...(dispatchModel!==input.model?{turnModelOverride:dispatchModel}:{}),
@@ -1057,7 +1058,7 @@ export async function executeAgentTurn(input: TurnExecutionInput): Promise<TurnE
     clearRetryBreaker(threadBreakerKey);
     const completedModel=input.model??sessionMetadata(input.session).model;
     if(completedModel)clearModelCapacityRefusal(input.providerId,completedModel);
-    if (input.providerId === 'chatgpt') clearRetryBreaker(chatGptNeverSentBreakerKey);
+    if (isWebChat(input.providerId)) clearRetryBreaker(chatGptNeverSentBreakerKey);
 
     if (artifactDirectory) {
       const artifacts = findTurnArtifacts(artifactDirectory);
@@ -1584,16 +1585,16 @@ export async function executeAgentTurn(input: TurnExecutionInput): Promise<TurnE
         if(input.providerId==='codex')needSignInRenewal('codex',runningCodexAccount??currentAccount('codex')?.label??null,'a turn was refused');
       }
       // The API-credit route has no sign-in to renew: a key refusal ends the turn (apiRouteFailure).
-      const authWait = replaySafe && signInRefused && input.providerId !== 'chatgpt' && !claudeApiRoute
+      const authWait = replaySafe && signInRefused && !isWebChat(input.providerId) && !claudeApiRoute
         && !structuredFailure?.assistantOutput
         && (!dispatchBoundary.admissionIntended || structuredFailure?.terminalConfirmed === true);
       // NOT_SENT means a transient pre-Send wait or owner restart; the same run can stay
       // queued without spending the provider retry budget. SEND_FAILED also proves no Send,
       // but covers persistent sign-in and account failures. It must reach the finite breaker
       // so the asking agent is told what failed while its exact answer duty remains open.
-      const chatgptNeverSent = replaySafe && input.providerId === 'chatgpt'
+      const chatgptNeverSent = replaySafe && isWebChat(input.providerId)
         && error instanceof ChatGptDispatchError && !error.evidence.uncertain
-        && error.evidence.code === 'CHATGPT_NOT_SENT';
+        && (error.evidence.code === 'CHATGPT_NOT_SENT' || error.evidence.code === 'GEMINI_NOT_SENT');
       const localPrerequisiteWait = replaySafe && structuredFailure?.localPrerequisiteUnavailable === true;
       let retryable = replaySafe
         && (authWait || googleUsageWait || runnerAccountReadingWait || chatgptNeverSent || localPrerequisiteWait || structuredFailure?.failureClass === "retryable" ||
@@ -1628,7 +1629,7 @@ export async function executeAgentTurn(input: TurnExecutionInput): Promise<TurnE
         const retryKey = localPrerequisiteWait ? localPrerequisiteBreakerKey
           : capacityWait ? capacityBreakerKey
           : structuredFailure?.threadScoped === true ? threadBreakerKey
-          : input.providerId === 'chatgpt' && structuredFailure?.failureClass === 'retryable'
+          : isWebChat(input.providerId) && structuredFailure?.failureClass === 'retryable'
           ? chatGptNeverSentBreakerKey : providerBreakerKey;
         const decision = recordRetryFailure({ key: retryKey, site: capacityWait ? 'provider-capacity' : 'provider',
           what: localPrerequisiteWait ? `The ${input.providerId} command on this machine`
@@ -1820,7 +1821,7 @@ export async function executeAgentTurn(input: TurnExecutionInput): Promise<TurnE
       relinquishTurnDelivery(input.turnId, input.ownerInstanceId);
     } else {
       if (artifactBatchCreated) abandonFailedArtifactBatch(input, artifactDirectory, error);
-      const refused=structuredFailure?.terminalConfirmed && input.providerId!=='chatgpt'
+      const refused=structuredFailure?.terminalConfirmed && !isWebChat(input.providerId)
         && (!isClaudeConversationRefusal(String(error))
           || !!input.session.agent_session_uuid&&structuredFailure.providerSessionId===input.session.agent_session_uuid)
         && (observedAssistantOutput || observedToolCount>0 || structuredFailure.assistantOutput
