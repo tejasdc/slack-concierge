@@ -295,9 +295,11 @@ visibly affect Tejas's Mac, it retains one
 input, turn and a short action description. It does not treat this as a permission
 request or block the tool. The event ID makes provider replay idempotent.
 
-The first action of each kind in a turn is reported: installs through common package
+The first action of each kind in a turn is recorded: installs through common package
 managers, launchd loads, Chrome debugging, screen capture, AppleScript and computer
-use, opening an application, and SSH to the Mac. This is evidence from the agent's tool request,
+use, opening an application, and SSH to the Mac. Browser launches and debugging over
+SSH have distinct keys so the phone notifier can keep those visible while ordinary
+SSH commands stay quiet. This is evidence from the agent's tool request,
 not a claim that macOS granted a permission or that an installation completed.
 The SSH observation recognizes the Mac peer's registered SSH address. Tool activity
 outside the observed provider stream is not covered. macOS remains
