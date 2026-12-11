@@ -144,12 +144,19 @@ export function inputIdContentVisible(id:string):boolean|null {
  return visible(id,walk.root??{scope:null,kind:''},walk,reader);
 }
 export function assertInputContent(input:AcceptedSessionInput):void {if(!inputContentVisible(input))throw new LabDisclosureError();}
+// Each session is read once. Two imports of the same ChatGPT conversation share a native id, so
+// each names the other as its local copy; following that link without a visited set recursed until
+// the stack overflowed (43,913 ledger calls, 153 s on the owner loop, 2026-12-11 07:11 UTC).
 function sessionThreads(sessionId:number,walk:{overflow:boolean}={overflow:false}):Set<string> {
- const session=getSessionById(sessionId),nativeId=session?sessionMetadata(session).source?.nativeId:null;
- const local=nativeId?(db.query('SELECT id FROM sessions WHERE agent_session_uuid=? AND id<>? ORDER BY id LIMIT 1').get(nativeId,sessionId) as {id:number}|null)?.id:null;
- const rows=boundedRows<{payload_json:string}>(walk,"SELECT payload_json FROM session_inputs WHERE session_id=? AND scope='lab:invocation' ORDER BY rowid",sessionId);
- const result=new Set(rows.flatMap(row=>{const thread=JSON.parse(row.payload_json).labInvocation?.thread;return typeof thread==='string'?[thread]:[];}));
- if(local)for(const thread of sessionThreads(local,walk))result.add(thread);return result;
+ const result=new Set<string>(),visited=new Set<number>();
+ for(let current:number|null|undefined=sessionId;current&&!visited.has(current);){
+  visited.add(current);
+  const session=getSessionById(current),nativeId=session?sessionMetadata(session).source?.nativeId:null;
+  const rows=boundedRows<{payload_json:string}>(walk,"SELECT payload_json FROM session_inputs WHERE session_id=? AND scope='lab:invocation' ORDER BY rowid",current);
+  for(const row of rows){const thread=JSON.parse(row.payload_json).labInvocation?.thread;if(typeof thread==='string')result.add(thread);}
+  current=nativeId?(db.query('SELECT id FROM sessions WHERE agent_session_uuid=? AND id<>? ORDER BY id LIMIT 1').get(nativeId,current) as {id:number}|null)?.id:null;
+ }
+ return result;
 }
 export function opaqueSessionProtected(sessionId:number):boolean {
  const reader=contentReader();if(reader.kind==='trusted'||reader.kind==='actor'&&!reader.comparison?.openingOnly)return false;

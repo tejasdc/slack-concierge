@@ -159,6 +159,14 @@ async function child(){
   const tight=<T>(work:()=>T)=>disclosure.withContentReader(unknownReader,()=>withStorageReadBudget({maxCalls:500,maxRows:5000,maxResultBytes:200_000},work));
   assert.equal(tight(()=>disclosure.inputContentVisible(getAcceptedSessionInput(linkedId)!)),true,'the walk reads provenance facts, not whole linked payloads');
   db.query('DELETE FROM session_inputs WHERE id IN (?,?)').run(bigId,linkedId);
+  // Two imports of one ChatGPT conversation name each other as the local copy (sessions 4841/4842 in
+  // production); the walk recursed until the stack overflowed and froze the owner 153 s on 2026-12-11.
+  const sharedNative=randomUUID(),twins=[make('chatgpt','import one'),make('chatgpt','import two')];
+  for(const twin of twins)db.query('UPDATE sessions SET agent_session_uuid=?,native_metadata_json=? WHERE id=?')
+   .run(sharedNative,JSON.stringify({origin:'imported',source:{nativeId:sharedNative,scope:'fixture'}}),twin.id);
+  const twinStarted=performance.now();
+  assert.equal(disclosure.withContentReader(unknownReader,()=>disclosure.opaqueSessionProtected(twins[0]!.id)),false,'twin imports without Lab invocations are not protected');
+  assert.ok(performance.now()-twinStarted<1000,'the walk visits each twin once');
   const bDuring=db.query('SELECT id,session_id,status,agent_text FROM turns WHERE id=?').get(bClaim.turn_id) as any;
   assert.deepEqual(bDuring,bBefore,'B remains in the same real active invocation throughout all reads');
   console.log(JSON.stringify({fixture:'lab-content-disclosure',independentReaderRestricted:true,wholeEntityRefusal:true,runnerSourceRestricted:true,unknownAgentRestricted:true,ownOperationReadable:true,humanOriginalReadable:true,readerScopeEndsWithRequest:true,budgetedDisclosureWalkAdmitted:true,replyOverflowProtected:true,walkReadsProvenanceOnly:true,walkIsOneStatement:true,activeInvocationUnchanged:true}));

@@ -54,9 +54,12 @@ The owner replays that pass's source resolutions in order, preserving meaning's
 native-session-first lookup, and asks the executor once more with each exact resolution's
 materialization receipt. The second projection can therefore use two different retained
 descriptors of one source without requesting the intermediate write again. The normal steady
-state has no pending sources and no owner ledger assembly. If the executor is unavailable, refuses, times out or
-still needs materialization after that second read, the owner runs the existing local assembly
-and logs `session_search_executor_fallback` with a content-free reason. No query, message or
+state has no pending sources and no owner ledger assembly. The owner never assembles a search
+itself. A refusal the search made (an invalid query, a Lab restriction) passes to the caller with
+its own status and code. If the executor is unavailable, times out, answers invalidly or still
+needs materialization after that second read, the caller gets `503 SEARCH_READ_UNAVAILABLE` and
+the owner logs `session_search_executor_refused` with a content-free reason
+([failure record](../incidents/2026-12-11-search-fallback-froze-the-owner.md)). No query, message or
 vector is logged. `session_search_slow` retains its existing phase fields and adds
 `executor_ms` (awaited gateway/read time, including queueing and both reads), `owner_ms`
 (request time outside executor waits, including rare writes), `meaning_embed_ms` and
