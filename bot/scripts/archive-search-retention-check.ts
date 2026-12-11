@@ -46,9 +46,20 @@ async function ownerChild(){
    history:async(input:any)=>{searched.push(input);if(unavailable)throw new Error('SOURCE_EVENT_NOT_FOUND');return page;},
    context:async()=>{throw new Error('Whole source context is forbidden in this fixture.');},
    import:async()=>({sources:[]})}},process.env.CONCIERGE_STATE_DIR!);
+ // The owner never assembles a search itself; it asks the read worker. Stand in for that worker
+ // in-process with the same entrance it calls, including the owner's running meaning phase.
+ const ownerFetch=globalThis.fetch;
+ globalThis.fetch=(async(url:any,init?:any)=>{
+  if(!String(url).endsWith('/internal/session-search'))return ownerFetch(url,init);
+  const input=JSON.parse(init.body);
+  try{return Response.json(await owner.searchRead(input.body,input.routingSource,()=>owner.searchMeaning(input.searchId),input.materialized));}
+  catch(error:any){return Response.json({error:{code:error.code,message:error.message}},{status:error.status??503});}
+ }) as typeof fetch;
  const found=await owner.search({query:'archived phrase',limit:3});
  assert.ok(found.results.some((result:any)=>result.session.title===source.title));
- assert.equal(searched.length,1);assert.equal(searched[0].eventId,pin.eventId);
+ // The worker's first pass finds the source new and returns it pending; its second pass, with the
+ // owner's materialization receipt, proves the event again. Every proof names the exact event.
+ assert.ok(searched.length>=1&&searched.every(item=>item.eventId===pin.eventId));
  unavailable=true;
  const absent=await owner.search({query:'archived phrase',limit:3});
  assert.ok(absent.coverage.omissions.some((item:string)=>item.includes('could not be retained')),

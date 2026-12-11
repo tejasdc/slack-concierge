@@ -189,7 +189,10 @@ const server=Bun.serve({unix:socket,idleTimeout:0,async fetch(request){
       // reader: search shares the archive lane's single reader with the owed-replies check and
       // whole-transcript reads, and a queue long enough to time out would fall back onto the loop.
       return Response.json({...answer,worker_ms:Math.round(performance.now()-began)});
-    } catch {
+    } catch(error) {
+      // A refusal the search itself made (bad query, Lab restriction) is the caller's answer; the
+      // owner passes it on as is rather than repeating the search to rediscover it.
+      if(error instanceof SessionOwnerError||error instanceof LabDisclosureError)return failure(error.status,error.code,error.message);
       return failure(503,'SEARCH_READ_UNAVAILABLE','The session search read is unavailable.');
     }
   }
