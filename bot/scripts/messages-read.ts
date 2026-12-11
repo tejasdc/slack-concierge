@@ -258,17 +258,20 @@ const oldestOnMac = Number.isFinite(oldest) ? iso(oldest) : null;
 const newestOnMac = Number.isFinite(newest) ? iso(newest) : null;
 const earlierThanLocalHistory = !all && since + APPLE_EPOCH < oldest;
 const fallback = 'Check Messages on the iPhone, or Photos if you are looking for a saved image.';
+const emptyWindow = hasUndatedMessages
+  ? 'This Mac holds no dated messages in the requested window.'
+  : 'This Mac holds no messages in the requested window.';
 let coverageNote: string | undefined;
 if (hasUndatedMessages && !oldestOnMac) {
   coverageNote = `This Mac has messages for this search scope, but none have usable dates. ${fallback}`;
 } else if (!oldestOnMac) {
   coverageNote = `This Mac holds no Messages history for this search scope. ${fallback}`;
 } else if (earlierThanLocalHistory) {
-  coverageNote = `The earliest message this Mac holds for this search scope is ${oldestOnMac}.`
-    + (hasLocalMessages ? '' : ' This Mac holds no messages in the requested window.')
+  coverageNote = `The earliest dated message this Mac holds for this search scope is ${oldestOnMac}.`
+    + (hasLocalMessages ? '' : ` ${emptyWindow}`)
     + ` ${fallback}`;
 } else if (!hasLocalMessages) {
-  coverageNote = `This Mac holds no messages in the requested window. ${fallback}`;
+  coverageNote = `${emptyWindow} ${fallback}`;
 } else if (!shown.length) {
   coverageNote = 'This Mac holds messages in the requested window. None matched the search and could be shown.';
 }
