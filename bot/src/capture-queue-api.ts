@@ -262,7 +262,12 @@ export function createCaptureQueueRequestHandler(
     const commandMatch=url.pathname.match(/^\/commands\/([^/]+)$/);
     if(commandMatch&&request.method==="GET") {
       const actionId=decodeURIComponent(commandMatch[1]);
+      const startedAt=performance.now();
       const reply=commandReply(actionId,true);
+      // thnkr.ing joins its slow status reads to this record and to capture_ingress_event_loop_lag:
+      // a read that waited behind a blocked loop shows small served_ms right after a lag record.
+      log("info","human_command_status_served",{action_id:actionId,status:reply?.status??"not_found",
+        served_ms:Math.round(performance.now()-startedAt)});
       return reply?jsonResponse(200,reply):jsonResponse(404,{error:"command_not_found"});
     }
     const resumeMatch=url.pathname.match(/^\/commands\/([^/]+)\/resume$/);

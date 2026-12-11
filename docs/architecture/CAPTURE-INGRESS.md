@@ -92,7 +92,14 @@ capture paths. Health and the separate GitHub deployment webhook retain their
 existing handling. Existing canonical acceptance and delivery logs remain the
 event-level history; request diagnostics join individual HTTP attempts to it.
 
-Both events include:
+Command status reads (`GET /commands/:actionId`) log `human_command_status_served`
+with the action ID, the returned status and `served_ms`. The intake also logs
+`capture_ingress_event_loop_lag` whenever its one event loop is held 200 ms or more,
+usually by a synchronous SQLite write waiting on the root filesystem journal. A
+status read that was slow for its caller but shows a small `served_ms` waited behind
+the lag record just before it.
+
+Both capture events include:
 
 | Field | Meaning |
 | --- | --- |
