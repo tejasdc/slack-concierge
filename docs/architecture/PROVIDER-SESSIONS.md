@@ -741,6 +741,18 @@ and `sessions --help`. Repeating the same source and action key reuses the
 worktree. The worker's session metadata identifies that it is implementation
 work, so it does not receive a top-model edit reminder.
 
+An implementation worker never becomes a long-lived owner. Only its designer
+(or the designer's handoff successor) may send it work; any other work request,
+any request bound to an Inbox thread and any routed message of Tejas's that is
+addressed to it is refused with the designer's address. Plain questions that
+return to the asker stay open to every agent. Thread replies never choose a
+worker: it is left out of a thread's reply choices, and a reply to a worker's
+own message goes to its designer when the designer works that thread, otherwise
+to the thread's usual default. To make a worker's line of work long-lived, hand
+the worker off to a top model; the successor is an ordinary session. On
+2026-12-08 the Inbox router gave a new Jot topic to the Sonnet worker that had
+built Jot, and his thread replies followed it for three days.
+
 For other top-model main turns, the owner counts distinct recognized editing
 tool calls before they run. It holds the fifth edit until the agent hands the
 fixed design to `sessions implement` or records one specific reason for staying

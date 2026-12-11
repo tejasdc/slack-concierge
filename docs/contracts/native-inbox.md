@@ -1325,6 +1325,9 @@ owns the rule. The list is the `inbox_topic_followers` projection of topic event
   and the read-only `sessions topics followers <topicId>`. He uses the human actions `follow` and
   `unfollow` with `{sessionId}`. Both are idempotent: a second follow, or unfollowing a session that
   does not follow, records nothing. The Inbox router is refused; it already hears everything.
+- An implementation worker (started by `sessions implement`) is refused as a follower, skipped when
+  his message is carried, and never a reply choice; its designer owns the work
+  ([provider sessions](../architecture/PROVIDER-SESSIONS.md)).
 - Followers are reply choices ("follows this thread") so he can address one in the To line, and the
   prepared thread overview carries `followers: [{sessionId,title,addedBy,addedAt}]`.
 - Each message he writes in the thread (sent to the router, to a chosen agent, or as context) is
