@@ -275,4 +275,28 @@ assert.equal(await pendingChoice,null,'the launch must discard evidence supersed
 assert.equal(claudeHomeSignedOut(racing),false,'a late negative cannot revoke a replacement login');
 assert.equal((await dispatch.chooseClaudeLaunch('opus[1m]',['only@example.test','both@example.test']))?.account,'racing@example.test');
 passed('Mac launch retains a new verified login across an older negative probe');
+
+const {chooseAccountObservation}=await import('../src/account-allowance-observation');
+const {providerAccountUsage}=await import('../src/provider-account-usage');
+const signedOutObservedAt=new Date(Date.now()-2_000).toISOString();
+const localSignOut={label:'racing@example.test',current:false,plan:null,windows:[],signedOut:true,
+  signedOutObservedAt,problem:'This sign-in stopped working. It needs signing in again.'};
+const observedAt=new Date().toISOString();
+for(const [peerReadAt,usedPercent] of [[observedAt,10],[new Date(Date.now()-4_000).toISOString(),100]] as const){
+  const peer={...localSignOut,signedOut:undefined,signedOutObservedAt:undefined,problem:null,viaPeer:true,readAt:peerReadAt,
+    windows:[{name:'Weekly',usedPercent,resetsAt:new Date(reset).toISOString(),willLastToReset:null,runsOutAt:null}]};
+  const merged=chooseAccountObservation('claude-code',{observedAt,problem:null,accounts:[localSignOut]},localSignOut,peer);
+  assert.equal(merged.signedOutObservedAt,signedOutObservedAt);
+  assert.equal(merged.readAt,peerReadAt);
+  db.query(`UPDATE ${table} SET usage_json=? WHERE provider='claude-code'`).run(JSON.stringify({
+    observedAt,problem:null,accounts:[merged],
+  }));
+  const row=providerAccountUsage('claude-code')?.accounts[0];
+  assert.equal(row?.signedOut,undefined,'local proof supersedes the older local sign-out');
+  assert.equal(row?.windows[0]?.usedPercent,usedPercent,'retiring sign-out keeps the peer allowance');
+  const choice=dispatch.chooseClaudeLaunch('opus[1m]',['only@example.test','both@example.test']);
+  if(usedPercent===100)await assert.rejects(choice,{clearsAtMs:reset});
+  else assert.equal((await choice)?.account,'racing@example.test');
+}
+passed('peer allowance time neither revokes newer Mac sign-in proof nor masks a full window');
 process.exit(0);

@@ -43,3 +43,10 @@ The owner's confirmed sign-out requests the existing browser renewal.
 
 For installed acceptance, run the Opus 1M choice and a fresh no-tools,
 non-persistent prompt through the installed launcher in the Mac GUI launchd context.
+
+## Follow-up acceptance
+
+- **Seed:** A local sign-out observation, a more recent successful check of the same Mac home, and a borrowed allowance reading for that label.
+- **Action:** Evaluate the Mac launch with a newer peer reading showing room, then an older but still fresh peer reading showing a full window.
+- **Expected:** The local proof supersedes the older local sign-out in both cases. The peer's allowance still sets admission. The first launch can use the verified home. The second keeps the allowance refusal and its reset. Neither case requests another renewal for the obsolete sign-out.
+- **Replayable offline:** yes (the token-login fixture uses the real merge and chooser with disposable accounts).

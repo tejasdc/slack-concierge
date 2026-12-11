@@ -7,10 +7,11 @@ import { earliestRoomAt, recordUsageReading, usageReadingIsUrgent, withAgentsAcc
 import { peerSettings } from "./session-peers";
 import { cachedUsageLimit, claudeAccountCachedReset, releaseUsageHeldWork, retireClaudeRefusalSupersededByReading, retireCodexRefusalSupersededByReading, retireMisattributedClaudeRefusals, usageAttempt } from "./provider-usage";
 import { CLAUDE_USAGE_FALLBACK_CHAIN } from "./aliases";
-import { ACCOUNT_READING_MAX_AGE_MS, currentAccount, listProfiles, setAntigravityAccountInUse, type AccountIdentityProvider, type ProviderKey } from "./provider-accounts";
+import { ACCOUNT_READING_MAX_AGE_MS, accountHome, currentAccount, listProfiles, setAntigravityAccountInUse, type AccountIdentityProvider, type ProviderKey } from "./provider-accounts";
 import {accountReadingAt,accountReadingFresh,chooseAccountObservation,includedAllowanceWindows,accountCanTakeWork} from './account-allowance-observation';
 import { claudeEveryAccountClearsAt, claudeHeldWorkCanRun, proveClaudeHomesAhead, requestMissingClaudeHomes, selectedClaudeHome } from "./provider-account-dispatch";
 import { needSignInRenewal,noticeExpiringClaudeSignIns } from "./signin-renewal";
+import {readClaudeHomeProvenAt} from './provider-account-selection';
 import { accountUsageTable } from "./provider-usage-tables";
 import { antigravityExecutable } from "./antigravity";
 import { claudeAccountFacts, claudeCredentialVersion, claudeWindowsFromOwnLogin, macClaudeSignIn, renewClaudeOwnLoginForUsage, type ApiCreditsFacts, type UsageCreditsFacts } from "./claude-account-facts";
@@ -75,6 +76,8 @@ export type AccountUsage = Readonly<{
   problem: string | null;
   /** True when the provider refused this account's sign-in (expired, reused or revoked). */
   signedOut?: boolean;
+  /** Local sign-in observation time, independent of the allowance reading's readAt. */
+  signedOutObservedAt?: string;
   /** Claude only: the account has a usable long-lived sign-in (claude-token-login.ts) until then. */
   longLivedSignIn?: Readonly<{ expiresAt: string }>;
   /** Absent where the provider grants no such thing, which is everywhere but Codex. */
@@ -351,6 +354,28 @@ async function pacedOwnLoginWindows(label: string, previous: AccountUsage | unde
   return kept ? { ...kept, problem: keptProblem, fresh: false } : null;
 }
 
+const CLAUDE_SIGNED_OUT_PROBLEM="This sign-in stopped working. It needs signing in again.";
+
+/** A repair may finish while usage awaits a local check or a peer's allowance. */
+function retireSupersededMacSignOuts(provider:AccountIdentityProvider,usage:ProviderUsage):ProviderUsage {
+  if(provider!=='claude-code'||process.platform!=='darwin'||usage.sourceRunner||!usage.accounts.some(account=>account.signedOut))return usage;
+  const profiles=listProfiles('claude-code');
+  const active=currentAccount('claude-code');
+  return {...usage,accounts:usage.accounts.map(account=>{
+    if(!account.signedOut)return account;
+    // Older unmerged rows used readAt for authentication. Older borrowed rows lost
+    // that timestamp. Leave them to the next local check instead of guessing it.
+    const observed=Date.parse(account.signedOutObservedAt??(!account.viaPeer?account.readAt??'':''));
+    if(!Number.isFinite(observed))return account;
+    const profile=profiles.find(profile=>profile.label===account.label);
+    const home=profile?accountHome('claude-code',profile.id)
+      :active?.label===account.label?join(homedir(),'.claude'):null;
+    if(!home||(readClaudeHomeProvenAt(home)??0)<=observed)return account;
+    return {...account,signedOut:undefined,signedOutObservedAt:undefined,
+      problem:account.problem===CLAUDE_SIGNED_OUT_PROBLEM?null:account.problem};
+  })};
+}
+
 async function readClaude(force = false): Promise<ProviderUsage> {
   // The Mac's Claude logins live separately in its GUI Keychain; claude-swap has no
   // accounts there. Read those same local logins rather than borrowing an older peer bar.
@@ -369,10 +394,10 @@ async function readClaude(force = false): Promise<ProviderUsage> {
         const kept = signIn === "unverified" ? previous.get(profile.label) : null;
         accounts.push({ label: profile.label, plan: null, current: profile.label === current,
           windows: kept && !kept.viaPeer ? kept.windows : [],
-          problem: signIn === "signed-out" ? "This sign-in stopped working. It needs signing in again."
+          problem: signIn === "signed-out" ? CLAUDE_SIGNED_OUT_PROBLEM
             : "Claude sign-in could not be confirmed on this machine.",
-          ...(signIn === "signed-out" ? { signedOut: true } : {}),
-          readAt: signIn==="signed-out"?signInCheckStartedAt:kept&&!kept.viaPeer?kept.readAt??null:null,
+          ...(signIn === "signed-out" ? { signedOut: true, signedOutObservedAt:signInCheckStartedAt } : {}),
+          readAt: kept&&!kept.viaPeer?kept.readAt??null:null,
           usageCredits: null, apiCredits: null });
         continue;
       }
@@ -650,7 +675,9 @@ async function peerAccounts(provider: ProviderKey): Promise<AccountUsage[]> {
             // A source host's rendered eligibility is point-in-time UI data. The receiving
             // host recomputes it from readAt when its own Accounts page is read.
             const {allowance:_renderedAllowance,...source}=account;
-            found.push({...source,current:false,viaPeer:true,sourcePeer:peer.name,peerMatch:'label-only'});
+            found.push({...source,current:false,viaPeer:true,sourcePeer:peer.name,peerMatch:'label-only',
+              ...(provider==='claude-code'&&process.platform==='darwin'
+                ?{signedOut:undefined,signedOutObservedAt:undefined}:{})});
           }
       }
     } catch { /* an unreachable peer simply contributes nothing */ }
@@ -712,6 +739,7 @@ export async function refreshProviderAccountUsage(force = false): Promise<void> 
         usage={...usage,accounts:[...merged.values()],problem:[...merged.values()].some(account=>account.windows.length)
           ?null:usage.problem};
       }
+      usage=retireSupersededMacSignOuts(provider,usage);
       db.query(`INSERT INTO ${accountUsageTable(provider)} (provider, observed_at, usage_json) VALUES (?, ?, ?)
         ON CONFLICT(provider) DO UPDATE SET observed_at = excluded.observed_at, usage_json = excluded.usage_json`)
         .run(provider, usage.observedAt, JSON.stringify(usage));
@@ -869,7 +897,7 @@ export function providerAccountUsage(provider: AccountIdentityProvider): Provide
     const stored=JSON.parse(row.usage_json) as ProviderUsage;
     const runner=providerRunnerTarget(provider);
     if(runner&&stored.sourceRunner!==runner)return null;
-    return { ...withAgentsAccountCurrent(provider, stored), refreshing: usageRefreshing() };
+    return { ...withAgentsAccountCurrent(provider, retireSupersededMacSignOuts(provider,stored)), refreshing: usageRefreshing() };
   }
   catch (error) {
     // Said out loud: this catch once hid a stack overflow from an account-list cycle for hours

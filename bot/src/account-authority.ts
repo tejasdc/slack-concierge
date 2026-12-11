@@ -208,8 +208,7 @@ export function canTakeWork(
 
   // Step 1b — Account-reading-level signed-out verdict.
   const proofAt=provider==="claude-code"&&homePath!==undefined?readClaudeHomeProvenAt(homePath):null;
-  const signOutReadAt=reading.readAtMs??Date.parse(usage?.observedAt??"");
-  if (accountUsage?.signedOut && !(proofAt!==null&&proofAt>signOutReadAt)) {
+  if (accountUsage?.signedOut) {
     return makeVerdict(false, "signed-out", null,
       "latest reading says credentials are invalid",
       { home: homePath, liveRootMirror, signedIn: false, readingReadAtMs: reading.readAtMs ?? undefined });
