@@ -9,7 +9,7 @@ for(const words of ['Notify me with the link','What the fuck not is this Notify 
 for(const words of ['Why do you notify me with this?','You already notify me about that','Do not notify me with a link','What happened?','Save this note'])assert.equal(notificationRequest(words),null,words);
 const scratch=mkdtempSync(join(tmpdir(),'concierge-requested-notification-'));
 Object.assign(process.env,{CONCIERGE_STATE_DIR:scratch,CONCIERGE_CAPTURE_STATE_DIR:join(scratch,'capture'),CONCIERGE_TEST_MODE:'1',CONCIERGE_TEST_AUTHORIZATION:LEGACY_TOPIC_COMPLETION_TEST_AUTHORIZATION});
-const [{db,claimNextQueuedTurn,markTurnProviderAdmissionIntended,acknowledgeTurnProviderInput},{SessionOwner},{SessionCommunicationCoordinator},
+const [{db,claimNextQueuedTurn,markTurnProviderAdmissionIntended,acknowledgeTurnProviderInput,finishTurn},{SessionOwner},{SessionCommunicationCoordinator},
  {getAcceptedSessionInput,nativeRunId,updateSessionMetadata,recordSessionEvent,retainSessionInput},{topicsCommand},{hasPendingThreadNotification}]=await Promise.all([
  import('../src/state'),import('../src/session-owner'),import('../src/session-communication'),import('../src/session-inputs'),import('../src/session-topics'),import('../src/thread-notifications')]);
 const errors:unknown[]=[];
@@ -515,6 +515,20 @@ try{
  const rootedDispatch=await communication.ask(rootedBrief);
  const deliveredFollowup=JSON.parse(getAcceptedSessionInput(rootedDispatch.target_input_id!)!.payload_json);
  assert.deepEqual(deliveredFollowup.transcriptReview,{sourceInputId:router.source.input_id,corrections:followupCorrections});
+ const newerReply=capture('Inbox reads coats in the newer reply.');
+ recordSessionEvent({eventId:'newer-dictation-link',sessionId:inboxId,inputId:newerReply,
+   kind:'thread_link',payload:{root:relayId,thread:relayId,attached:true}});
+ finishTurn(router.actor.turnId,'completed','');
+ const otherSessions=(db.query('SELECT id FROM sessions WHERE id<>?').all(inboxId) as {id:number}[]).map(row=>row.id);
+ const relayedTurn=claimNextQueuedTurn('requested-notification-fixture',Date.now(),otherSessions)!;
+ assert.equal(relayedTurn.accepted_input_id,relayId);
+ assert.equal(markTurnProviderAdmissionIntended(relayedTurn.turn_id,'requested-notification-fixture',relayedTurn.dispatch_attempt),true);
+ acknowledgeTurnProviderInput(relayedTurn.turn_id,'requested-notification-fixture',relayedTurn.dispatch_attempt,[]);
+ const newerCorrections=[{heard:'coats',corrected:'codes',confidence:'likely'}];
+ const newerDispatch=await communication.ask({...brief,action_id:'dispatch-newer-named-reply',thread:newerReply,
+   source:{input_id:relayId,run_id:nativeRunId(relayedTurn.turn_id)},transcriptCorrections:newerCorrections});
+ const deliveredNewer=JSON.parse(getAcceptedSessionInput(newerDispatch.target_input_id!)!.payload_json);
+ assert.deepEqual(deliveredNewer.transcriptReview,{sourceInputId:newerReply,corrections:newerCorrections});
  assert.deepEqual(errors,[]);
  const results=rings();
  const receipt=(ring:any)=>({eventId:ring.eventId,postId:ring.postId,createdAtUtc:ring.createdAtUtc,

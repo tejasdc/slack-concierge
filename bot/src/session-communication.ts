@@ -48,15 +48,15 @@ function inboxTranscriptSource(inbox:number,root:string,messageId:string|undefin
         const source=getAcceptedSessionInput(human.inputId);
         return source&&human.sessionId===`concierge:${source.session_id}`&&humanAuthored(source)?source:null;
     };
-    if(current&&(current.id===messageId||inboxThreadRoot(inbox,current.id)===root)){
-        const source=original(current);
-        if(source)return source;
-    }
     const resolve=(id:string)=> {
         const route=id.startsWith('topic-change:')?routedMessageFor(id):null;
-        return original(getAcceptedSessionInput(route?.destinationMessageId===id?route.sourceMessageId:id));
+        return getAcceptedSessionInput(route?.destinationMessageId===id?route.sourceMessageId:id);
     };
-    return (messageId?resolve(messageId):null)??(messageId!==root?resolve(root):null);
+    const active=current&&(current.id===messageId||inboxThreadRoot(inbox,current.id)===root)?current:null;
+    if(active&&humanAuthored(active))return active;
+    const named=messageId?resolve(messageId):null;
+    if(named&&messageId!==root&&humanAuthored(named))return named;
+    return original(active)??original(named)??(messageId!==root?original(resolve(root)):null);
 }
 import { INBOX_LINEAGE_SQL } from './inbox-lineage-sql';
 import { holdsRequesterPlace } from './requester-place';
