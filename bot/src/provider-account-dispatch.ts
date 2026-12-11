@@ -23,6 +23,7 @@ import {claudeAccountWorks,releaseAuthHold} from './provider-activation';
 import {providerRunnerTarget} from './provider-runner-target';
 import {providerAccountHomeForPlacement} from './provider-account-home';
 import {CLAUDE_SCRATCH,isClaudePerLogin} from './claude-home-entries';
+import {macClaudeHomeSignIn} from './claude-account-facts';
 
 /**
  * What an extra Claude home keeps for itself: its own login and the per-login state Claude writes
@@ -215,7 +216,7 @@ export function selectedClaudeHome(runnerTarget:string|null|undefined=undefined)
 }
 
 /** The home a Claude account launches from: the selected account's complete home, or another proven one. */
-function launchableClaudeHome(account:string,selected:string|null,prepare:boolean,home?:string,runnerTarget:string|null|undefined=undefined):string|null {
+function launchableClaudeHome(account:string,selected:string|null,prepare:boolean,home?:string,runnerTarget:string|null|undefined=undefined,verifiedHomes?:ReadonlyMap<string,string>):string|null {
   // A peer can supply this account's allowance, but only this machine can establish
   // whether its own home is signed in. The selected-home exception honors that verdict.
   const reading=providerAccountUsage('claude-code')?.accounts.find(item=>item.label===account);
@@ -224,6 +225,7 @@ function launchableClaudeHome(account:string,selected:string|null,prepare:boolea
     return providerAccountHomeForPlacement(runnerTarget===undefined?providerRunnerTarget('claude-code'):runnerTarget,account,home??'');
   }
   const complete=sharedClaudeHome(account,home,prepare,false);
+  if(verifiedHomes)return complete&&verifiedHomes.get(account)===complete?complete:null;
   // The selected account was proven when he chose it and stays his choice across restarts; a
   // sign-in refusal from it holds the work for a sign-in. Proof only gates automatic moves.
   return complete&&(account===selected||provenOrProve(account,complete))?complete:null;
@@ -236,7 +238,7 @@ function weeklyWindow(account:AccountUsage):{usedPercent:number|null;resetsAtMs:
   return {usedPercent:typeof w?.usedPercent==='number'?w.usedPercent:null,
     resetsAtMs:Number.isFinite(resetsAtMs)?resetsAtMs:null};
 }
-export function savedWorkAccountRooms(provider:AccountIdentityProvider,usage:ProviderUsage,now=Date.now(),model?:string|null,runnerTarget:string|null|undefined=undefined):AccountRoom[] {
+export function savedWorkAccountRooms(provider:AccountIdentityProvider,usage:ProviderUsage,now=Date.now(),model?:string|null,runnerTarget:string|null|undefined=undefined,verifiedHomes?:ReadonlyMap<string,string>):AccountRoom[] {
   // Codex turns all use the shared daemon. Other homes are read for usage and kept for
   // switching, but a banked turn cannot launch against one without changing that daemon.
   if(provider==='codex'||provider==='antigravity'){
@@ -265,11 +267,11 @@ export function savedWorkAccountRooms(provider:AccountIdentityProvider,usage:Pro
   const defaultLabel=ownHomes?null:currentAccount(provider)?.label;
   const selected=provider==='claude-code'?selectedClaudeHome(runnerTarget)?.label??null:null;
   const profiles=listProfiles(provider);
-  return usage.accounts.map(account=>{
-    const isDefault=account.label===defaultLabel;
+  const rooms=usage.accounts.map(account=>{
+    const isDefault=account.label===defaultLabel&&(!verifiedHomes||verifiedHomes.has(account.label));
     const profile=profiles.find(item=>item.label===account.label);
     const home=isDefault?null:profile?accountHome(provider,profile.id):null;
-    const ready=home&&launchableClaudeHome(account.label,selected,false,home,runnerTarget)===home;
+    const ready=home&&launchableClaudeHome(account.label,selected,false,home,runnerTarget,verifiedHomes)===home;
     const fresh=accountReadingFresh(provider,usage,account,now,undefined,model);
     const weekly=weeklyWindow(account);
     return {account:account.label,home:ready?home:null,isDefault,
@@ -277,6 +279,14 @@ export function savedWorkAccountRooms(provider:AccountIdentityProvider,usage:Pro
       weeklyUsedPercent:weekly.usedPercent,weeklyResetsAtMs:weekly.resetsAtMs,
       problem:!fresh?'Usage reading is stale.':account.problem};
   });
+  // A renewed home can verify before the usage collector publishes its first row.
+  for(const [account,home] of verifiedHomes??[]){
+    if(rooms.some(room=>room.account===account))continue;
+    const isDefault=account===defaultLabel;
+    rooms.push({account,home:isDefault?null:home,isDefault,tightestUsedPercent:null,
+      weeklyUsedPercent:null,weeklyResetsAtMs:null,problem:'Usage has not been read.'});
+  }
+  return rooms;
 }
 
 /**
@@ -415,7 +425,7 @@ const noOwnClaudeLogin=()=>new ProviderDispatchError({failureClass:'parked_acces
  */
 /** The model a Claude turn with no model of its own is judged for; banked work's pool asks the same. */
 export const DISPATCH_DEFAULT_CLAUDE_MODEL='claude-opus-5-5';
-export function chooseClaudeDispatch(prefer:string|null,seenSelectionRevision=0,turnId?:number,model?:string|null,warmCacheAccount?:string|null,runnerTarget:string|null|undefined=undefined):{account:string;home:string|null;because:AccountReason;expected:string|null;selectionRevision:number}|null {
+export function chooseClaudeDispatch(prefer:string|null,seenSelectionRevision=0,turnId?:number,model?:string|null,warmCacheAccount?:string|null,runnerTarget:string|null|undefined=undefined,verifiedHomes?:ReadonlyMap<string,string>):{account:string;home:string|null;because:AccountReason;expected:string|null;selectionRevision:number}|null {
   const proof=turnId===undefined?null:provenWaitingTurns.get(turnId)??null;
   if(turnId!==undefined)provenWaitingTurns.delete(turnId);
   const usage=providerAccountUsage('claude-code');
@@ -437,21 +447,29 @@ export function chooseClaudeDispatch(prefer:string|null,seenSelectionRevision=0,
   const authorityVerdict=(account:string)=>canTakeWork('claude-code',{provider:'claude-code',label:account},resolvedModel,now);
   // Own-homes with no reading yet: the operator-selected home gets one attempt via proof.
   if(ownHomes&&(!usage||(selected&&!usage.accounts.some(account=>account.label===selected)))){
-    const home=selected?launchableClaudeHome(selected,selected,true,undefined,runnerTarget):null;
+    const home=selected?launchableClaudeHome(selected,selected,true,undefined,runnerTarget,verifiedHomes):null;
     if(home&&selected){
       const verdict=authorityVerdict(selected);
-      if(verdict.reason!=='cached-refusal')
+      if(verdict.reason!=='cached-refusal'&&(!verifiedHomes||verdict.reason!=='signed-out'))
         return {account:selected,home,because:'stayed-on-its-account',expected:selected,selectionRevision};
       if(!usage&&verdict.clearsAtMs)throw new ProviderDispatchError({message:'This Claude account has a recorded model refusal.',
         failureClass:'parked_terminal',terminalConfirmed:true,clearsAtMs:verdict.clearsAtMs});
     }
-    if(!usage){throw noOwnClaudeLogin();}
+    if(!usage&&!verifiedHomes){throw noOwnClaudeLogin();}
+  }
+  if(!usage&&verifiedHomes){
+    for(const [account,home] of verifiedHomes){
+      const verdict=authorityVerdict(account);
+      if(verdict.reason==='unknown'||verdict.ok)
+        return {account,home:ownHomes?home:null,because:account===expected?'stayed-on-its-account':'moved-for-room',expected,selectionRevision};
+    }
+    throw noOwnClaudeLogin();
   }
   if(!usage||(!ownHomes&&!defaultAccount))return null;
   // F1 (2026-11-20): pass resolvedModel into the room read. When model is null, the raw path
   // used any-work semantics and returned the Opus-refused account as "has room" if Sonnet/
   // Haiku/Fable had none. The authority filter below now matches the ranker's view.
-  const rooms=savedWorkAccountRooms('claude-code',usage,Date.now(),resolvedModel,runnerTarget);
+  const rooms=savedWorkAccountRooms('claude-code',usage,Date.now(),resolvedModel,runnerTarget,verifiedHomes);
   if(ownHomes&&!rooms.some(r=>r.home||r.isDefault))throw noOwnClaudeLogin();
   // Proof-admitted turn: the manual Accounts check released this exact turn against the proved account.
   const proved=provenAccount?rooms.find(r=>r.account===provenAccount&&(r.home||r.isDefault)
@@ -493,4 +511,29 @@ export function chooseClaudeDispatch(prefer:string|null,seenSelectionRevision=0,
   });
   throw new ProviderDispatchError({message:'Every available Claude account is out of room.',failureClass:'parked_terminal',
     terminalConfirmed:true,clearsAtMs:clearsAts.length?Math.min(...clearsAts):null});
+}
+
+/** The Mac owner can ask in the login Keychain's session. Caller exclusions are
+ * only for this launch: another process's inaccessible Keychain is not a sign-out. */
+export async function chooseClaudeLaunch(model:string|null,excluded:readonly string[]) {
+  if(process.platform!=='darwin')return chooseClaudeDispatch(null,0,undefined,model);
+  const ownHomes=claudeRunsFromOwnHomes();
+  const active=currentAccount('claude-code');
+  const selected=selectedClaudeHome(null)?.label;
+  const homes=ownHomes?listProfiles('claude-code').map(profile=>({
+    account:profile.label,home:accountHome('claude-code',profile.id),
+  })):active?[{account:active.label,home:join(homedir(),'.claude')}]:[];
+  const verified=await Promise.all(homes.map(async ({account,home})=>{
+    const signIn=await macClaudeHomeSignIn(home,account);
+    if(signIn==='signed-out'){
+      if(!claudeHomeSignedOut(home))markClaudeHomeRefused(home);
+      needClaudeSignInRenewal(account,'Claude Code confirmed the launch home was signed out');
+    }
+    return signIn==='signed-in'&&!excluded.includes(account)&&!claudeHomeSignedOut(home)
+      &&(!ownHomes||sharedClaudeHome(account,home,account===selected,false)===home)
+      ?[account,home] as const:null;
+  }));
+  const verifiedHomes=new Map(verified.filter(entry=>entry!==null));
+  if(!verifiedHomes.size)return null;
+  return chooseClaudeDispatch(null,0,undefined,model,undefined,null,verifiedHomes);
 }

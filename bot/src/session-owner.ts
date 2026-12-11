@@ -538,7 +538,7 @@ export type SessionOwnerRuntime = {
     switchProfile(provider:string,profileId:string):Promise<unknown>;
     useResetCredit(provider:string,account:string):Promise<unknown>;
     retryHeldUsage():Promise<unknown>;
-    chooseClaudeLaunch?(model:string|null):{account:string;home:string|null;because:string;expected:string|null}|null;
+    chooseClaudeLaunch?(model:string|null,excluded:readonly string[]):Promise<{account:string;home:string|null;because:string;expected:string|null}|null>;
   };
 };
 export function parseSessionId(value:string):number {
@@ -5787,7 +5787,13 @@ ${input.text}`;
         if(model&&(model.length>100||(!/^[A-Za-z0-9._-]+$/.test(model)
           &&!modelCatalogue('claude-code').some(choice=>choice.id===model))))
           throw new SessionOwnerError('Invalid Claude model.',400);
-        result={choice:this.runtime.auth.chooseClaudeLaunch(model)};
+        const excluded=url.searchParams.getAll('exclude');
+        if(excluded.length>32||excluded.some(account=>!account||account.length>254))
+          throw new SessionOwnerError('Invalid excluded Claude accounts.',400);
+        const choice=await awaitingOutside(()=>this.runtime.auth!.chooseClaudeLaunch!(model,excluded));
+        if(!choice&&process.platform==='darwin')
+          throw new SessionOwnerError('No usable Claude account on this Mac.',409,'NO_USABLE_CLAUDE_ACCOUNT');
+        result={choice};
       }
       // F3-deep (2026-11-19): a `--resume UUID` launcher calls here BEFORE reading the JSONL
       // `session-owner` header. If Concierge recorded a binding for this UUID, the launcher

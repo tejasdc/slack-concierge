@@ -7,7 +7,7 @@ import {requestApiResponse} from './router-request-client';
 import {LAUNCH_REFUSED_EXIT,LAUNCH_REFUSED_MARKER} from '../src/claude-launch-refusal';
 import {agentLedgerImageCommand} from '../src/agent-ledger-image-boundary';
 import {API_CREDITS_ACCOUNT,apiCreditsConfigDir,apiCreditsEnvironment} from '../src/claude-api-route';
-import {applyClaudeHomeSignIn,claudeHomeHasFileSignIn,claudeHomeRecordedAccount,claudeStatusAccount,usableClaudeToken} from '../src/claude-token-login';
+import {applyClaudeHomeSignIn,claudeHomeHasFileSignIn,claudeHomeRecordedAccount,claudeHomeSignInStatus,claudeStatusAccount,usableClaudeToken} from '../src/claude-token-login';
 import {restoreArchivedClaudeTranscript} from '../src/claude-archive-resume';
 import {acquireClaudeTranscriptLock,claudeTranscriptLockTarget,usesServerClaudeTranscriptArchive,type ClaudeTranscriptLock} from '../src/claude-transcript-lock';
 
@@ -388,33 +388,37 @@ if(!passthrough){
     } // end !bindingResolved
   }
   if(useConciergeChoice){
-  const response=await requestApiResponse(`/sessions/v1/auth/claude-launch-choice${model?`?model=${encodeURIComponent(model)}`:''}`);
-  if(!response.ok){
-    const refusal=response.result?.error;
-    const reason=typeof refusal?.message==='string'?refusal.message
-      :typeof response.result?.detail==='string'?response.result.detail
-      :'Concierge could not select a Claude account.';
-    throw new Error(reason);
-  }
-  const choice=response.result?.choice as {account?:unknown;home?:unknown}|null;
-  if(choice&&typeof choice.account!=='string')throw new Error('Concierge returned an invalid Claude account choice.');
-  if(choice?.home!==null&&choice?.home!==undefined&&typeof choice.home!=='string')throw new Error('Concierge returned an invalid Claude account home.');
-  const home=choice?.home?.startsWith(RUNNER_ACCOUNT_PREFIX)?runnerClaudeHome(choice.home.slice(RUNNER_ACCOUNT_PREFIX.length)):choice?.home;
-  if(home)environment.CLAUDE_CONFIG_DIR=home;
-  else delete environment.CLAUDE_CONFIG_DIR;
-  if(choice?.account){
-    // The directory is only a proposed route. Claude itself confirms the effective login.
-    const chosenHome=home??join(process.env.HOME??'', '.claude');
-    applyClaudeHomeSignIn(environment,chosenHome);
-    const status=spawnSync(executable,['auth','status'],{env:environment,encoding:'utf8',timeout:15_000});
-    let identity: {loggedIn?:boolean;authMethod?:string;apiProvider?:string;email?:string;configDirectory?:string};
-    try{identity=JSON.parse(status.stdout??'');}catch{throw new Error('Claude could not confirm the selected account.');}
-    if(status.status!==0||!identity.loggedIn||!['claude.ai','oauth_token'].includes(identity.authMethod??'')||identity.apiProvider!=='firstParty'
-      ||claudeStatusAccount(identity,chosenHome)!==choice.account||!identity.configDirectory
-      ||realpathSync(identity.configDirectory)!==realpathSync(chosenHome)){
-      throw new Error('Claude authenticated with a different account than Concierge selected.');
+    const query=new URLSearchParams();
+    if(model)query.set('model',model);
+    for(;;){
+      const response=await requestApiResponse(`/sessions/v1/auth/claude-launch-choice?${query}`);
+      if(!response.ok){
+        const refusal=response.result?.error;
+        throw new Error(typeof refusal?.message==='string'?refusal.message
+          :typeof response.result?.detail==='string'?response.result.detail
+          :'Concierge could not select a Claude account.');
+      }
+      const choice=response.result?.choice as {account?:string;home?:string|null}|null;
+      if(choice&&typeof choice.account!=='string')throw new Error('Concierge returned an invalid Claude account choice.');
+      if(choice?.home!=null&&typeof choice.home!=='string')throw new Error('Concierge returned an invalid Claude account home.');
+      const excluded=query.getAll('exclude');
+      if(process.platform==='darwin'&&(!choice?.account||excluded.includes(choice.account)))
+        throw new Error('No usable Claude account on this Mac.');
+      const home=choice?.home?.startsWith(RUNNER_ACCOUNT_PREFIX)?runnerClaudeHome(choice.home.slice(RUNNER_ACCOUNT_PREFIX.length)):choice?.home;
+      if(home)environment.CLAUDE_CONFIG_DIR=home;
+      else delete environment.CLAUDE_CONFIG_DIR;
+      if(!choice?.account)break;
+      const chosenHome=home??join(homedir(),'.claude');
+      applyClaudeHomeSignIn(environment,chosenHome);
+      const status=spawnSync(executable,['auth','status'],{env:environment,encoding:'utf8',timeout:15_000});
+      const signIn=claudeHomeSignInStatus(status.stdout??'',status.status,chosenHome,choice.account);
+      if(signIn==='signed-in')break;
+      if(process.platform!=='darwin')
+        throw new Error(signIn==='signed-out'?'The selected Claude account is signed out.':'Claude authenticated with a different account than Concierge selected.');
+      // Only the owner can confirm a sign-out in its own login session and request renewal.
+      // A caller whose Keychain is locked can still try a different verified home.
+      query.append('exclude',choice.account);
     }
-  }
   }
 }
 // The final home decides the sign-in. Signing a home in or out must not run under its token.
