@@ -2,6 +2,8 @@ import {heldMessageBinding,heldResolutionIsCurrent} from './held-message-resolut
 import {acceptedInputAuthor,sessionAuthor,withCurrentAuthors} from './session-message-author';
 import {questionDisplay} from './topic-display-rules';
 import {topicReplyTargets,type ReplyTargets} from './reply-target-rules';
+import {isImplementationWorker,workerOwner} from './implementation-workers';
+import {sessionAddress} from './session-address';
 import {answerLine,fragmentReason} from './answer-line';
 import {messageAlreadyNotified,notifyAgentPost,settleThreadObligationNotification,settleThreadReplyNotification,threadRangThisRun} from './thread-notifications';
 import {createHash,randomUUID} from 'node:crypto';
@@ -1662,7 +1664,8 @@ export function replyTargets(topicId:string,about:string|null=null,canSend:(sess
     about,spokenBy:about?spokenBySession(session.id,about):null,
     resolve:sessionId=>{
       const local=localSessionNumber(sessionId);
-      if(local!==null){const row=getSessionById(local);return row&&canSend(row)?{title:sessionMetadata(row).title??null}:null;}
+      // An implementation worker is never where his thread replies go; its designer owns the work.
+      if(local!==null){const row=getSessionById(local);return row&&canSend(row)&&!isImplementationWorker(row)?{title:sessionMetadata(row).title??null}:null;}
       // A session on his Mac is a choice exactly as a server session is [decision: mac-sessions-have-parity]:
       // its name comes from the peer catalogue this owner keeps. Only one that machine archived is left out.
       const view=peerSessionView(sessionId);
@@ -2617,6 +2620,11 @@ function followChange(topic:StoredTopic,verb:'follow'|'unfollow',named:unknown,b
   const routerLineage=inbox?new Set((db.query(INBOX_LINEAGE_SQL).all(inbox.id) as {id:number}[]).map(row=>`concierge:${row.id}`)):new Set<string>();
   if(session.inbox||routerLineage.has(session.sessionId))
     throw new TopicError('The Inbox router already hears every message in every thread, so it does not follow one.',409,'FOLLOWER_IS_INBOX');
+  const localFollower=localSessionNumber(session.sessionId)!==null?getSessionById(localSessionNumber(session.sessionId)!):null;
+  if(verb==='follow'&&localFollower&&isImplementationWorker(localFollower)){
+    const owner=workerOwner(localFollower);
+    throw new TopicError(`That session is an implementation worker on a cheaper model, so it never hears his thread messages.${owner?` Add the session that owns its work instead: ${sessionAddress(owner)}.`:''}`,409,'FOLLOWER_IS_IMPLEMENTATION_WORKER');
+  }
   const current=topicFollowers(topic.topicId);
   const present=current.some(item=>item.sessionId===session.sessionId);
   if(verb==='follow'?present:!present)return {change:null,result:{topicId:topic.topicId,followers:current,unchanged:true}};
