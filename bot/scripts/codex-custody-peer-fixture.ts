@@ -31,12 +31,14 @@ let origin:any,recipient:any;
 const owner={executionState:()=> 'idle',view:()=>({execution:'idle'}),canSend:()=>false,attachments:(ids:string[])=>ids.map(()=>({name:'note.txt',contentType:'text/plain',base64:Buffer.from('retained file bytes').toString('base64'),id:'x'})),
   upload:(file:{clientActionId:string})=>({attachment:{id:`att:${file.clientActionId}`}}),admit:()=>{},dispatch:()=>{throw new Error('unexpected dispatch');}};
 const failFullFetch=new Set<string>();
+const incompleteFullFetch=new Set<string>();
 const targetClient={request:async(method:string,path:string)=>{
   const id=decodeURIComponent(path.split('/')[5]!);
   if(method==='POST'&&path.endsWith('/cancel'))return recipient.canceledByOrigin(id);
   assert.equal(method,'GET');
   if(path.includes('/replies/')){
     if(failFullFetch.has(id)){failFullFetch.delete(id);throw new Error('fixture: full reply fetch failed once');}
+    if(incompleteFullFetch.delete(id))return null;
     return recipient.fullReply(id,decodeURIComponent(path.split('/')[7]!));
   }
   return recipient.status(id);
@@ -121,6 +123,11 @@ async function retainedPredecessorFinalSurvivesHandoff(){
   assert.equal(recipient.fullReply(duty('pulled').id,before.pulled.eventId).responder.sessionId,`concierge:${predecessor.id}`,'the pulled body carries the original author');
 
   // Pull first: the origin reconciles custody, then pulls the retained final; a later push is a duplicate.
+  db.query("UPDATE session_peer_replies SET status='failed_deadline' WHERE event_id=?").run(before.pulled.eventId);
+  incompleteFullFetch.add(duty('pulled').id);
+  await origin.dispatch(originRow(duty('pulled').id));
+  assert.equal(originRow(duty('pulled').id).outcome,null,'a failed read of the retained file reply remains open after the push deadline');
+  assert.equal(db.query('SELECT 1 FROM session_peer_events WHERE event_id=?').get(before.pulled.eventId),null,'no receipt is written before the full reply arrives');
   await origin.dispatch(originRow(duty('pulled').id));
   assert.equal(origin.inspect(duty('pulled').id).target_session_id,`target:${successorId}`,'the origin resolves the successor as current holder');
   assert.equal(originRow(duty('pulled').id).outcome,'answered','the retained predecessor final settles after the handoff (pull)');

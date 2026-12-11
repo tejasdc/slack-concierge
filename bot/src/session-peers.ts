@@ -15,7 +15,7 @@ import {humanChoseChatGptEffort,humanChoseProvider,humanChoseThinkingModel} from
 import {AWAITING_INSPECTION,PROMPT_ANSWER_REMINDER_MS,PROMPT_ANSWER_OVERDUE_MS,REMINDERS_SINCE_MS,STILL_WAITING_AFTER_MS,STILL_WAITING_MINUTES,updateDraining,replyCommand,stalledNotice,strandedStep,tellWorkerCanceled,cancelQueuedWithdrawnRequest,waitingOnDependency,type OwedRequest} from './request-liveness';
 import {PROGRESS_NOTIFICATION_REFUSAL,REQUEST_PROTOCOL_POINTER} from './request-protocol';
 import {recordReplyRefusal,replyRefusals} from './reply-refusals';
-import {OWNER_READ_RESPONSE_MS} from './owner-transport-policy';
+import {OWNER_READ_RESPONSE_MS,PEER_REPLY_MAX_RESPONSE_BYTES} from './owner-transport-policy';
 import {awaitingOutside} from './storage-observation';
 import {db,getSessionById,SETTLED_EXECUTION_SQL,SETTLED_TURN_STATUSES} from './state';
 import {holdsRequesterPlace} from './requester-place';
@@ -196,18 +196,57 @@ class PeerReplyContractError extends Error {}
 const peerAnsweredRefused=(error:unknown)=>['ConnectionRefused','ECONNREFUSED'].includes(String((error as {code?:unknown})?.code??''));
 /** Longer than an update's restart and start-up, shorter than an outage worth a repair agent's turn. */
 const PEER_DOWN_ANNOUNCE_AFTER_MS=3*60_000;
+async function readRetainedPeerReply(response:Response,progress:()=>void):Promise<unknown> {
+  if(!response.body||Number(response.headers.get('content-length'))>PEER_REPLY_MAX_RESPONSE_BYTES){
+    void response.body?.cancel().catch(()=>{});
+    throw new Error('Retained peer reply has no body or exceeds its response limit.');
+  }
+  const reader=response.body.getReader();
+  const chunks:Uint8Array[]=[];
+  let bytes=0;
+  try {
+    while(true){
+      const {done,value}=await reader.read();
+      if(done)break;
+      if(!value.byteLength)continue;
+      bytes+=value.byteLength;
+      if(bytes>PEER_REPLY_MAX_RESPONSE_BYTES)throw new Error('Retained peer reply exceeds its response limit.');
+      progress();
+      chunks.push(value);
+    }
+    return JSON.parse(Buffer.concat(chunks,bytes).toString('utf8'));
+  } catch(error) {
+    void reader.cancel().catch(()=>{});
+    throw error;
+  } finally {reader.releaseLock();}
+}
 export class PeerClient {
   private refusedSince:number|null=null;
   constructor(readonly name:string,readonly url:string,private readonly token:string,readonly paths:string[]=[],readonly archives:string[]=[]){}
   async request<T=any>(method:'GET'|'POST',path:string,body?:unknown,timeoutMs=OWNER_READ_RESPONSE_MS,trackAvailability=true,signal?:AbortSignal,strictJson=false):Promise<T> {
-    let response:Response;
     // A request to the peer carries ledger facts (its request, its answer); they reach the disk first.
     if(method==='POST')await ledgerDurable();
+    const retainedReply=method==='GET'&&/^\/sessions\/v1\/peers\/requests\/[^/]+\/replies\/[^/]+$/.test(path);
+    if(!retainedReply)return this.performRequest<T>(method,path,body,AbortSignal.timeout(timeoutMs),trackAvailability,signal,strictJson);
+    // At the normal read deadline a healthy link can still be carrying an exact reply's files.
+    // Bound the bytes and time without progress, including the wait for the first byte.
+    const idle=new AbortController();
+    const expire=()=>idle.abort(new DOMException('Retained peer reply stopped transferring bytes.','TimeoutError'));
+    let timer=setTimeout(expire,timeoutMs);
+    const progress=()=>{
+      clearTimeout(timer);
+      timer=setTimeout(expire,timeoutMs);
+    };
+    try {return await this.performRequest<T>(method,path,body,idle.signal,trackAvailability,signal,true,progress);}
+    finally {clearTimeout(timer);}
+  }
+  private async performRequest<T>(method:'GET'|'POST',path:string,body:unknown,deadline:AbortSignal,trackAvailability:boolean,signal:AbortSignal|undefined,strictJson:boolean,progress?:()=>void):Promise<T> {
+    let response:Response;
     try {
       // The peer's answer is a wait on another machine, never owner time: on 2026-11-07 the Mac
       // stopped answering and six reply reads of 20 s each, inside its notify requests, were
       // counted as owner slowness (work-flow supervisor incident 474d66cd, reopened 15 times).
-      response=await awaitingOutside(()=>fetch(this.url+path,{method,signal:signal?AbortSignal.any([signal,AbortSignal.timeout(timeoutMs)]):AbortSignal.timeout(timeoutMs),headers:{...contentReaderHeaders(true),authorization:`Bearer ${this.token}`,accept:'application/json',...(body===undefined?{}:{'content-type':'application/json'})},...(body===undefined?{}:{body:JSON.stringify(body)})}));
+      response=await awaitingOutside(()=>fetch(this.url+path,{method,signal:signal?AbortSignal.any([signal,deadline]):deadline,headers:{...contentReaderHeaders(true),authorization:`Bearer ${this.token}`,accept:'application/json',...(body===undefined?{}:{'content-type':'application/json'})},...(body===undefined?{}:{body:JSON.stringify(body)})}));
     } catch(error) {
       if(signal?.aborted)throw error;
       // A peer that sleeps is normal, so its unreachability is never a notice to Tejas: it
@@ -240,7 +279,7 @@ export class PeerClient {
       const parsedLength=/^\d{1,12}$/.test(declaredLength)?Number(declaredLength):null;
       return new PeerStatusReadError(reason,response.status,contentType,Number.isSafeInteger(parsedLength)?parsedLength:null);
     };
-    try {value=await awaitingOutside(()=>response.json());} catch(error) {
+    try {value=await awaitingOutside(()=>progress?readRetainedPeerReply(response,progress):response.json());} catch(error) {
       if(strictJson){
         const name=(error as {name?:unknown})?.name;
         const reason=name==='SyntaxError'?'status_json_invalid':name==='AbortError'?'status_body_read_aborted':'status_body_read_failed';
@@ -1295,17 +1334,25 @@ export class SessionPeers {
   /**
    * Record a reply read from the peer's status. A reply with files is fetched whole first, because
    * recording its event ID from the summary would make the later full push a duplicate and lose
-   * the files. When that fetch fails the event stays unrecorded: an ordinary pull leaves it to the
-   * peer's push, and historical recovery (whose replies the peer will never push again) throws so
-   * the peer stays in `unrecovered` and the whole reply is fetched on a later attempt.
+   * the files. A failed fetch leaves the event unrecorded and recoverable even after the peer's
+   * push window ends. Historical recovery throws so the peer stays in `unrecovered`.
    */
   private async pullReply(client:PeerClient,row:PeerRequestRow,reply:any,historical:boolean) {
     // A retained event keeps its author; only an older peer's status lacks it, and that peer
     // cannot have transferred custody, so its author is the current recipient.
     const responder={peer:row.peer,sessionId:typeof reply.responderSessionId==='string'?reply.responderSessionId:currentPeerRecipient(row).sessionId,inputId:reply.sourceInputId??null,runId:reply.sourceRunId??null};
     if(!reply.files)return this.recordReply(this.row(row.request_id),{eventId:reply.eventId,kind:reply.kind,text:reply.text,turnOutcome:reply.turnOutcome,replyBody:reply.replyBody,closingLine:reply.closingLine,answerGroup:reply.answerGroup,answersQuestion:reply.answersQuestion??undefined,notify:reply.notify===true,alsoMainThread:reply.alsoMainThread===true,workDisposition:reply.workDisposition??undefined,settlementProof:reply.settlementProof,completionTurnId:reply.completionTurnId??null,renewalDiagnostic:reply.renewalDiagnostic,handBack:reply.handBack??undefined,quiet:reply.quiet??undefined,responder});
-    let whole:any;
-    try {whole=await client.request<any>('GET',`/sessions/v1/peers/requests/${encodeURIComponent(row.request_id)}/replies/${encodeURIComponent(reply.eventId)}`,undefined,OWNER_READ_RESPONSE_MS,true,this.peerReadController.signal);}
+    let whole:unknown;
+    try {
+      whole=await client.request<unknown>('GET',`/sessions/v1/peers/requests/${encodeURIComponent(row.request_id)}/replies/${encodeURIComponent(reply.eventId)}`,undefined,OWNER_READ_RESPONSE_MS,true,this.peerReadController.signal,true);
+      if(!record(whole)||whole.eventId!==reply.eventId||whole.kind!==reply.kind||!Array.isArray(whole.files)||whole.files.length!==reply.files
+        ||!record(whole.responder)||whole.responder.peer!==row.peer||typeof whole.responder.sessionId!=='string'
+        ||reply.responderSessionId!==undefined&&whole.responder.sessionId!==reply.responderSessionId
+        ||reply.sourceInputId!=null&&whole.responder.inputId!==reply.sourceInputId
+        ||reply.sourceRunId!=null&&whole.responder.runId!==reply.sourceRunId
+        ||whole.files.some(file=>!record(file)||typeof file.name!=='string'||typeof file.contentType!=='string'||typeof file.base64!=='string'))
+        throw new PeerReplyContractError('The retained peer reply did not match its advertised event, responder and files.');
+    }
     catch(error) {
       if(this.stopped)return null;
       log('warn','session_peer_reply_fetch_failed',{request_id:row.request_id,peer:row.peer,event_id:reply.eventId,historical,...errorFields(error)});
@@ -1634,10 +1681,7 @@ export class SessionPeers {
       // server mid-restart (2026-10-04, request c5a8444f). Fail only if it cannot be fetched.
       const pulled=await this.pullReply(client,row,reply,false);
       if(this.stopped)return;
-      if(!pulled&&(reply.status==='failed_deadline'||reply.status==='failed_budget')){
-        this.settle(row,'failed',`The peer could not return its answer: ${reply.status==='failed_deadline'?'delivery reached its deadline':'delivery exhausted its retry budget'}, and fetching it failed. ${reply.eventId}`);
-        return;
-      }
+      if(!pulled)return; // The retained reply still exists even after push retries end.
     }
     row=this.row(row.request_id);
     if(row.outcome)return;

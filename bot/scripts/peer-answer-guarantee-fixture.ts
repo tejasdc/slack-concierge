@@ -5,6 +5,35 @@ import {tmpdir} from 'node:os';
 import {runFixtureChild} from './fixture-child';
 
 const authorization='peer-answer-guarantee-2026-11-15';
+async function checkPeerReplyTransfer(PeerClient:typeof import('../src/session-peers').PeerClient){
+ const expected={text:'Retained reply',files:[{base64:'YWJjZA=='}]};
+ const encoded=new TextEncoder().encode(JSON.stringify(expected));
+ const server=Bun.serve({hostname:'127.0.0.1',port:0,fetch(request){
+  const stalls=new URL(request.url).pathname.endsWith('/stall');
+  let timer:ReturnType<typeof setInterval>;
+  return new Response(new ReadableStream<Uint8Array>({
+   start(controller){
+    let offset=0;
+    timer=setInterval(()=>{
+     if(stalls&&offset)return;
+     controller.enqueue(encoded.subarray(offset,offset+8));
+     offset+=8;
+     if(offset>=encoded.length){clearInterval(timer);controller.close();}
+    },50);
+   },
+   cancel(){clearInterval(timer);},
+  }),{headers:{'content-type':'application/json'}});
+ }});
+ const client=new PeerClient('fixture',`http://127.0.0.1:${server.port}`,'fixture');
+ const path='/sessions/v1/peers/requests/test';
+ try {
+  await Promise.all([
+   client.request('GET',path+'/replies/progressing',undefined,250,false).then(result=>assert.deepEqual(result,expected)),
+   assert.rejects(client.request('GET',path+'/replies/stall',undefined,250,false)),
+   assert.rejects(client.request('GET',path,undefined,250,false,undefined,true)),
+  ]);
+ } finally {await server.stop(true);}
+}
 export async function checkPeerAnswerGuarantee(){
  const state=await mkdtemp(join(tmpdir(),'concierge-peer-answer-guarantee-'));
  try{return await runFixtureChild({command:process.execPath,args:[import.meta.path,'--child'],env:{...process.env,
@@ -18,6 +47,7 @@ async function child(){
   import('../src/state'),import('../src/session-inputs'),import('../src/session-owner'),
   import(process.env.PEER_GUARANTEE_FIXTURE_PEER_MODULE??'../src/session-peers')]);
  const {SessionPeers,PeerClient}=peerImplementation as typeof import('../src/session-peers');
+ await checkPeerReplyTransfer(PeerClient);
  const source=createNativeSession('codex',{title:'Peer guarantee fixture source'});
  const target=createNativeSession('codex',{title:'Peer guarantee fixture target'});
  const sourceInput=retainSessionInput({sessionId:source.id,scope:'fixture',actionId:'peer-guarantee-source',kind:'input',origin:'human',payload:{text:'fixture'}}).input;
@@ -316,7 +346,7 @@ async function child(){
     'the same legacy final is accepted after a fresh exact upgraded ready status');
   await peers.stop();
   assert.equal(cancelPosts,1,'the exact explicit cancellation is also sent through the normal peer revoke path');
-  console.log(JSON.stringify({fixture:'peer-answer-guarantee',malformedStatusPreservedProof:true,nestedExecutionAndReplyValidation:true,
+  console.log(JSON.stringify({fixture:'peer-answer-guarantee',progressingRetainedRepliesOutliveStatusDeadline:true,malformedStatusPreservedProof:true,nestedExecutionAndReplyValidation:true,
    emptyProgressRejectedBeforeWrite:true,malformedInputErrorRejectedBeforeWrite:true,
    replyDispositionContextValidated:true,validFinalWorkDispositionAccepted:true,
    overlapSerialized:true,exactHoldRecoverySingleRead:true,historicalNoticeIdentitiesPreserved:true,progressPreserved:true,

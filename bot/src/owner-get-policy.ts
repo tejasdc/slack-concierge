@@ -1,4 +1,5 @@
 import {presentationContractFor} from './presentation-reader-contracts';
+import {PEER_REPLY_MAX_RESPONSE_BYTES} from './owner-transport-policy';
 
 type Route=Readonly<{path:string;purpose:string;maxResponseBytes:number;kind:'control'|'legacy'}>;
 const MiB=1024*1024;
@@ -57,7 +58,7 @@ export const OWNER_GET_EXCEPTIONS:readonly Route[]=[
  {path:'/work-thread',purpose:'which Inbox thread one change was made for; the turns running then and their transcripts',maxResponseBytes:MiB,kind:'control'},
  {path:'/peers/operations/:id',purpose:'one exact peer project setup receipt',maxResponseBytes:MiB,kind:'control'},
  {path:'/peers/requests/:id',purpose:'one exact peer request status',maxResponseBytes:2*MiB,kind:'control'},
- {path:'/peers/requests/:id/replies/:id',purpose:'one exact peer reply including retained files',maxResponseBytes:64*MiB,kind:'control'},
+ {path:'/peers/requests/:id/replies/:id',purpose:'one exact peer reply including retained files',maxResponseBytes:PEER_REPLY_MAX_RESPONSE_BYTES,kind:'control'},
  {path:'/sessions/:id/details/:id',purpose:'one provider runtime detail',maxResponseBytes:32*MiB,kind:'control'},
  {path:'/sessions/:id/artifacts/:id',purpose:'one provider runtime artifact',maxResponseBytes:64*MiB,kind:'control'},
  {path:'/inbox/obligations',purpose:'one bounded view of every open Inbox obligation, owner and age',maxResponseBytes:2*MiB,kind:'control'},
