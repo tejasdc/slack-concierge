@@ -2584,9 +2584,11 @@ export class SessionCommunicationCoordinator {
             ?transcriptRoute.sourceMessageId:transcriptMessageId;
         const transcriptSource=transcriptSourceId?getAcceptedSessionInput(transcriptSourceId):null;
         const transcript=transcriptSource?JSON.parse(transcriptSource.payload_json):null;
-        const voiceCapture=['pebble','monologue','alexa','voice-memo'].includes(transcript?.capture?.source?.kind);
+        const captureSource=transcript?.capture?.source;
+        const voiceCapture=['pebble','monologue','alexa','voice-memo'].includes(captureSource?.kind)
+            ||(captureSource?.kind==='thinkering'&&Array.isArray(captureSource.metadata?.recordings)&&captureSource.metadata.recordings.length>0);
         const transcriptWork=!!threadRoot&&input.requestedEffect==='work'&&!input.saved&&!bankedForThread
-            &&!!transcriptSource&&(transcriptSource.origin==='human'||(voiceCapture&&!!transcript?.capture?.source?.metadata?.agentSource));
+            &&!!transcriptSource&&(transcriptSource.origin==='human'||(voiceCapture&&!!captureSource?.metadata?.agentSource));
         const sourceWords=typeof transcript?.text==='string'?transcript.text:'';
         const corrections=input.transcriptCorrections===undefined?undefined:
             readTranscriptCorrections(input.transcriptCorrections,transcriptWork?sourceWords:null);

@@ -32,7 +32,7 @@ try{
  const area=topicsCommand(router.actor,{verb:'area.create',action_id:'area',name:'Question notification checks'}).area;
  const capture=(text:string,origin:'human'|'agent'='human',replyToMessage?:object,spoken=false)=>{
   const id=randomUUID();retainSessionInput({id,sessionId:inboxId,scope:'surface:thinkering',actionId:id,kind:'input',origin,
-    payload:{text,replyToMessage,...(spoken?{capture:{id,source:{kind:'monologue',id}}}:{})}});
+    payload:{text,replyToMessage,...(spoken?{capture:{id,source:{kind:'thinkering',id,metadata:{recordings:[{captureId:id,words:'device',following:true}]}}}}:{})}});
   recordSessionEvent({eventId:`admitted:${id}`,sessionId:inboxId,inputId:id,kind:'inbox_capture',payload:{}});return id;
  };
  const root=capture('Explain why Gmail quotes do not appear above the keyboard. Notify me when the answer is ready.','human',undefined,true);

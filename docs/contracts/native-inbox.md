@@ -608,7 +608,8 @@ linked, while an earlier attempt's completion closed the only tracked task.
 ### Work briefs for spoken captures
 
 Work briefs for spoken captures carry the router's transcript review. A rewritten
-Pebble, Monologue, Alexa or Voice Memos brief requires
+brief from Pebble, Monologue, Alexa, Voice Memos or a thnkr.ing capture with a
+recording requires
 `--transcript-corrections '[{"heard":"quotes","corrected":"codes","confidence":"likely"}]'`
 or an explicit `[]` after review if no terms changed or are doubtful. Confidence is
 `confirmed`, `likely` or `uncertain`. An uncertain term can have a null replacement.
