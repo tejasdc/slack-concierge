@@ -10,10 +10,13 @@ stopped moving (`stuck-work-watch.ts`), a dependency that stopped retrying
 table by whoever saw them and delivered here once a minute, all pending ones in one input.
 
 Repair batches use the full identity of the oldest pending notice to derive their
-delivery ID. The Mac and server each commit the queued input and every member's
-delivery receipt in one transaction. The queue wakes after that commit. A notice
-receipt proves the bound repair session has custody. To verify that the repair
-agent received the notice, check the linked turn for provider acknowledgement.
+delivery ID. The Mac and server each commit the accepted input and every member's
+delivery receipt in one transaction. Concierge then steers the input into the
+running repair session or queues it for the next turn. A later pass picks up the
+same accepted input if Pause or an interruption held its dispatch. The separate
+sign-in renewal request can still reach the Mac browser worker while repair is
+paused. To verify that the repair agent received a notice, check its linked turn
+or steered message for provider acknowledgement.
 
 The stuck-answer check counts results and stall notices still owed to a requester.
 When the requester explicitly cancels, Concierge already gives it a cancellation receipt.

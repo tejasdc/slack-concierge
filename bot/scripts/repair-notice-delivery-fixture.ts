@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {randomUUID} from 'node:crypto';
 import {mkdirSync,mkdtempSync,realpathSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -9,8 +10,10 @@ process.env.CONCIERGE_STATE_DB=join(scratch,'state.db');
 process.env.CONCIERGE_WORKSPACE_ROOT=scratch;
 const {db}=await import('../src/state');
 const {SessionOwner}=await import('../src/session-owner');
-const {createNativeSession,getAcceptedSessionInput,updateSessionMetadata}=await import('../src/session-inputs');
+const {attachSessionSteering,createNativeSession,getAcceptedSessionInput,updateSessionMetadata}=await import('../src/session-inputs');
 const {markRepairNoticesDelivered,pendingRepairNotices,recordRepairNotice}=await import('../src/repair-notices');
+const {PeerClient,SessionPeers}=await import('../src/session-peers');
+const {SIGNIN_WORKER}=await import('../src/signin-renewal');
 const project=join(scratch,'agents','concierge-repair');
 
 try {
@@ -18,7 +21,11 @@ try {
   writeFileSync(join(project,'AGENTS.md'),'Fixture project');
   const repair=createNativeSession('claude-code',{cwd:project,summary:'Repair fixture',standingRole:'concierge-repair',repairAgent:true});
   const pendingAtWake:number[]=[];
-  const owner=new SessionOwner({available:()=>true,stop:async()=>false,steer:()=>false,wake:()=>{
+  let liveRepairTurn:number|null=null;
+  const owner=new SessionOwner({available:()=>true,stop:async()=>false,steer:input=>{
+    if(liveRepairTurn===null||input.session_id!==repair.id)return false;
+    return attachSessionSteering(input.id,liveRepairTurn).steering_id!==null;
+  },wake:()=>{
     pendingAtWake.push(pendingRepairNotices(db).length);
   }},scratch);
 
@@ -42,11 +49,6 @@ try {
   record(second,'Backlogged fault sharing the legacy prefix');
   record(wifi,'Wi-Fi stall evidence');
 
-  updateSessionMetadata(repair.id,{suspended:true});
-  assert.equal(await owner.deliverRepairNotices(),0);
-  assert.equal(pendingRepairNotices(db).length,2);
-  updateSessionMetadata(repair.id,{suspended:false});
-
   db.exec(`CREATE TEMP TRIGGER fixture_refuse_notice_receipt BEFORE UPDATE OF delivered_input_id ON repair_notices
     WHEN NEW.key = 'mac-wifi-stall:fixture' BEGIN SELECT RAISE(ABORT,'fixture receipt failure'); END`);
   await assert.rejects(owner.deliverRepairNotices(),/fixture receipt failure/);
@@ -59,7 +61,7 @@ try {
 
   assert.equal(await owner.deliverRepairNotices(),2);
   const id=receipt(wifi).delivered_input_id;
-  assert.ok(id?.startsWith('repair-notice-v2:'));
+  assert.ok(id?.startsWith('repair-notice:v2:'));
   assert.equal(receipt(second).delivered_input_id,id);
   assert.equal(receipt(first).delivered_input_id,legacyId);
   assert.deepEqual(getAcceptedSessionInput(legacyId),original);
@@ -75,7 +77,56 @@ try {
   assert.doesNotMatch(queued.user_text,/Previously delivered fault/);
   assert.equal(await owner.deliverRepairNotices(),0);
   assert.deepEqual(pendingAtWake,[0],'wake follows the committed notice receipts');
-  console.log('Repair notice fixture: legacy receipt preserved, failed batch rolled back, exact backlog queued once.');
+
+  // A paused repair session can retain the health batch while the separate Mac
+  // browser worker still receives the renewal request.
+  db.query("UPDATE sqlite_sequence SET seq=99 WHERE name='sessions'").run();
+  const browser=createNativeSession('codex',{cwd:project,summary:'Browser renewal fixture'});
+  assert.equal(browser.id,100);
+  const receiver=new SessionPeers({self:'mac',owner,clients:new Map([
+    ['cloud',new PeerClient('cloud','http://127.0.0.1:1','fixture-token')],
+  ]),isOwnerAlive:()=>true,onError:error=>{throw error;}});
+  const localRenewals:string[]=[];
+  Object.assign(owner,{communication:{
+    peersOrNull:()=>receiver,
+    externalAsk(request:{address:string}){localRenewals.push(request.address);},
+  }});
+  updateSessionMetadata(repair.id,{suspended:true});
+  record('a-later-fault','Another health notice');
+  const renewalKey='claude-signin:fixture@example.test:123';
+  recordRepairNotice(db,{key:renewalKey,kind:'claude_signin_expired',text:'Fixture renewal notice'});
+  assert.equal(await owner.deliverRepairNotices(),2);
+  const pausedId=receipt('a-later-fault').delivered_input_id!;
+  assert.equal(receipt(renewalKey).delivered_input_id,pausedId);
+  assert.equal(getAcceptedSessionInput(pausedId)?.turn_id,null);
+  assert.deepEqual(localRenewals,[SIGNIN_WORKER.address]);
+  assert.equal(await owner.deliverRepairNotices(),0);
+  assert.equal(getAcceptedSessionInput(pausedId)?.turn_id,null);
+
+  // A subsequent pass sees only the earlier accepted input and can use normal
+  // live steering if the repair agent is now working.
+  updateSessionMetadata(repair.id,{suspended:false});
+  liveRepairTurn=original!.turn_id!;
+  db.query("UPDATE turns SET status='running' WHERE id=?").run(liveRepairTurn);
+  assert.equal(await owner.deliverRepairNotices(),0);
+  const recovered=getAcceptedSessionInput(pausedId)!;
+  assert.equal(recovered.turn_id,liveRepairTurn);
+  assert.ok(recovered.steering_id);
+  record('fault-during-run','Health notice while busy');
+  assert.equal(await owner.deliverRepairNotices(),1);
+  assert.equal(getAcceptedSessionInput(receipt('fault-during-run').delivered_input_id!)?.turn_id,liveRepairTurn);
+  assert.equal(await owner.deliverRepairNotices(),0);
+  assert.deepEqual(localRenewals,[SIGNIN_WORKER.address]);
+
+  // A mixed batch takes its ID from the non-renewal notice and remains valid
+  // provenance at the actual Mac peer entrance for its renewal request.
+  const incoming={requestId:randomUUID(),origin:{peer:'cloud',sessionId:'concierge:1',inputId:pausedId,runId:'fixture-run'},
+    address:SIGNIN_WORKER.address,requestedEffect:'work',text:'Renew fixture sign-in.',
+    machineNeed:{kind:'provider-renewal',why:'Fixture renewal'}};
+  const received=await receiver.accept(incoming);
+  assert.equal(received.sessionId,`concierge:${browser.id}`);
+  assert.equal(JSON.parse(getAcceptedSessionInput(received.operationId)!.payload_json).machineNeed.kind,'provider-renewal');
+  console.log('Repair notice fixture: rollback, exact retry, Pause, live steering and both renewal entrances passed.');
 } finally {
   rmSync(scratch,{recursive:true,force:true});
 }

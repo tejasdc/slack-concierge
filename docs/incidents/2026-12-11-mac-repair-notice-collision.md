@@ -24,19 +24,22 @@ notice receipts.
 
 ## Fix
 
-Derive new delivery IDs from the entire key under a distinct namespace. Commit the
-accepted input, its queued turn and the notice receipts together, then wake the
-standing session. Keep earlier inputs and receipts intact.
+Derive new delivery IDs from the entire key, keeping the repair-notice prefix
+that the Mac uses to recognize sign-in renewals. Commit the accepted input and
+the notice receipts together. The existing dispatcher queues or steers that
+input, and the next pass recovers the same input if dispatch was interrupted.
+Keep earlier inputs and receipts intact.
 
 ## Acceptance scenario
 
 - **Seed:** an accepted legacy notice, a pending notice that differs only after
   the truncation boundary, and a newer Wi-Fi notice.
-- **Action:** attempt to deliver while paused, then resume and force a receipt
-  write failure. Clear the fault and run delivery twice.
+- **Action:** force a receipt write failure and retry. Send another batch with a
+  sign-in renewal while the repair session is paused, then let it resume.
 - **Expected:** both waiting notices reach one queued input for the bound repair
   session. No partial queue items or receipts survive the failed attempt. The
   original input and receipt stay intact and the second successful pass queues
-  nothing.
+  nothing. Renewal reaches the separate browser worker while repair is paused.
+  A running repair session receives the accepted health input by steering.
 - **Replayable offline:** yes. Run `bun run scripts/repair-notice-delivery-fixture.ts`
   from `bot`.
