@@ -23,6 +23,8 @@ LOG_NAMES = ('concierge.log', 'concierge.err', 'speech.log', 'speech.err', 'upda
              'playwright-mcp.log', 'playwright-mcp.err')
 LOW_BYTES = 20 * GIB
 RECOVER_BYTES = 25 * GIB
+URGENT_BYTES = 12 * GIB
+URGENT_RECOVER_BYTES = 16 * GIB
 IDLE_SECONDS = 7 * 86400
 REBUILDABLE = {'node_modules', 'dist', 'build', '.next', '.turbo', '.svelte-kit', '.vite',
                '.cache', 'coverage', '__pycache__', '.build', 'target', '.pytest_cache',
@@ -301,7 +303,7 @@ def write_state(path, value):
     os.replace(staging, path)
 
 
-def send_pressure(episode, free, recovered):
+def send_pressure(episode, free, recovered, *, urgent=None):
     # Read the installer's actual peer configuration; never duplicate its server address or token.
     plist = Path.home() / 'Library/LaunchAgents/com.tejasdc.concierge.plist'
     with open(plist, 'rb') as source:
@@ -309,31 +311,52 @@ def send_pressure(episode, free, recovered):
     peers = json.loads(env['CONCIERGE_PEERS'])
     cloud = next(peer for peer in peers if peer['name'] == 'cloud')
     token = Path(env['CONCIERGE_PEER_TOKEN_FILE']).read_text().strip()
+    body = {'episode': episode, 'freeBytes': free, 'recovered': recovered}
+    key = 'mac-disk-low:' + str(episode)
+    if urgent is not None:
+        body['urgentCrossing'] = urgent['urgentCrossing']
+        body['observedFreeBytes'] = urgent['observedFreeBytes']
+        key = f"mac-disk-urgent:{episode}:{urgent['urgentCrossing']}"
     request = urllib.request.Request(cloud['url'] + '/sessions/v1/peers/mac-disk-warning',
-        data=json.dumps({'episode': episode, 'freeBytes': free, 'recovered': recovered}).encode(),
+        data=json.dumps(body).encode(),
         headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'}, method='POST')
     with urllib.request.urlopen(request, timeout=15) as response:
         receipt = json.loads(response.read(4096))
-    if receipt.get('status') not in ('recorded', 'duplicate') or receipt.get('key') != 'mac-disk-low:' + str(episode):
+    if receipt.get('status') not in ('recorded', 'duplicate') or receipt.get('key') != key:
         raise RuntimeError('notice transport returned no matching acceptance receipt')
 
 
 def low_space(state, free):
     path = state / 'mac-disk-pressure.json'
     prior = json.loads(path.read_text()) if path.exists() else {'episode': 0, 'low': False, 'pending': []}
-    if free >= RECOVER_BYTES and prior['low']:
+    if free >= RECOVER_BYTES:
         prior['low'] = False
+    if free >= URGENT_RECOVER_BYTES:
+        prior['urgentEpisode'] = None
     if free < LOW_BYTES and not prior['low']:
         prior['episode'] += 1
         prior['low'] = True
-        prior['pending'].append(prior['episode'])
+        if free >= URGENT_BYTES:
+            prior['pending'].append(prior['episode'])
+    urgent_pending = prior.setdefault('urgentPending', [])
+    if free < URGENT_BYTES and prior.get('urgentEpisode') != prior['episode']:
+        prior['urgentEpisode'] = prior['episode']
+        prior['urgentCrossing'] = prior.get('urgentCrossing', 0) + 1
+        urgent_pending.append({'episode': prior['episode'], 'urgentCrossing': prior['urgentCrossing'],
+                               'observedFreeBytes': free})
     # Delivery is independent of pressure: recovery never erases an unaccepted obligation.
     write_state(path, prior)
     for episode in prior['pending'][:]:
         send_pressure(episode, free, episode != prior['episode'] or not prior['low'])
         prior['pending'].remove(episode)
         write_state(path, prior)
-    write_state(path, prior)
+    for notice in urgent_pending[:]:
+        recovered = (notice['episode'] != prior['episode']
+                     or notice['episode'] != prior.get('urgentEpisode')
+                     or notice['urgentCrossing'] != prior['urgentCrossing'])
+        send_pressure(notice['episode'], free, recovered, urgent=notice)
+        urgent_pending.remove(notice)
+        write_state(path, prior)
     return prior
 
 

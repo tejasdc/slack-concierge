@@ -73,7 +73,7 @@ only Python's standard library and the already installed Git, Bun, lsof and nati
   each pending item only after `recorded` or `duplicate`; an unknown send retries
   the same key even at 21 GiB or after recovery above 25 GiB. Later delivery describes
   an earlier episode as recovered when appropriate. The existing
-  authenticated peer channel sends only episode, latest free byte count and recovered flag to
+  authenticated peer channel sends the episode, latest free byte count and recovered flag to
   the server's typed `POST /sessions/v1/peers/mac-disk-warning` sibling. It derives
   its server address and token file from the installed Concierge launchd plist,
   so the updater does not duplicate peer configuration. The server rejects
@@ -84,6 +84,14 @@ only Python's standard library and the already installed Git, Bun, lsof and nati
   No email or new notification
   channel is created. Personal libraries, Downloads, Simulator and unrelated caches
   are outside this upkeep's authority.
+- A reading below 12 GiB records an urgent Inbox warning. A reading at or above
+  16 GiB rearms urgent delivery, even during the same early episode. On December
+  11, storage recovered from 0.26 GiB to 18.06 GiB, then fell to 0.38 GiB without
+  rearming the 20 GiB warning. The separate recovery band covers that second
+  drop and keeps small swings around 12 GiB quiet. The 12 GiB threshold would have
+  caught the observed descent before it reached 7.51 GiB and the later outage.
+  When the first reading of an episode is already below 12 GiB, that single
+  urgent notice serves both purposes.
 
 ## Evidence and rollback
 
@@ -91,7 +99,7 @@ Private state beside Concierge's ledger:
 
 - `mac-disk-maintenance.json`: latest duration, rotated names, identity deletion count,
   successfully retired paths/HEADs, hold reason, errors and current free bytes.
-- `mac-disk-pressure.json`: low-space incident identity and transport acknowledgement.
+- `mac-disk-pressure.json`: early episode, urgent crossing identity and pending deliveries.
 - `mac-disk-maintenance.lock`: prevents concurrent passes without blocking.
 
 The existing update log receives the same structured receipt. Rotation preserves
@@ -125,8 +133,9 @@ admits a proven survivor, and existing dead-owner recovery clears a stale claim.
 ## Pressure exchange state card
 
 The Mac upkeep is the single writer of episode identity and acknowledgement; the
-server Inbox is the single writer of accepted warning records. Identity is the
-persisted `mac-disk-low:<episode>` across retries, never the reading or a clock tick.
+server Inbox is the single writer of accepted warning records. An early warning
+keeps `mac-disk-low:<episode>` across retries. An urgent warning keeps
+`mac-disk-urgent:<episode>:<crossing>`, including its original free-byte reading.
 Low space records a new episode locally before transport; server acceptance creates
 one service input and attention entry transactionally; only a matching `recorded`
 or `duplicate` answer removes the local pending obligation. Pressure recovery never
@@ -138,11 +147,11 @@ a new identity. No provider turn or second scheduler carries this exchange.
 
 Recorded/duplicate establishes server Inbox acceptance, not device display or human
 reading. The ordinary Inbox owner files the service input into a thread and existing
-attention delivery follows it. Older Mac source never calls the new route; a newer
-Mac talking to an older server keeps its pending identity and retries after server
-deployment. Disposable acceptance repeats a committed warning with a changed byte
-reading and verifies one input, one attention item and original content retained;
-it also refuses unverified and prose-bearing requests before mutation.
+attention delivery follows it. Older Mac clients keep the original message and receipt.
+A newer Mac talking to a server that rejects the urgent fields keeps its pending
+identity and retries after server deployment. The disposable acceptance records
+two distinct urgent crossings inside one early episode, deduplicates replay,
+preserves the original notice and refuses forged peer marks and malformed requests.
 
 Rollback uses the existing gated Mac updater with a correcting Git commit removing
 the invocation. Existing archives and private receipts remain; nothing is restored

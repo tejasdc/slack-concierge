@@ -50,8 +50,27 @@ async function child() {
     assert.equal(questions.length, 1);
     assert.equal(questions[0].kind, 'reading');
     assert.equal(questions[0].state, 'open');
+    const urgent = async (value: object) => fetch(`http://127.0.0.1:${port}${path}`, {
+      ...authenticated, body: JSON.stringify({episode: 1, freeBytes: 8 * 1024 ** 3, recovered: false, ...value}),
+    });
+    const invalid = await urgent({urgentCrossing: 1});
+    assert.equal(invalid.status, 400);
+    const first = await urgent({urgentCrossing: 1, observedFreeBytes: 11 * 1024 ** 3, recovered: true});
+    assert.equal(first.status, 202, await first.clone().text());
+    assert.deepEqual(await first.json(), {status: 'recorded', key: 'mac-disk-urgent:1:1'});
+    const replay = await urgent({urgentCrossing: 1, observedFreeBytes: 11 * 1024 ** 3});
+    assert.deepEqual(await replay.json(), {status: 'duplicate', key: 'mac-disk-urgent:1:1'});
+    const renewed = await urgent({urgentCrossing: 2, observedFreeBytes: 8 * 1024 ** 3});
+    assert.equal(renewed.status, 202, await renewed.clone().text());
+    assert.deepEqual(await renewed.json(), {status: 'recorded', key: 'mac-disk-urgent:1:2'});
+    const urgentInputs = db.query(`SELECT id, payload_json FROM session_inputs
+      WHERE id LIKE 'service:service-notice:mac-disk-urgent:%' ORDER BY id`).all() as {id: string; payload_json: string}[];
+    assert.equal(urgentInputs.length, 2);
+    assert.match(JSON.parse(urgentInputs[0].payload_json).text, /Earlier urgent Mac disk warning[\s\S]*11\.0 GiB/);
+    assert.match(JSON.parse(urgentInputs[1].payload_json).text, /critically low[\s\S]*8\.0 GiB/);
+    for (const input of urgentInputs) assert.ok(topicOfRoot(input.id));
     console.log(JSON.stringify({fixture: 'mac-disk-warning-ingress', status: 'passed',
-      proof: 'real gateway+owner rejects forged peer headers, requires token and records one server Inbox warning'}));
+      proof: 'authenticated gateway and owner file the early warning and two distinct urgent crossings once each'}));
   } finally {
     await gateway.stop(true);
     await server.stop(true);
