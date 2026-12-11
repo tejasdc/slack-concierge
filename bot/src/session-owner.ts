@@ -69,6 +69,7 @@ import {hostScriptDigest,hostScriptPath} from './execution-host-client';
 import {providerOwnerEnvironment} from './provider-owner-environment';
 import {escalationReason,topModel} from './model-escalation';
 import {isThinkingModel} from './implementation-models';
+import {isImplementationWorker,workerOwner} from './implementation-workers';
 import {humanChoseProvider,humanChoseThinkingModel} from './model-escalation-custody';
 import {STILL_WAITING_MINUTES,supersedeWaitingJournalObservations} from './request-liveness';
 import {lastLaunchedConversationHome,nativeConversationHome} from './session-runner-home';
@@ -3467,6 +3468,8 @@ export class SessionOwner {
       const local=localSessionNumber(follower.sessionId);
       const peer=local===null?this.peers?.splitAddress(peerSessionView(follower.sessionId)?.address??'')??null:null;
       if(local===null&&!peer){log('info','thread_follower_skipped',{input_id:saved.id,follower:follower.sessionId,reason:'unaddressable_peer'});continue;}
+      const followerRow=local!==null?getSessionById(local):null;
+      if(followerRow&&isImplementationWorker(followerRow)){log('info','thread_follower_skipped',{input_id:saved.id,follower:follower.sessionId,reason:'implementation_worker'});continue;}
       try{
         this.communication.forwardToFollower({inbox:session,inputId:saved.id,follower:{sessionId:follower.sessionId,local,peer},topicId,topicTitle:title,root,
           text:String(input.text??''),...(Array.isArray(input.attachments)&&input.attachments.length?{attachments:input.attachments as string[]}:{})});
@@ -3506,7 +3509,15 @@ export class SessionOwner {
       nestedAuthor={sessionId:rootSession,requestId:typeof rootMessage.author.requestId==='string'?rootMessage.author.requestId:null};
     }
     const targets=replyTargets(topicId,messageId,candidate=>this.canSend(candidate));
-    const chosen=nestedAuthor?.sessionId??(typeof input.deliverTo==='string'?input.deliverTo:targets.default);
+    let chosen=nestedAuthor?.sessionId??(typeof input.deliverTo==='string'?input.deliverTo:targets.default);
+    // A reply to an implementation worker's message goes to the session that owns its work: the
+    // worker's designer when it works this thread, otherwise the thread's usual default.
+    const workerRow=localSessionNumber(chosen)!==null?getSessionById(localSessionNumber(chosen)!):null;
+    if(workerRow&&isImplementationWorker(workerRow)){
+      const owner=workerOwner(workerRow),ownerId=owner?`concierge:${owner.id}`:null;
+      chosen=ownerId&&targets.choices.some(item=>item.sessionId===ownerId)?ownerId:targets.default;
+      if(nestedAuthor)nestedAuthor={sessionId:chosen,requestId:null};
+    }
     if(chosen===targets.router)return null;
     const choice=targets.choices.find(item=>item.sessionId===chosen);
     if(!choice)throw new SessionOwnerError('That session is not working on this thread, so the reply was not sent to it.',409,'REPLY_TARGET_UNKNOWN');

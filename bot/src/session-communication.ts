@@ -12,6 +12,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import {implementationAlias} from './implementation-models';
 import {reconcileAskedAnswerClocks} from './asked-answer';
 import {implementationEditDecision,recordImplementationEditReason} from './implementation-edit-gate';
+import {workerRequestRefusal} from './implementation-workers';
 import {isLiveCommandTurn} from './claude-terminal-process';
 import { db, finishTurn, getChannel, getSessionById, getSlackUserInputClaim, observeExecutionChanges, observeTurnFacts, settleTurnDependencies, SETTLED_EXECUTION_SQL, codexUnacknowledgedRecovery, type SessionRow } from './state';
 import { resolveReplySession } from './slack-thread-identity';
@@ -2570,6 +2571,13 @@ export class SessionCommunicationCoordinator {
         // it waits days, so its answer needs a return address that is not the asker's own turn.
         const bankedForThread=!!input.saved&&input.saved.kind==='banked'&&input.thread!==undefined&&!sessionMetadata(getSessionById(actor.session)!).inbox;
         const threadRoot=input.implementation?null:routedFrom?.root??(bankedForThread?bankedWorkThread(input.thread):inboxRequestThread(getSessionById(actor.session)!,input.thread));
+        if(input.address&&input.peer===undefined){
+            // A cheaper implementation worker never becomes an owner: only its designer gives it
+            // work, and no one gives it thread work or his messages (Jot, 2026-12-08..11).
+            const refusal=workerRequestRefusal(getSessionById(this.address(input.address).session)!,actor.session,
+                {work:input.requestedEffect==='work',thread:!!threadRoot});
+            if(refusal)throw new Error(refusal);
+        }
         if(threadRoot&&(typeof input.summary!=='string'||!input.summary.trim()||/[\r\n]/.test(input.summary)))
             throw new Error('A thread request needs a one-line summary for its visible handoff.');
         const currentInput=actor.inputId?getAcceptedSessionInput(actor.inputId):null;
