@@ -538,6 +538,9 @@ independent of a keyword match or code withholding. An empty local window or a
 window beginning before local history comes with a plain-language explanation
 and points to Messages on the iPhone or Photos for a saved image. The dates mark
 observed rows and cannot establish continuous coverage or iCloud sync.
+Messages carrying text or an attachment with an unusable date can appear in
+whole-history reads with a null timestamp. `localHistory.hasUndatedMessages`
+flags them, and explicit date windows only include messages with usable dates.
 
 Shown messages carry their
 Messages GUID as `id` and their `chatGuid`; `chats` gives shown conversations' exact identifier
