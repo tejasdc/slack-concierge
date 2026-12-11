@@ -9,6 +9,7 @@ import {agentLedgerImageCommand} from '../src/agent-ledger-image-boundary';
 import {API_CREDITS_ACCOUNT,apiCreditsConfigDir,apiCreditsEnvironment} from '../src/claude-api-route';
 import {applyClaudeHomeSignIn,claudeHomeHasFileSignIn,claudeHomeRecordedAccount,claudeStatusAccount,usableClaudeToken} from '../src/claude-token-login';
 import {restoreArchivedClaudeTranscript} from '../src/claude-archive-resume';
+import {acquireClaudeTranscriptLock,usesServerClaudeTranscriptArchive,type ClaudeTranscriptLock} from '../src/claude-transcript-lock';
 
 // When the owner places a launch on a runner, it names the account, not a path: the path is the
 // runner's own (runner-provider-accounts.ts). Passed through unresolved, Claude found no sign-in at
@@ -131,6 +132,17 @@ const exactResume=(()=>{
   if(values.length!==1||!uuid.test(values[0]!))return null;
   return values[0]!;
 })();
+// Host retirement uses the same server-shared advisory locks. Exact UUID resumes
+// take their shard; legacy selectors and interactive invocations share one fence.
+// Managed fresh --print turns have no prior transcript to protect.
+let transcriptLock:ClaudeTranscriptLock|null=null;
+if(await usesServerClaudeTranscriptArchive(join(homedir(),'.claude'))){
+  const legacySessionSelector=args.some(arg=>arg==='--continue'||arg==='-c'||arg==='--fork-session'
+    ||arg==='--resume'||arg==='-r'||arg.startsWith('--resume=')||arg.startsWith('-r'));
+  const managedFreshPrint=!exactResume&&!legacySessionSelector&&args.includes('--print');
+  if(exactResume)transcriptLock=await acquireClaudeTranscriptLock(exactResume);
+  else if(!managedFreshPrint)transcriptLock=await acquireClaudeTranscriptLock(null,{unscoped:true});
+}
 const managedApiCreditsLaunch=process.env.CONCIERGE_CLAUDE_ROUTE===API_CREDITS_ACCOUNT&&!process.env.CONCIERGE_CLAUDE_LAUNCH_PARENT_PID;
 const passthrough=['auth','config','doctor','update','mcp','plugin','agents','setup-token'].includes(firstCommandArg??'')
   || args.some(arg=>['--version','-v','--help','-h'].includes(arg))
@@ -416,5 +428,13 @@ claudeStarted=true;
 const [agentExecutable,...agentArgs]=agentLedgerImageCommand([executable,...args]);
 const child=spawn(agentExecutable!,agentArgs,{env:environment,stdio:'inherit'});
 for(const signal of ['SIGINT','SIGTERM'] as const)process.on(signal,()=>child.kill(signal));
-child.on('error',error=>{console.error(error.message);process.exitCode=1;});
-child.on('exit',(code,signal)=>{process.exitCode=signal?128+(signal==='SIGINT'?2:15):(code??1);});
+let childSettled=false;
+const finishChild=async(code:number|null,signal:NodeJS.Signals|null)=>{
+  if(childSettled)return;
+  childSettled=true;
+  process.exitCode=signal?128+(signal==='SIGINT'?2:15):(code??1);
+  try{await transcriptLock?.release();}
+  catch(error){console.error(error instanceof Error?error.message:String(error));process.exitCode=1;}
+};
+child.on('error',error=>{console.error(error.message);void finishChild(1,null);});
+child.on('exit',(code,signal)=>{void finishChild(code,signal);});
