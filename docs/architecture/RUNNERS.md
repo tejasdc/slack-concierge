@@ -822,6 +822,19 @@ It publishes a private writable copy with the exact archived bytes and nanosecon
 time, without replacing an existing live file or sharing the archive's inode. A conflicting
 archive identity refuses recovery. History reads can use the archive without reviving the live
 transcript. Private account directories and the Mac use their existing provider history paths.
+On Linux, Concierge resume and fork paths hold a shared advisory lock for the transcript's
+two-character UUID shard from before restore/read through provider exit or fork completion. The
+managed terminal launcher also holds `unscoped.lock` for legacy selectors and interactive entry;
+managed fresh noninteractive print turns take no transcript lock. The host retirement tool takes
+the matching UUID shard and `unscoped.lock` exclusively and nonblocking while it revalidates and
+unlinks a candidate. Lock files in `/run/lock/concierge-claude-transcripts` are stable host
+coordination state: never truncate or prune them. A missing directory is created lazily with
+root ownership and mode `0700`; an existing directory is never repaired or chmodded, and an
+unsafe directory refuses a server operation that needs a transcript lock. Legacy `--continue`
+and non-UUID `--resume` selectors take only the unscoped lock; Concierge does not guess an archive
+path for them. This fence covers the source-file race; it does not
+change account selection, archive custody, or Mac behavior. Check its real `flock` boundary with
+`bun run bot/scripts/claude-transcript-lock-check.ts`.
 Claude Code retention is a separate host operation. The sweep also affects non-transcript data
 and requires custody evidence for that data before installing a shorter retention window.
 

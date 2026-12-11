@@ -11,6 +11,7 @@ import { claudeQueuedMessages, withQueuedMessages } from "./claude-queued-messag
 import { CLAUDE_HISTORY_FORMAT } from "./provider-history-format";
 import { claudeConfigDir, locateClaudeTranscript } from "./claude-transcript-watch";
 import { archivedClaudeTranscript, restoreArchivedClaudeTranscript } from "./claude-archive-resume";
+import {acquireClaudeTranscriptLock,usesServerClaudeTranscriptArchive} from './claude-transcript-lock';
 import { ProviderDispatchError } from "./provider-failures";
 import { errorFields, log } from "./log";
 import { db as ownerDb } from "./state";
@@ -1118,11 +1119,22 @@ export async function forkClaudeHistory(input: {
 }, native = { read: getSessionMessages, fork: forkSession }): Promise<RunResult> {
   assertProviderForkPolicy(input.interactionPolicy);
   if (native.read === getSessionMessages) {
-    try { await restoreArchivedClaudeTranscript(claudeConfigDir(), input.sessionUuid, input.cwd); }
-    catch {
-      throw new ProviderDispatchError({message: 'Concierge could not restore the parent Claude Code conversation from the server archive.',
-        terminalConfirmed: true, toolsUsed: []});
-    }
+    const home=claudeConfigDir();
+    const lock=await usesServerClaudeTranscriptArchive(home)?await acquireClaudeTranscriptLock(input.sessionUuid):null;
+    try{
+      try { await restoreArchivedClaudeTranscript(home, input.sessionUuid, input.cwd); }
+      catch {
+        throw new ProviderDispatchError({message: 'Concierge could not restore the parent Claude Code conversation from the server archive.',
+          terminalConfirmed: true, toolsUsed: []});
+      }
+      const history = await native.read(input.sessionUuid, { dir: input.cwd });
+      if (!input.boundary || !history.some(row => row.session_id === input.sessionUuid && row.uuid === input.boundary)) {
+        throw new Error("PROVIDER_FORK_BOUNDARY_NOT_FOUND");
+      }
+      const child = await native.fork(input.sessionUuid, { dir: input.cwd, upToMessageId: input.boundary });
+      if (!child.sessionId || child.sessionId === input.sessionUuid) throw new Error("PROVIDER_FORK_IDENTITY_MISMATCH");
+      return { text: "Fork created.", sessionUUID: child.sessionId, providerTurnId: null, toolsUsed: [] };
+    }finally{await lock?.release();}
   }
   const history = await native.read(input.sessionUuid, { dir: input.cwd });
   if (!input.boundary || !history.some(row => row.session_id === input.sessionUuid && row.uuid === input.boundary)) {
