@@ -261,6 +261,23 @@ class Maintenance(unittest.TestCase):
                           for call in send.call_args_list], [(True, 1, 10), (False, 2, 8)])
         self.assertEqual(json.loads(state.read_text())['urgentPending'], [])
 
+    def test_old_updater_early_recovery_does_not_hold_new_urgent_warning(self):
+        state = self.root / 'mac-disk-pressure.json'
+        with patch.object(m, 'send_pressure', side_effect=OSError('unknown send')):
+            with self.assertRaises(OSError):
+                m.low_space(self.root, 10 * m.GIB)
+        # The previous updater clears only the early low flag at 25 GiB. If it
+        # also observes the next early crossing at 19 GiB, it advances the episode.
+        original = json.loads(state.read_text())
+        for older_read_19 in (False, True):
+            with self.subTest(older_read_19=older_read_19):
+                state.write_text(json.dumps({**original, 'low': older_read_19,
+                                             'episode': 2 if older_read_19 else 1}))
+                with patch.object(m, 'send_pressure') as send:
+                    m.low_space(self.root, 8 * m.GIB)
+                self.assertEqual([(call.args[0], call.args[2], call.kwargs['urgent']['urgentCrossing'])
+                                  for call in send.call_args_list], [(1, True, 1), (2, False, 2)])
+
     def test_failed_rotation_keeps_all_history_and_interruption_does_not_age_again(self):
         log = self.root / 'concierge.log'
         log.write_bytes(b'current' * 100)

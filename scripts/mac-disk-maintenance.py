@@ -332,15 +332,15 @@ def low_space(state, free):
     if free >= RECOVER_BYTES:
         prior['low'] = False
     if free >= URGENT_RECOVER_BYTES:
-        prior['urgent'] = False
+        prior['urgentEpisode'] = None
     if free < LOW_BYTES and not prior['low']:
         prior['episode'] += 1
         prior['low'] = True
         if free >= URGENT_BYTES:
             prior['pending'].append(prior['episode'])
     urgent_pending = prior.setdefault('urgentPending', [])
-    if free < URGENT_BYTES and not prior.get('urgent', False):
-        prior['urgent'] = True
+    if free < URGENT_BYTES and prior.get('urgentEpisode') != prior['episode']:
+        prior['urgentEpisode'] = prior['episode']
         prior['urgentCrossing'] = prior.get('urgentCrossing', 0) + 1
         urgent_pending.append({'episode': prior['episode'], 'urgentCrossing': prior['urgentCrossing'],
                                'observedFreeBytes': free})
@@ -351,7 +351,8 @@ def low_space(state, free):
         prior['pending'].remove(episode)
         write_state(path, prior)
     for notice in urgent_pending[:]:
-        recovered = not prior.get('urgent', False) or notice['urgentCrossing'] != prior['urgentCrossing']
+        recovered = (notice['episode'] != prior.get('urgentEpisode')
+                     or notice['urgentCrossing'] != prior['urgentCrossing'])
         send_pressure(notice['episode'], free, recovered, urgent=notice)
         urgent_pending.remove(notice)
         write_state(path, prior)
