@@ -1307,7 +1307,12 @@ stream at 237 MB/s from the ledger's own filesystem), and that grew with the led
    transient unit, `concierge-ledger-copy-<ms>` (Nice 10, CPU weight 20, four zstd threads,
    because it reads the whole ledger while Concierge serves; its IO weight 20 likely does nothing
    on this host's `none`/`mq-deadline` disk schedulers, so if a copy shows up as disk wait, cap it
-   with IOReadBandwidthMax on the ledger's device), so the end of the update cannot kill it. The
+   with IOReadBandwidthMax on the ledger's device; MemoryHigh 2G, because page cache is charged
+   to the unit that reads it in: on 2026-12-12 the uncapped copy read 30.6 GB of a 21.8 GB ledger
+   in the ten minutes after a restart while the restarted owner re-read 19.1 GB, against 3.2 GB
+   after a restart with no copy, and its loop waited 28 s on storage; the cap makes the kernel
+   reclaim the copy's pages instead), so the end of the update cannot kill it. Each phase
+   (`integrity_check`, `stream`) logs its start and end in the unit's journal. The
    unit checks that Concierge is fully stopped, checkpoints the log into the main file and
    empties it (`wal_checkpoint(TRUNCATE)`) while holding the writer reservation, then starts a
    read transaction on the empty log and releases the writer. SQLite gives that reader read-mark

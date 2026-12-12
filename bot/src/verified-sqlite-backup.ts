@@ -187,7 +187,8 @@ function fileState(path: string) {
  * `freeFloorBytes`: the copy stops and is removed if the disk would fall below that much free.
  */
 export async function publishCompressedLedgerCopy(sourcePath: string, destination: string, freeFloorBytes: number,
-  onPinned: (reservation: string) => void = () => {}): Promise<{ bytes: number; sourceBytes: number; sha256: string }> {
+  onPinned: (reservation: string) => void = () => {},
+  onPhase: (phase: 'integrity_check' | 'stream', status: 'started' | 'completed') => void = () => {}): Promise<{ bytes: number; sourceBytes: number; sha256: string }> {
   if (!destination.endsWith('.zst')) throw new Error('A compressed ledger copy is named .zst.');
   const folder = dirname(destination);
   mkdirSync(folder, { recursive: true, mode: 0o700 });
@@ -218,7 +219,13 @@ export async function publishCompressedLedgerCopy(sourcePath: string, destinatio
       throw new Error(`Ledger file size ${pinned.size} is not its ${pageCount} pages of ${pageSize} bytes.`);
     onPinned(reservation);
 
+    // Phase times show which phase overlapped what on the live host; on 2026-12-12 only the
+    // unit's start and end were recorded, so the check and the stream could not be told apart.
+    const phase = onPhase;
+    phase('integrity_check', 'started');
     checkSqliteBackup(reader);
+    phase('integrity_check', 'completed');
+    phase('stream', 'started');
     const hash = new Bun.CryptoHasher('sha256');
     // Four threads, not every core: the copy now streams while Concierge serves (2026-11-18 live
     // rate 237 MB/s was the ledger filesystem's read, not compression).
@@ -277,6 +284,7 @@ export async function publishCompressedLedgerCopy(sourcePath: string, destinatio
       if (stopped) throw stopped;
       throw error;
     } finally { closeSync(output); }
+    phase('stream', 'completed');
     const after = fileState(sourcePath);
     if (after.size !== pinned.size || after.modifiedNs !== pinned.modifiedNs || after.changedNs !== pinned.changedNs
       || after.inode !== pinned.inode || after.device !== pinned.device)
