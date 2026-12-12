@@ -193,6 +193,7 @@ export function requestApiHandler(_coordinator: RoutedRequestCoordinator | null,
         if (operation === 'edit-gate') return Response.json(sessions.editGate(input));
         if (operation === 'model-start-gate') return Response.json(sessions.modelStartGate(input));
         if (operation === 'edit-reason') return Response.json(sessions.editReason(input));
+        if (operation === 'refusal-resolve') return Response.json(sessions.resolveRefusal(input));
         if (operation === 'codex-maintenance') return Response.json(await sessions.codexMaintenance(input));
         if (operation === 'journal-review') return Response.json(await sessions.journalReview(input));
         if (operation === 'note') return Response.json(await sessions.note(input));

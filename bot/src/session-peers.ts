@@ -29,12 +29,13 @@ import {heldRequestNotice,inputHold,readInputExecution,resolveSessionAddress,ses
 import {log,errorFields} from './log';
 import {deliverRequestReminder} from './request-reminder-carrier';
 import {expireQuestionsForFinalReply,filePeerWorkerNeedInThread,linkForwardedReplyWork,linkInboxDispatchWork,postAgentAnswer,recordSessionMessageRoute,topicOfRoot} from './session-topics';
-import {presentSessionForPeer,receiveSessionFromPeer} from './peer-identity';
+import {localSessionNumber,presentSessionForPeer,receiveSessionFromPeer} from './peer-identity';
 import {followForwardedReply,messageRouteForSource} from './session-inbox';
 import {inboxRequestRoot,returnsToRequester} from './inbox-request-root';
 import {TO_INBOX,topicRootFor} from './session-fit';
 import {clearRetryBreaker,recordRetryFailure} from './retry-breaker';
 import {withRetry,RetryBudgetExhaustedError,retryDelayMs} from './retry';
+import {returnActionRefusal} from './action-refusal-returns';
 import {cancelledWithoutHisStopText,stoppedByTejas,stoppedByTejasText} from './stopped-by-tejas';
 import {noticeTime} from './provider-free-notice';
 import {answerNotice,inboxHandoffNotice,requestLabel,unresolvedRequestReminder} from './session-notices';
@@ -2391,7 +2392,7 @@ export class SessionPeers {
     const owed:OwedRequest[]=[];
     for(const row of db.query(`SELECT * FROM session_peer_deliveries WHERE target_session_id=? AND closed_at_ms IS NULL AND stalled_at_ms IS NULL AND created_at_ms>=? ORDER BY rowid`).all(sessionId,REMINDERS_SINCE_MS) as DeliveryRow[]) {
       if(!handedToARun(row.target_input_id))continue;
-      if(db.query("SELECT 1 FROM session_peer_replies WHERE request_id=? AND kind='final'").get(row.request_id))continue;
+      if(db.query("SELECT 1 FROM session_peer_replies WHERE request_id=? AND kind='final' AND status<>'refused'").get(row.request_id))continue;
       if(waitingOnDependency(sessionId,row.request_id,row.created_at_ms))continue;
       if(mark.offer.includes(row.request_id))db.query('UPDATE session_peer_deliveries SET hook_offered_run=? WHERE request_id=?').run(runId,row.request_id);
       if(mark.remind)db.query("UPDATE session_peer_deliveries SET reminded_at_ms=?,reminded_via='hook' WHERE request_id=? AND reminded_at_ms IS NULL AND hook_offered_run=?").run(this.now(),row.request_id,runId);
@@ -2496,7 +2497,7 @@ export class SessionPeers {
     if(input.notify&&!input.final)this.refuseNotifiedPartial(actor,row.request_id,input.action_id);
     db.transaction(()=>{
       if(input.final)requireChatGptTaskDisposition({kind:'peer_delivery',id:`${row.peer}:${row.request_id}`},input.workDisposition,input.openChatGptIds??[]);
-      if(input.final&&db.query("SELECT 1 FROM session_peer_replies WHERE request_id=? AND kind='final'").get(row.request_id))throw new Error('This request already has a final reply awaiting the peer’s confirmation.');
+      if(input.final&&db.query("SELECT 1 FROM session_peer_replies WHERE request_id=? AND kind='final' AND status<>'refused'").get(row.request_id))throw new Error('This request already has a final reply awaiting the peer’s confirmation.');
       const eventId=randomUUID();
       db.query('INSERT INTO session_peer_replies(event_id,request_id,action_key,kind,payload_json,created_at_ms) VALUES(?,?,?,?,?,?)').run(eventId,row.request_id,key,input.final?'final':'progress',JSON.stringify(payload),this.now());
       const operation=retainSessionInput({sessionId:actor.session,scope:`communication:${actor.inputId}`,actionId:input.action_id,kind:'reply',origin:'agent',
@@ -2540,8 +2541,7 @@ export class SessionPeers {
         // one; any other answer (an origin from before confirmations) leaves it pending and resent.
         // A plain success used to count as delivery while the origin discarded the reply.
         if(answer?.eventId===reply.event_id&&answer.recorded==='refused'){
-          db.query("UPDATE session_peer_replies SET status='refused',error=? WHERE event_id=?").run(answer.reason??'The origin refused this reply.',reply.event_id);
-          log('warn','session_peer_reply_refused_by_origin',{request_id:row.request_id,peer:row.peer,event_id:reply.event_id,kind:reply.kind,reason:answer.reason??null});
+          this.refuseForwardedReply(row,reply,answer.reason??'The origin refused this reply.');
           continue;
         }
         db.query("UPDATE session_peer_replies SET status='forwarded',error=NULL WHERE event_id=?").run(reply.event_id);
@@ -2555,6 +2555,14 @@ export class SessionPeers {
           log('warn','session_peer_turn_need_retry_later',{request_id:row.request_id,peer:row.peer,event_id:reply.event_id,...errorFields(error)});
           continue;
         }
+        // The origin validated this exact reply and answered no: a definitive refusal, told to its
+        // author. No answer, a deadline or a contract mismatch stays uncertain and is not.
+        const refusal=error instanceof RetryBudgetExhaustedError&&error.reason==='permanent'?error.lastError:null;
+        if(refusal instanceof PeerError&&refusal.kind==='refused'&&refusal.status!==null&&refusal.status>=400&&refusal.status<500){
+          this.replyFirstTries.delete(reply.event_id);
+          this.refuseForwardedReply(row,reply,refusal.message);
+          continue;
+        }
         const deadline=error instanceof RetryBudgetExhaustedError&&error.reason==='deadline';
         const status=deadline?'failed_deadline':'failed_budget';
         db.query('UPDATE session_peer_replies SET status=?,error=? WHERE event_id=?').run(status,error instanceof Error?error.message:String(error),reply.event_id);
@@ -2565,6 +2573,30 @@ export class SessionPeers {
     }
     // The status notify reports reply states; let it see the forwarded ones.
     if(forwarded)this.wake();
+  }
+  /**
+   * The origin refused a reply this instance accepted from its agent. The reply's author hears the
+   * exact reason once (admitted before the status changes, so a restart in between only resends a
+   * reply the origin refuses again and the return deduplicates). A refused final no longer counts
+   * as this request's answer, so the existing owed check asks for a corrected one.
+   */
+  private refuseForwardedReply(row:DeliveryRow,reply:ReplyRow,reason:string) {
+    const payload=JSON.parse(reply.payload_json);
+    const [,sourceInputId,actionId]=(()=>{try{return JSON.parse(reply.action_key) as unknown[];}catch{return [];}})();
+    const sender=typeof payload.responding_session_id==='string'?localSessionNumber(payload.responding_session_id):null;
+    let returned:string|null=null;
+    if(sender!==null&&typeof payload.source?.input_id==='string'&&typeof payload.source?.run_id==='string'
+      &&(sourceInputId===undefined||sourceInputId===payload.source.input_id)){
+      const session=getSessionById(sender);
+      if(session&&this.dependencies.owner.canSend(session))
+        returned=returnActionRefusal(admission=>this.dependencies.owner.admit(admission),{sessionId:sender,
+          source:{inputId:payload.source.input_id,runId:payload.source.run_id},
+          kind:reply.kind==='final'?'final reply':payload.turnOutcome==='needs_you'?'turn question':'progress reply',
+          actionId:typeof actionId==='string'?actionId:reply.event_id,target:`request ${row.request_id}`,
+          refusedBy:`${row.peer==='mac'?'His Mac':row.peer==='cloud'?'The server':row.peer}, which holds request ${row.request_id}`,reason});
+    }
+    db.query("UPDATE session_peer_replies SET status='refused',error=? WHERE event_id=?").run(reason,reply.event_id);
+    log('warn','session_peer_reply_refused_by_origin',{request_id:row.request_id,peer:row.peer,event_id:reply.event_id,kind:reply.kind,reason,returned_input_id:returned});
   }
   private readonly replyFirstTries=new Map<string,number>();
   private replyFirstTry(eventId:string) {
@@ -2602,7 +2634,7 @@ export class SessionPeers {
       });
       this.unreachable.delete(row.peer);
       db.query('UPDATE session_peer_deliveries SET notified_fingerprint=?,closed_at_ms=CASE WHEN ? THEN ? ELSE closed_at_ms END WHERE request_id=?').run(fingerprint,answer?.outcome?1:0,this.now(),row.request_id);
-      if(answer?.outcome==='canceled'&&!db.query("SELECT 1 FROM session_peer_replies WHERE request_id=? AND kind='final'").get(row.request_id))
+      if(answer?.outcome==='canceled'&&!db.query("SELECT 1 FROM session_peer_replies WHERE request_id=? AND kind='final' AND status<>'refused'").get(row.request_id))
         this.canceledByOrigin(row.request_id);
     } catch(error) {
       this.note(row.peer,error);

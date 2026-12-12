@@ -5,6 +5,7 @@ import {isWebChat} from './web-chat';
 import {HELD_RESOLUTION_SCOPE,heldMessageBinding,heldResolutionIsCurrent,heldResolutionProgress} from './held-message-resolution';
 import {adoptContentSource,assertCommunicationContent,assertInputContent,contentReaderHeaders,outsideContentReader,withContentSource} from './lab-content-disclosure';
 import {pendingJournalProcessing} from "./journal-processing";
+import {pendingActionRefusals,resolveActionRefusal} from "./action-refusal-returns";
 import { readFileSync } from 'node:fs';
 import {progressRunnerCodexRuntimeMaintenance} from './runner-provider-account-owner';
 import {providerRunnerTarget} from './provider-runner-target';
@@ -1052,6 +1053,14 @@ export class SessionCommunicationCoordinator {
             throw new Error('This turn has no held fifth edit; continue normally or use sessions implement for fixed work.');
         return recordImplementationEditReason(actor.turn,actor.session,actor.inputId,input.reason,input.action_id);
     }
+    /** The agent's answer to a refused action Concierge returned to it (action-refusal-returns.ts). */
+    resolveRefusal(input:{source:CommunicationSource;action_id:string;refusal_input_id:string;resolution:string;text:string}) {
+        const actor=this.fenced(this.actor(input.source));
+        action(input.action_id);
+        if(!actor.inputId||typeof input.refusal_input_id!=='string'||typeof input.text!=='string')throw new Error('Resolving a refused action needs this run, the refused-action input and your explanation.');
+        return resolveActionRefusal({sessionId:actor.session,actorInputId:actor.inputId,actorRunId:nativeRunId(actor.turn),actionId:input.action_id,
+            refusalInputId:input.refusal_input_id,resolution:input.resolution,text:input.text});
+    }
     async codexMaintenance(input:{source:CommunicationSource;action_id:string;required_commit:string;resume_operation?:string}) {
         if(this.stopped)throw new Error('Session communication is not accepting requests.');
         const authority=this.authority(this.fenced(this.actor(input.source))),actor=authority.actor;action(input.action_id);
@@ -1118,7 +1127,8 @@ export class SessionCommunicationCoordinator {
         }
         const failed=db.query("SELECT 1 FROM session_inputs WHERE source_input_id=? AND source_run_id=? AND json_extract(payload_json,'$.kind')='turn-outcome' AND json_extract(payload_json,'$.outcome')='failed' AND receipt_json IS NOT NULL LIMIT 1").get(running.accepted_input_id,runId);
         const journalProcessing=failed?null:pendingJournalProcessing(running.accepted_input_id,runId);
-        return {owed,unfiled,waiting:false,source,journalProcessing,keepWorking:this.keepWorkingReminder(running)};
+        const refusals=pendingActionRefusals(running.session_id,{inputId:running.accepted_input_id,runId});
+        return {owed,unfiled,waiting:false,source,journalProcessing,actionRefusals:refusals,keepWorking:this.keepWorkingReminder(running)};
     }
     /** The calling run's keep-working reminder: set only when the mode is on and nothing but this run is holding the session awake. */
     private keepWorkingReminder(running:OwedRunning):{reason:string}|null {

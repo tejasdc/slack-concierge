@@ -55,6 +55,8 @@ router-actions.sh sessions implement --project <registered-project> [--provider 
 router-actions.sh sessions ask <the frozen ask's exact flags, action ID and text> --resume-source-input <original input> --resume-source-run <original run> <this run's source-flags>
 Resumes an ask frozen by a run that has since ended: the same session's live run cites the original source pair; Concierge returns the one request already admitted under that pair and action, or admits it once. A changed payload is an idempotency conflict.
 router-actions.sh sessions edit-reason --reason "<why this turn still needs its thinking model>" <source-flags> --action-id A
+router-actions.sh sessions refusal-resolve <action-refused:…> --resolution corrected|challenged|stops <source-flags> --action-id A -- <what you corrected, the request or decision evidence, or why the boundary stops it>
+  A refused action of yours that Concierge returned after your command ended holds your Stop until you resolve it here.
 router-actions.sh sessions codex-maintenance --required-commit <full-sha> [--resume-operation <runtime:id>] <source-flags> --action-id A
 router-actions.sh sessions ask --outside --project <registered-project> [--provider <codex alias>] [--effort <level>] --session-name <title> --summary "<one line>" [--thread <message-id>] <source-flags> --action-id A [--file <path> ...] [--text-file F | -- <text>]
 router-actions.sh sessions ask --provider chatgpt [--effort light|medium|high|extra-high|pro] [--chatgpt-project <https://chatgpt.com/g/g-p-…/project|g-p-id>] [--his-chat] [--session-name <title>] [--for-task <kind>:<exact-id>] [--recovery-of <original-request-id> (missing-context follow-up only)] <source-flags> --action-id A [--file <path> ...] [--text-file F | -- <text>]
@@ -231,6 +233,7 @@ export type SessionCommunicationRequest =
   | { operation: "context"; body: { source: Source; address: string; thread?: string } }
   | { operation: "ask"; body: { source: Source; action_id: string; address?: string; role?:string; provider?: string; purpose?:'research'|'design-critique'|'design-review';providerReason?:string; implementation?:boolean; smallTask?:boolean; codexNativeTestFaultDeadlineMs?:number; effort?:string; escalationReason?:string; project?:string; title?: string; text: string; after?: string[]; pace?: string[]; summary?: string; answer_view?: 'summary'|'full'; requirements?:string[]; requirements_why?:string; return_to_requester?:boolean; for_task?:string; recovery_of?:string; correction_of?:string; resume_source?:{input_id:string;run_id:string}; files?:{name:string;contentType:string;base64:string}[];captureId?:string;requestedEffect?:'informational'|'work'; certain?:string; peer?: string; machine_need?: string; consult?: string; resurrect?: boolean;saved?:{kind:'scheduled'|'banked';atMs?:number;expiresAtMs?:number;repeatEveryMs?:number;daily?:{time:string;timeZone:string};quietOnly?:boolean} } }
   | {operation:'edit-reason';body:{source:Source;action_id:string;reason:string}}
+  | {operation:'refusal-resolve';body:{source:Source;action_id:string;refusal_input_id:string;resolution:string;text:string}}
   | {operation:'codex-maintenance';body:{source:Source;action_id:string;required_commit:string;resume_operation?:string}}
   | { operation: "note"; body: { source: Source; action_id:string; captureId?:string; messageId?:string; summary?:string; addTo?:string; person?:string; journal?:"entry"|"checkin" } }
   | { operation: "title"; body: { source: Source; action_id:string; title:string; address?:string } }
@@ -960,6 +963,22 @@ export function parseRouterSessionsArgs(argv: string[], environment: NodeJS.Proc
     const source=sourceFrom(flags),action_id=flags.get('--action-id'),reason=flags.get('--reason');
     if(!action_id||!reason)invalid('edit-reason needs --reason and a stable --action-id from this run.');
     return {operation:'edit-reason',body:{source,action_id,reason}};
+  }
+  if(operation==='refusal-resolve'){
+    const separator=args.indexOf('--');
+    const options=separator<0?[...args]:args.slice(0,separator);
+    const text=separator<0?'':args.slice(separator+1).join(' ').trim();
+    const refusal=options.shift();
+    if(!refusal||refusal.startsWith('--'))invalid('refusal-resolve needs the refused-action input ID it was given.');
+    const flags=new Map<string,string>();
+    while(options.length){const flag=options.shift()!,value=options.shift();
+      if(!['--source-input','--source-run','--action-id','--resolution'].includes(flag)||!value?.trim()||flags.has(flag))invalid(`Invalid refusal-resolve option ${flag}.`);
+      flags.set(flag,value);
+    }
+    const source=sourceFrom(flags),action_id=flags.get('--action-id'),resolution=flags.get('--resolution');
+    if(!('input_id' in source)||!action_id||!resolution||!text)
+      invalid('refusal-resolve needs --resolution corrected|challenged|stops, exact source flags, --action-id and, after --, what you did or why.');
+    return {operation:'refusal-resolve',body:{source,action_id,refusal_input_id:refusal,resolution,text}};
   }
   if (operation !== "projects" && operation !== "agents" && operation !== "peers" && operation !== "usage" && operation !== "history-storage" && operation !== "note" && operation !== "title" && operation !== "post" && operation !== "outcome" && operation !== "answer" && operation !== "thread" && operation !== "search" && operation !== "context" && operation !== "ask" && operation !== "reply" && operation !== "get" && operation !== "cancel" && operation !== "requirements") {
     invalid("Choose a session command: thread, topics, projects, agents, peers, usage, search, context, ask, note, title, post, outcome, answer, reply, get, or cancel.");

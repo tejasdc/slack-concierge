@@ -204,6 +204,10 @@ second naming store, backfill or transcript-title rewrite is involved.
 
 Every work request carries the earlier work on its problem, and its first reply says what came before; handed-off, archived and paused sessions still answer questions. See [What came before](EARLIER-WORK-IN-REQUESTS.md).
 
+An accepted agent action that is definitively refused after its command returned comes back once to
+the exact agent that took it and holds that session's Stop until the agent resolves it; it is never
+resent. See [refused agent actions](ACTION-REFUSAL-RETURNS.md).
+
 ### Quiet clock
 
 An open request that works for an Inbox thread (it names a thread root) and whose
