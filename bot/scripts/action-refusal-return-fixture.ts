@@ -1,7 +1,7 @@
 // A refused agent action that was accepted first comes back once to the exact agent that took it,
 // is never resent, and holds that agent's Stop until it is resolved (action-refusal-returns.ts).
 import assert from 'node:assert/strict';
-import {mkdtempSync,rmSync} from 'node:fs';
+import {mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 const scratch=mkdtempSync(join(tmpdir(),'action-refusal-return-'));
@@ -9,7 +9,7 @@ process.env.CONCIERGE_STATE_DIR=scratch;
 process.env.CONCIERGE_CAPTURE_STATE_DIR=join(scratch,'capture');
 process.env.CONCIERGE_TEST_MODE='1';
 process.env.CONCIERGE_TEST_AUTHORIZATION='action-refusal-return-2026-12-12';
-const [{SessionOwner},{SessionCommunicationCoordinator},{db,claimNextQueuedTurn,markTurnProviderAdmissionIntended,acknowledgeTurnProviderInput},{nativeRunId,getAcceptedSessionInput},{SessionPeers,PeerError},{returnActionRefusal,ACTION_REFUSAL_PREFIX},{parseRouterSessionsArgs}]=await Promise.all([
+const [{SessionOwner},{SessionCommunicationCoordinator},{db,claimNextQueuedTurn,markTurnProviderAdmissionIntended,acknowledgeTurnProviderInput},{nativeRunId,getAcceptedSessionInput},{SessionPeers,PeerError},{returnActionRefusal,returnCommandRefusal,ACTION_REFUSAL_PREFIX},{parseRouterSessionsArgs}]=await Promise.all([
   import('../src/session-owner'),import('../src/session-communication'),import('../src/state'),import('../src/session-inputs'),
   import('../src/session-peers'),import('../src/action-refusal-returns'),import('./router-sessions')]);
 const owner=new SessionOwner({available:()=>true,wake:()=>{},stop:async()=>false,steer:()=>false} as any,scratch);
@@ -94,6 +94,19 @@ try {
   await (peers as any).forwardReplies(delivery());
   assert.equal(posts.length,sentBefore,'nothing refused is sent again');
 
+  // 2d. A marked agent's retained command refused on delivery returns to that agent; a 5xx (unproven),
+  // an unmarked human command or an unknown source does not, and a replay reuses the same return.
+  const command={actionId:'cmd-1',method:'POST',path:'/sessions/concierge:1/notification-replies',body:{text:'reply',agentSource:{inputId:acting.inputId,runId:acting.runId}}};
+  const refusedCommand={status:409,value:{error:{code:'REPLY_TARGET_CLOSED',message:'The notification is no longer open.'}}};
+  const commandReturn=returnCommandRefusal(owner.admit.bind(owner),command,refusedCommand);
+  assert.ok(commandReturn);
+  assert.match(JSON.parse(getAcceptedSessionInput(commandReturn!)!.payload_json).text,/REPLY_TARGET_CLOSED \(HTTP 409\): The notification is no longer open/);
+  assert.equal(returnCommandRefusal(owner.admit.bind(owner),command,refusedCommand),commandReturn);
+  assert.equal(returnCommandRefusal(owner.admit.bind(owner),{...command,actionId:'cmd-2'},{status:503,value:null}),null);
+  assert.equal(returnCommandRefusal(owner.admit.bind(owner),{...command,actionId:'cmd-3',body:{text:'his reply'}},refusedCommand),null);
+  assert.equal(returnCommandRefusal(owner.admit.bind(owner),{...command,actionId:'cmd-4',body:{agentSource:{inputId:'missing',runId:'x'}}},refusedCommand),null);
+  assert.equal(refusalsOf(workerId).length,4);
+
   // 3. A source that does not prove this session took the action in that run returns nothing.
   assert.equal(returnActionRefusal(owner.admit.bind(owner),{sessionId:workerId,source:{inputId:acting.inputId,runId:'wrong-run'},
     kind:'final reply',actionId:'x',target:'request y',refusedBy:'Fixture',reason:'no'}),null);
@@ -113,7 +126,7 @@ try {
   const source={input_id:feedbackRun.inputId,run_id:feedbackRun.runId};
   assert.throws(()=>communication.resolveRefusal({source,action_id:'bad',refusal_input_id:feedback.id,resolution:'ignored',text:'because I said so here'}),/corrected, challenged or stops/);
   assert.throws(()=>communication.resolveRefusal({source,action_id:'short',refusal_input_id:feedback.id,resolution:'stops',text:'no'}));
-  assert.throws(()=>communication.resolveRefusal({source,action_id:'bare-challenge',refusal_input_id:feedback.id,resolution:'challenged',text:'I think this refusal is wrong.'}),/cites its evidence/);
+  assert.throws(()=>communication.resolveRefusal({source,action_id:'bare-challenge',refusal_input_id:feedback.id,resolution:'challenged',text:'I think this refusal is wrong.'}),/--challenge-request/);
   const resolved=communication.resolveRefusal({source,action_id:'resolve-1',refusal_input_id:feedback.id,resolution:'stops',
     text:'The origin already settled this request as answered, so a second final is correctly refused.'});
   assert.equal(resolved.resolution,'stops');
@@ -122,10 +135,24 @@ try {
   const after=(communication as any).owedForRunning({},{session_id:workerId,turn_id:feedbackRun.turnId,accepted_input_id:feedbackRun.inputId},[]);
   assert.ok(!after.actionRefusals.some((text:string)=>text.includes(feedback.id)));
 
+  // 5b. A challenge must cite an ask this session sent after the refusal, and only real decisions.
+  const second=refusalsOf(workerId).find(row=>row.id!==feedback.id)!;
+  const decisions=join(scratch,'decisions');mkdirSync(decisions);writeFileSync(join(decisions,'act-then-tell.md'),'fixture');
+  process.env.DECISION_RECORD_DIR=decisions;
+  const challenge=(request:string|undefined,text:string)=>communication.resolveRefusal({source,action_id:`challenge-${request}-${text.length}`,refusal_input_id:second.id,
+    resolution:'challenged',text,...(request?{challenge_request:request}:{})});
+  assert.throws(()=>challenge('00000000-0000-4000-8000-000000000000','Request 00000000-0000-4000-8000-000000000000 says so.'),/not sent by this session/);
+  communication.start();await communication.idle();
+  const asked=await communication.ask({source,action_id:'challenge-ask',address:other.address,summary:'Challenge a refusal',
+    text:'This progress note was refused; [decision: act-then-tell] says it should be accepted.',requestedEffect:'informational'} as any);
+  assert.throws(()=>challenge(asked.request_id,'Cites a missing [decision: not-a-real-decision] here.'),/not in his decision record/);
+  const challenged=challenge(asked.request_id,'Raised with the receiving session; [decision: act-then-tell] supports it.');
+  assert.equal(challenged.resolution,'challenged');assert.equal(challenged.challengeRequestId,asked.request_id);
+
   // 6. The command line carries the resolution unchanged.
-  const parsed=parseRouterSessionsArgs(['refusal-resolve',feedback.id,'--resolution','challenged','--source-input',source.input_id,'--source-run',source.run_id,'--action-id','cli','--','Request','abc','says','so']);
+  const parsed=parseRouterSessionsArgs(['refusal-resolve',feedback.id,'--resolution','challenged','--source-input',source.input_id,'--source-run',source.run_id,'--action-id','cli','--challenge-request','req-1','--','Request','abc','says','so']);
   assert.equal(parsed.operation,'refusal-resolve');
-  assert.deepEqual((parsed as any).body,{source,action_id:'cli',refusal_input_id:feedback.id,resolution:'challenged',text:'Request abc says so'});
+  assert.deepEqual((parsed as any).body,{source,action_id:'cli',refusal_input_id:feedback.id,resolution:'challenged',text:'Request abc says so',challenge_request:'req-1'});
   assert.ok(getAcceptedSessionInput(feedback.id));
   console.log('action-refusal-return-fixture: refused peer replies return once to their exact agent, are not resent, and hold Stop until resolved.');
 } finally {

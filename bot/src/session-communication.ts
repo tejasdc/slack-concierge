@@ -1054,12 +1054,12 @@ export class SessionCommunicationCoordinator {
         return recordImplementationEditReason(actor.turn,actor.session,actor.inputId,input.reason,input.action_id);
     }
     /** The agent's answer to a refused action Concierge returned to it (action-refusal-returns.ts). */
-    resolveRefusal(input:{source:CommunicationSource;action_id:string;refusal_input_id:string;resolution:string;text:string}) {
+    resolveRefusal(input:{source:CommunicationSource;action_id:string;refusal_input_id:string;resolution:string;text:string;challenge_request?:string}) {
         const actor=this.fenced(this.actor(input.source));
         action(input.action_id);
         if(!actor.inputId||typeof input.refusal_input_id!=='string'||typeof input.text!=='string')throw new Error('Resolving a refused action needs this run, the refused-action input and your explanation.');
         return resolveActionRefusal({sessionId:actor.session,actorInputId:actor.inputId,actorRunId:nativeRunId(actor.turn),actionId:input.action_id,
-            refusalInputId:input.refusal_input_id,resolution:input.resolution,text:input.text});
+            refusalInputId:input.refusal_input_id,resolution:input.resolution,text:input.text,...(typeof input.challenge_request==='string'?{challengeRequestId:input.challenge_request}:{})});
     }
     async codexMaintenance(input:{source:CommunicationSource;action_id:string;required_commit:string;resume_operation?:string}) {
         if(this.stopped)throw new Error('Session communication is not accepting requests.');

@@ -1,4 +1,7 @@
 import {createHash} from 'node:crypto';
+import {existsSync} from 'node:fs';
+import {homedir} from 'node:os';
+import {join} from 'node:path';
 import {db} from './state';
 import {getAcceptedSessionInput,handedToARun,nativeRunId,recordSessionEvent} from './session-inputs';
 import type {OwnerAdmission} from './session-owner';
@@ -15,12 +18,15 @@ import type {OwnerAdmission} from './session-owner';
  * The return is one service input per refused action, bound to the exact input and run that took
  * it, so it carries that work's authority and nothing more. It never resends the action. The
  * owed-replies Stop check then holds every later turn of that session until the agent resolves it.
- * Uncertain outcomes (no answer, a deadline, a conflict) are not refusals and never come here.
+ * Uncertain outcomes (no answer, a deadline, a conflict, a send that may have arrived) are not
+ * refusals and never come here. Producers: peer reply forwarding (`session-peers.ts`) and the
+ * phone notification courier's feedback (`attention-delivery-failure.ts`, its own input identity).
  */
 export const ACTION_REFUSAL_PREFIX='action-refused:';
+/** Every input identity family a producer admits refusals under; each carries `actionRefusal`. */
+const REFUSAL_INPUT_PREFIXES=[ACTION_REFUSAL_PREFIX,'attention-delivery-failure:'];
 export const RESOLUTIONS=['corrected','challenged','stops'] as const;
 export type RefusalResolution=typeof RESOLUTIONS[number];
-const CHALLENGE_EVIDENCE=/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|\[decision:\s*[a-z0-9-]+\]/i;
 
 export type RefusedAction={
   /** Who acted: the exact accepted input and run that took the action. */
@@ -37,14 +43,21 @@ export function actionRefusalInputId(action:Pick<RefusedAction,'sessionId'|'kind
   return ACTION_REFUSAL_PREFIX+createHash('sha256').update(JSON.stringify([action.sessionId,action.kind,action.target,action.actionId])).digest('hex').slice(0,40);
 }
 
+/** The one resolution instruction every producer appends. */
+export function refusalResolveInstruction(inputId:string) {
+  return [
+    'Resolve it before you end your turn. Either correct it with a new action ID; or challenge it: send the evidence (the request or [decision: <id>] that says it should be accepted) to whoever owns this boundary with sessions ask, and cite that request with --challenge-request; or explain why this boundary legitimately stops the action. Then record which:',
+    `router-actions.sh sessions refusal-resolve '${inputId}' --resolution corrected|challenged|stops [--challenge-request <request-id you sent>] --source-input <this input> --source-run <this run> --action-id <stable-id> -- '<what you did, or the evidence, or why it stops>'`,
+  ].join('\n');
+}
+
 function refusalText(inputId:string,action:RefusedAction) {
   const reason=action.reason.trim().slice(0,1200)||'No reason was given.';
   return [
     `${action.refusedBy} refused an action you already took, after your command had returned: ${action.kind} for ${action.target} (your action ID ${action.actionId}).`,
     `Reason given: ${reason}`,
     'Nothing was resent and nothing was retried. This is feedback for your exact action, not a new request.',
-    'Resolve it before you end your turn. Either correct it with a new action ID; or challenge it by raising the evidence with whoever owns this boundary (router-actions.sh report with the request or decision that says it should be accepted, or sessions ask to the refusing session) and citing that request ID or [decision: <id>]; or explain why this boundary legitimately stops the action. Then record which:',
-    `router-actions.sh sessions refusal-resolve '${inputId}' --resolution corrected|challenged|stops --source-input <this input> --source-run <this run> --action-id <stable-id> -- '<what you did, or the evidence, or why it stops>'`,
+    refusalResolveInstruction(inputId),
   ].join('\n');
 }
 
@@ -63,34 +76,81 @@ export function returnActionRefusal(admit:Admit,action:RefusedAction):string|nul
   return inputId;
 }
 
+/**
+ * A retained command an agent submitted through its marked door (its body names the exact source
+ * pair) that the owner later refused with a 4xx. Returns the feedback input, or null when the
+ * command is not an agent's or its source does not prove the run. A 5xx never comes here: the
+ * worker retries it with the same action identity because acceptance is unproven.
+ */
+export function returnCommandRefusal(admit:Admit,command:{actionId:string;method:string;path:string;body:Record<string,unknown>},
+  result:{status:number;value:unknown}):string|null {
+  const marked=command.body.agentSource as {inputId?:unknown;runId?:unknown}|undefined;
+  if(!marked||typeof marked!=='object'||typeof marked.inputId!=='string'||typeof marked.runId!=='string')return null;
+  if(result.status<400||result.status>=500)return null;
+  const source=getAcceptedSessionInput(marked.inputId);
+  if(!source)return null;
+  const error=(result.value as {error?:{code?:unknown;message?:unknown}}|null)?.error;
+  const code=typeof error?.code==='string'&&/^[A-Z0-9_]{1,80}$/.test(error.code)?error.code:`HTTP_${result.status}`;
+  const message=typeof error?.message==='string'?error.message.replace(/\s+/g,' ').trim().slice(0,400):'';
+  return returnActionRefusal(admit,{sessionId:source.session_id,source:{inputId:marked.inputId,runId:marked.runId},
+    kind:`${command.method} command`,actionId:command.actionId,target:command.path.split('?')[0]!.slice(0,200),
+    refusedBy:'Concierge, when it delivered your retained command',reason:`${code} (HTTP ${result.status})${message?`: ${message}`:''}`});
+}
+
+function refusalRows(sessionId:number) {
+  return REFUSAL_INPUT_PREFIXES.flatMap(prefix=>db.query(`SELECT input.id,input.payload_json FROM session_inputs input
+    WHERE input.id>=? AND input.id<? AND input.session_id=? AND input.origin='service'
+      AND json_extract(input.payload_json,'$.actionRefusal.version')=1
+      AND NOT EXISTS (SELECT 1 FROM session_owner_events event WHERE event.event_id='action-refusal-resolved:'||input.id)
+    ORDER BY input.rowid`).all(prefix,prefix.slice(0,-1)+';',sessionId) as {id:string;payload_json:string}[]);
+}
+
 /** Refusals this session has been shown and not yet resolved; the Stop check holds the turn on them. */
 export function pendingActionRefusals(sessionId:number,source:{inputId:string;runId:string}):string[] {
-  const rows=db.query(`SELECT input.id,input.payload_json FROM session_inputs input
-    WHERE input.id>=? AND input.id<? AND input.session_id=? AND input.origin='service'
-      AND NOT EXISTS (SELECT 1 FROM session_owner_events event WHERE event.event_id='action-refusal-resolved:'||input.id)
-    ORDER BY input.rowid`).all(ACTION_REFUSAL_PREFIX,ACTION_REFUSAL_PREFIX.slice(0,-1)+';',sessionId) as {id:string;payload_json:string}[];
-  return rows.filter(row=>handedToARun(row.id)).map(row=>{
+  return refusalRows(sessionId).filter(row=>handedToARun(row.id)).map(row=>{
     const refusal=JSON.parse(row.payload_json).actionRefusal??{};
-    return `You cannot end this turn while a refused action of yours is unresolved: ${refusal.kind??'an action'} for ${refusal.target??'its target'} (action ${refusal.actionId??'unknown'}) was refused by ${refusal.refusedBy??'Concierge'}: ${JSON.stringify(String(refusal.reason??''))}. Correct it, challenge it with request or decision evidence, or explain why the boundary stops it, then run: router-actions.sh sessions refusal-resolve '${row.id}' --resolution corrected|challenged|stops --source-input '${source.inputId}' --source-run '${source.runId}' --action-id 'resolve-${row.id.slice(ACTION_REFUSAL_PREFIX.length,ACTION_REFUSAL_PREFIX.length+8)}' -- '<what you did, or the evidence, or why it stops>'`;
+    return `You cannot end this turn while a refused action of yours is unresolved: ${refusal.kind??'an action'} for ${refusal.target??'its target'} (action ${refusal.actionId??'unknown'}) was refused by ${refusal.refusedBy??'Concierge'}: ${JSON.stringify(String(refusal.reason??''))}. Correct it, challenge it (send the evidence with sessions ask and cite that request), or explain why the boundary stops it, then run: router-actions.sh sessions refusal-resolve '${row.id}' --resolution corrected|challenged|stops [--challenge-request <request-id>] --source-input '${source.inputId}' --source-run '${source.runId}' --action-id 'resolve-${row.id.slice(row.id.indexOf(':')+1,row.id.indexOf(':')+9)}' -- '<what you did, or the evidence, or why it stops>'`;
   });
 }
 
+const DECISION_CITATION=/\[decision:\s*([a-z0-9][a-z0-9-]{0,120})\]/gi;
+function decisionExists(id:string) {
+  return existsSync(join(process.env.DECISION_RECORD_DIR??join(homedir(),'workspace','decision-record','decisions'),`${id}.md`));
+}
+
+/**
+ * A challenge must reach someone who answers it: a request this same session sent after the refusal
+ * reached it, which its recipient is held to answer. Any decision it cites must exist in his record.
+ */
+function verifyChallenge(sessionId:number,refusalCreatedAt:string,requestId:string|undefined,text:string) {
+  if(!requestId)throw new Error('A challenge names the request you sent with the evidence (--challenge-request <request-id>): ask whoever owns this boundary with sessions ask, citing the request or [decision: <id>] that says the action should be accepted.');
+  const since=Date.parse(refusalCreatedAt.replace(' ','T')+(refusalCreatedAt.endsWith('Z')?'':'Z'));
+  const sent=db.query(`SELECT created_at_ms FROM session_communication_requests WHERE request_id=? AND source_session_id=?
+      UNION ALL SELECT created_at_ms FROM session_peer_requests WHERE request_id=? AND source_session_id=?`)
+    .get(requestId,sessionId,requestId,sessionId) as {created_at_ms:number}|null;
+  if(!sent)throw new Error(`Request ${requestId} was not sent by this session; a challenge cites the ask that carries your evidence.`);
+  if(Number.isFinite(since)&&sent.created_at_ms<since-1000)throw new Error(`Request ${requestId} predates this refusal; send the challenge after the refusal reached you.`);
+  for(const [,id] of text.matchAll(DECISION_CITATION))
+    if(!decisionExists(id!.toLowerCase()))throw new Error(`[decision: ${id}] is not in his decision record; cite an existing decision or none.`);
+}
+
 /** The agent's answer to one refusal. The first resolution stands; a retry returns it. */
-export function resolveActionRefusal(input:{sessionId:number;actorInputId:string;actorRunId:string;actionId:string;refusalInputId:string;resolution:string;text:string}) {
-  if(!input.refusalInputId.startsWith(ACTION_REFUSAL_PREFIX))throw new Error('Name the exact refused-action input you were given.');
+export function resolveActionRefusal(input:{sessionId:number;actorInputId:string;actorRunId:string;actionId:string;refusalInputId:string;resolution:string;text:string;challengeRequestId?:string}) {
+  if(!REFUSAL_INPUT_PREFIXES.some(prefix=>input.refusalInputId.startsWith(prefix)))throw new Error('Name the exact refused-action input you were given.');
   const refusal=getAcceptedSessionInput(input.refusalInputId);
-  if(!refusal||refusal.session_id!==input.sessionId||refusal.origin!=='service')throw new Error('That refused action does not belong to this session.');
-  if(!(RESOLUTIONS as readonly string[]).includes(input.resolution))throw new Error('--resolution takes corrected, challenged or stops.');
-  const text=input.text.trim();
-  if(text.length<12)throw new Error('Say what you corrected, the request or decision evidence for your challenge, or why the boundary stops this action.');
-  // A challenge has to reach whoever owns the boundary, so it cites where it was raised and why.
-  if(input.resolution==='challenged'&&!CHALLENGE_EVIDENCE.test(text))
-    throw new Error('A challenge cites its evidence: the request ID of the report or ask that raised it (router-actions.sh report …, or sessions ask to the refusing side) or a [decision: <id>] that says the action should be accepted.');
+  if(!refusal||refusal.session_id!==input.sessionId||refusal.origin!=='service'||!JSON.parse(refusal.payload_json).actionRefusal)
+    throw new Error('That refused action does not belong to this session.');
   const eventId=`action-refusal-resolved:${input.refusalInputId}`;
   const prior=db.query('SELECT payload_json FROM session_owner_events WHERE event_id=?').get(eventId) as {payload_json:string}|null;
   if(prior)return {resolved:true,duplicate:true,...JSON.parse(prior.payload_json)};
+  if(!(RESOLUTIONS as readonly string[]).includes(input.resolution))throw new Error('--resolution takes corrected, challenged or stops.');
+  const text=input.text.trim();
+  if(text.length<12)throw new Error('Say what you corrected, the request or decision evidence for your challenge, or why the boundary stops this action.');
+  if(input.resolution==='challenged')verifyChallenge(input.sessionId,refusal.created_at,input.challengeRequestId,text);
+  else if(input.challengeRequestId)throw new Error('--challenge-request belongs only to a challenged resolution.');
   const payload={refusalInputId:input.refusalInputId,resolution:input.resolution,text:text.slice(0,4000),
-    actionId:input.actionId,sourceInputId:input.actorInputId,sourceRunId:input.actorRunId,action:JSON.parse(refusal.payload_json).actionRefusal??null};
+    ...(input.challengeRequestId?{challengeRequestId:input.challengeRequestId}:{}),
+    actionId:input.actionId,sourceInputId:input.actorInputId,sourceRunId:input.actorRunId,action:JSON.parse(refusal.payload_json).actionRefusal};
   recordSessionEvent({eventId,sessionId:input.sessionId,inputId:input.actorInputId,kind:'action_refusal_resolved',payload});
   return {resolved:true,...payload};
 }

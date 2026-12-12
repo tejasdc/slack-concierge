@@ -12,21 +12,26 @@ guide and steer the agent. not for them to sit on their fucking asses."
 
 One shared owner module (`bot/src/action-refusal-returns.ts`) does three things:
 
-1. **Return.** The step that sees the refusal calls it with the exact source input and run that took
-   the action, the action's own ID, its target, who refused it and the reason they gave. The owner
-   checks that this session accepted that input in that run, then admits one service input
-   `action-refused:<hash of session, kind, target, action ID>`. The identity is deterministic, so a
-   restart or a second sighting of the same refusal reuses it and never wakes the agent twice. The
-   input carries the original work's provenance and authority, nothing more, and never asks a thread
-   reply of its own. It is admitted *before* the refused item changes state, so a crash in between
-   only repeats a refusal the far side gives again.
+1. **Return.** A producer that sees a definitive refusal hands over the exact source input and run
+   that took the action, the action's own ID, its target, who refused it and the reason they gave.
+   The owner checks that this session accepted that input in that run, then admits one service
+   input carrying an `actionRefusal` record. Its identity is deterministic
+   (`action-refused:<hash of session, kind, target, action ID>`; the notification courier keeps its
+   own `attention-delivery-failure:<identity>`), so a restart or a second sighting reuses it and
+   never wakes the agent twice. The input carries the original work's provenance and authority,
+   nothing more, asks no thread reply of its own and sends no phone push.
 2. **Hold at Stop.** The owed-replies Stop check (the same one that holds unanswered requests and
    journal processing) lists every refusal this session has been handed and not resolved, in any
-   later turn. A refusal still queued is not listed; it starts its own turn.
-3. **Resolve.** `router-actions.sh sessions refusal-resolve <action-refused:…> --resolution
-   corrected|challenged|stops <source-flags> --action-id A -- <what you did, the evidence, or why it
-   stops>` records the agent's answer as a session event on the refused session. Only the session
-   that received the refusal can resolve it; the first resolution stands and a retry returns it.
+   later turn, including while it waits on a live request. A refusal still queued is not listed; it
+   starts its own turn.
+3. **Resolve.** `router-actions.sh sessions refusal-resolve <refused-action input> --resolution
+   corrected|challenged|stops [--challenge-request <request-id>] <source-flags> --action-id A --
+   <what you did, the evidence, or why it stops>` records the answer as a session event. Only the
+   session that received the refusal can resolve it; the first resolution stands and a retry
+   returns it. A **challenge** must reach someone who answers it: `--challenge-request` names a
+   request this same session sent (`sessions ask`, local or to the other machine) after the refusal
+   reached it, which its recipient is held to answer; any `[decision: <id>]` the text cites must
+   exist in his decision record. A UUID-shaped string or a decision alone is refused.
 
 The return never resends or retries the refused action. Correcting it is a new action with a new
 action ID, through the ordinary command, under the ordinary checks.
@@ -35,25 +40,34 @@ action ID, through the ordinary command, under the ordinary checks.
 of the agent (the command boundary returns its exact error), so it creates no second wake. Recorded
 synchronous reply refusals stay visible under `replyRefusals` in `sessions get`.
 
-**Uncertain is not refused.** No answer, a deadline, an idempotency conflict, a contract mismatch or
-an interrupted exchange may mean the far side accepted the action. Those keep their existing
-uncertain states and reconciliation and are never returned as refusals, so feedback can never cause
-a replay of a possibly accepted effect.
+**Uncertain is not refused.** No answer, a deadline, an idempotency conflict, a 5xx, a status other
+than the far side's own validation rejection, a contract mismatch or a send that may have arrived
+can mean the action was accepted. Those keep their existing uncertain states and reconciliation and
+are never returned as refusals, so feedback can never cause a replay of a possibly accepted effect.
 
-## Covered surfaces (2026-12-12)
+## Coverage (2026-12-12)
 
-| Agent action | Refused where | How the agent learns |
+**Synchronous (the command answers):** every `router-actions.sh sessions …`, `report`, `projects`,
+`test-capture` and other owner command. The owner's request handler returns the refusal code and
+message to the calling command before anything is retained.
+
+**Asynchronous owners that now use this mechanism:**
+
+| Agent action | Refused where | Detail |
 | --- | --- | --- |
-| Any `sessions …` command | Synchronously, at the owner's command boundary | The command's own error; no second wake |
-| A reply (progress, final or turn question) to a request from the other machine | The origin machine answers `refused`, or rejects the exact reply with an HTTP 4xx, after the replying machine accepted it | **This mechanism.** A refused final also stops counting as the request's answer, so the owed check asks for a corrected final |
-| A request sent to the other machine | The other machine rejects the exact request (400/409/422) | The request settles failed and returns to the requester through the existing failed-request return, even when it names a thread |
-| A link queued to open on the Mac | The Mac refuses later | The existing link-open return, once, unless the command already answered |
-| A requested phone notification | thnkr.ing's courier | The separate notification-failure return (`bot/src/attention-delivery-failure.ts`, PR 1164) |
+| A reply (progress, final or turn question) to a request from the other machine | The origin answers `refused`, or rejects the exact reply with HTTP 400/422 | The reply is marked `refused_unreturned` first, then `refused` once its author has the return; a paused or archived author keeps it waiting and the peer reconciliation retries it. A refused final stops counting as the answer, so the owed check asks for a corrected one |
+| A requested phone notification | thnkr.ing's courier reports `dispatch-refused`, `no-device`, `transport-failed` or `stale` | Same trusted wire and receipt as before; the feedback input now carries the refusal record and resolve instruction. `delivery-uncertain` and `delivery-error` stay plain feedback |
+| A retained command an agent submitted through its marked door (e.g. a test notification reply) | The owner refuses it with a 4xx when the command queue delivers it | The exact validated source pair, action ID, path, error code and message return to that agent before the command settles. 5xx stays a same-identity retry; his own refused notification replies keep their existing notice |
 
-Remaining outside this mechanism: refusals decided inside thnkr.ing after it accepted a call (other
-than the notification courier) have no feedback route into Concierge; a new one should call
-`returnActionRefusal` from its Concierge-side receipt. Peer request and link refusals return but do
-not hold Stop. Human commands are not agent actions and keep their own refusal notice.
+**Asynchronous owners that return a result but do not hold Stop:** a request sent to the other
+machine that it rejects (settles failed and returns through the failed-request return, even with a
+named thread); a link queued to open on the Mac (the link-open return).
 
-Acceptance: `bot/scripts/action-refusal-return-fixture.ts` (in the release build). Failure record:
+**Remaining:** refusals decided inside thnkr.ing after it accepted a call, other than the courier and
+the command queue, have no feedback route into Concierge; a new one should call
+`returnActionRefusal` from its Concierge-side receipt. Generic shell and external tools an agent runs
+itself (git, provider command lines, websites) are outside Concierge and answer the agent directly.
+
+Acceptance: `bot/scripts/action-refusal-return-fixture.ts` (in the release build) and the courier
+case in `bot/scripts/inbox-requested-notification-fixture.ts`. Failure record:
 [2026-12-12 refused peer reply was never told to its agent](../incidents/2026-12-12-refused-peer-reply-not-returned-to-agent.md).

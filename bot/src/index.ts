@@ -10,6 +10,7 @@ import {createSessionPeerServices} from './session-peer-services';
 import { withRetry } from './retry';
 import { RETRY_POLICIES } from './retry-policies';
 import { SessionCommunicationCoordinator } from './session-communication';
+import {returnCommandRefusal} from './action-refusal-returns';
 import { db, getTurnDependencies, recoverRoutedInputClaim, failUnacknowledgedClaudeParkedTurns } from "./state";
 import { prepareSavedWorkForClaims } from "./saved-work";
 import { createBankedUpkeep } from "./banked-upkeep";
@@ -4272,15 +4273,18 @@ sandboxSlackIdentity?.setFailureHandler((error) => {
         deliver: (command,prepared)=>callThinkeringCommand("/session/command-deliver-prepared",{
           version:1,method:command.method,path:command.path,prepared,
         },process.env.THINKERING_SESSION_CAPABILITY_SOCKET || "/run/thinkering/session-capabilities.sock"),
-        refused:command=>{
-          if(!command.path.endsWith('/notification-replies'))return;
-          // An agent testing the reply path through its own marked entrance is told by its own
-          // answer; filing the refusal into his thread made a test read as his reply failing
-          // (2026-10-19, two Watch-reply tests filed as things for him to read).
+        refused:(command,result)=>{
+          // A marked agent's retained command refused after it was queued returns to that exact
+          // agent (action-refusal-returns.ts), never into his thread: filing it there made a test
+          // read as his reply failing (2026-10-19, two Watch-reply tests filed for him to read).
           if(command.body.agentSource){
-            log("info","agent_notification_reply_refused",{action_id:command.actionId,session_id:command.sessionId});
+            let returned:string|null=null;
+            try{returned=returnCommandRefusal(admission=>sessionExecutionHost.owner.admit(admission),command,result);}
+            catch(error){log("warn","agent_command_refusal_return_failed",{action_id:command.actionId,...errorFields(error)});}
+            log("info","agent_command_refused",{action_id:command.actionId,session_id:command.sessionId,owner_status:result.status,returned_input_id:returned});
             return;
           }
+          if(!command.path.endsWith('/notification-replies'))return;
           const path='/agents?'+new URLSearchParams({conversation:command.sessionId});
           publishProviderFreeNotice(db,{key:`notification-reply-refused:${command.actionId}`,kind:'notification_reply_refused',
             text:`Your notification reply was refused. [Open the conversation](https://thnkr.ing${path}) to retry with the words kept below.\n\n${String(command.body.text??'')}`,
