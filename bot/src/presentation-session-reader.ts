@@ -60,3 +60,50 @@ export function preparedLabRequestIds(cursor:string|null=null,limit=20){
  const page=readPreparedLabRequests(reader,cursor,canonicalHead(),limit);
  return {...page,requests:labRequestPageViews(reader,page.generation,page.displays)};
 }
+
+/**
+ * The prepared session cards' change position: the generation, whether it is ready, and the newest
+ * change row. It moves only when a card he can see changed (the worker writes no change for a card
+ * whose shown fields did not move), so a live reader re-reads the card list on this, not on every
+ * owner event. Before, thnkr.ing re-read both spaces after every event and ~95% came back empty
+ * (Dec 11, 2026, failure case thinkering-session-list-rereads-on-every-owner-event).
+ */
+export function preparedCardHead():string|null {
+  const reader=prepared();
+  if(!reader)return null;
+  try{
+    const meta=reader.query('SELECT generation,change_base,ready FROM presentation_session_meta WHERE singleton=1').get() as
+      {generation:number;change_base:number;ready:number}|null;
+    if(!meta)return null;
+    const latest=reader.query('SELECT change_id FROM presentation_session_changes ORDER BY change_id DESC LIMIT 1').get() as {change_id:number}|null;
+    return `${meta.generation}.${meta.ready?1:0}.${Math.max(meta.change_base??0,latest?.change_id??0)}`;
+  }catch(error){
+    if(isTransientDatabaseError(error))return null;
+    throw error;
+  }
+}
+
+/** The presentation worker writes in its own process and wakes nobody here, so the head is checked
+ * on a short interval, and only while a live reader is listening. */
+const CARD_HEAD_CHECK_MS=250;
+const cardHeadListeners=new Set<(head:string)=>void>();
+let cardHeadTimer:ReturnType<typeof setInterval>|null=null;
+let lastCardHead:string|null=null;
+export function observePreparedCardHead(listener:(head:string)=>void):()=>void {
+  cardHeadListeners.add(listener);
+  if(!cardHeadTimer){
+    lastCardHead=preparedCardHead();
+    cardHeadTimer=setInterval(()=>{
+      let head:string|null;
+      try{head=preparedCardHead();}catch{return;}
+      if(head===null||head===lastCardHead)return;
+      lastCardHead=head;
+      for(const notify of cardHeadListeners){try{notify(head);}catch{/* One reader cannot stop the others. */}}
+    },CARD_HEAD_CHECK_MS);
+    cardHeadTimer.unref?.();
+  }
+  return ()=>{
+    cardHeadListeners.delete(listener);
+    if(!cardHeadListeners.size&&cardHeadTimer){clearInterval(cardHeadTimer);cardHeadTimer=null;}
+  };
+}
