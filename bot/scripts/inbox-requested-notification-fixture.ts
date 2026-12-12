@@ -543,7 +543,7 @@ try{
    method:'POST',headers:{'content-type':'application/json',...(principal?{'x-concierge-agent-principal':principal}:{})},
    body:JSON.stringify(body),
  }));
- const feedback={eventId:deliveryEvent,reason:'transport-failed',surface:'apns',detail:'BadDeviceToken'};
+ const feedback={eventId:deliveryEvent,eventSessionId:inbox.session.id,reason:'transport-failed',surface:'apns',detail:'BadDeviceToken'};
  assert.equal((await receiveFailure(feedback,'test-agent'))?.status,403);
  const received=await receiveFailure(feedback);
  assert.equal(received?.status,202);
@@ -557,6 +557,8 @@ try{
  assert.equal(rings().length,results.length,'Failure feedback and retries emit no push');
  const refused=await (await receiveFailure({...feedback,eventId:'unrelated'}))!.json() as {accepted:boolean};
  assert.equal(refused.accepted,false);
+ const wrongOwner=await (await receiveFailure({...feedback,eventSessionId:target.session.id}))!.json() as {accepted:boolean};
+ assert.equal(wrongOwner.accepted,false,'An exact event in another session does not match');
  const {attentionDeliveryFailure,peerAttentionDeliveryFailure}=await import('../src/attention-delivery-failure');
  const peerRing=results.find(ring=>ring.postId==='post:forward:fixture-peer-prompt')!;
  const peerFeedback=attentionDeliveryFailure({...feedback,eventId:peerRing.eventId});
@@ -579,6 +581,30 @@ try{
  assert.equal(peerAttentionDeliveryFailure({...packet,requestId:inboundId,source:{inputId:router.actor.inputId,runId:router.actor.runId}}),null,
    'An unrelated valid request and source cannot take over this reply');
  assert.throws(()=>peerAttentionDeliveryFailure({...packet,identity:randomUUID()}),/Invalid peer notification failure evidence/);
+ const macOwner=new SessionOwner({available:()=>true,wake:()=>{},steer:()=>false,stop:async()=>false},scratch);
+ const macCommunication=new SessionCommunicationCoordinator({owner:macOwner,isOwnerAlive:()=>true,onError:error=>errors.push(error)});
+ macOwner.communication=macCommunication;
+ macCommunication.peersOrNull=()=>new SessionPeers({self:'mac',clients:new Map(),owner:macOwner,isOwnerAlive:()=>true,onError:error=>errors.push(error)});
+ const directEvent='fixture-direct-mac-question';
+ recordSessionEvent({eventId:directEvent,sessionId:worker.actor.sessionId,inputId:worker.actor.inputId,turnId:worker.actor.turnId,
+   kind:'needs_you',payload:{outcome:'needs_you',question:'A disposable agent question.'}});
+ let relays=0;
+ const {PeerClient}=await import('../src/session-peers');
+ const macClient=new PeerClient('mac','http://fixture','unused-fixture-token');
+ macClient.request=async (_method,path,body)=>{
+   relays++;
+   assert.equal(path,'/sessions/v1/peers/attention-delivery-failures/event');
+   return (await macOwner.handle(new Request(`http://fixture${path}`,{method:'POST',
+     headers:{'content-type':'application/json','x-concierge-verified-peer':'1'},body:JSON.stringify(body)})))!.json();
+ };
+ communication.peersOrNull=()=>new SessionPeers({self:'cloud',clients:new Map([['mac',macClient]]),owner,isOwnerAlive:()=>true,onError:error=>errors.push(error)});
+ const directMacFeedback={...feedback,eventId:directEvent,eventSessionId:`mac:${worker.actor.sessionId}`};
+ const macReceipt=await (await receiveFailure(directMacFeedback))!.json() as typeof deliveryReceipt;
+ assert.equal(macReceipt.accepted,true);
+ assert.equal(macReceipt.operation.sessionId,target.session.id);
+ assert.equal(relays,1,'Cloud routes a direct Mac event to the ledger that owns it');
+ const wrongPeer=await (await receiveFailure({...directMacFeedback,eventSessionId:`mac:${inboxId}`}))!.json() as {accepted:boolean};
+ assert.equal(wrongPeer.accepted,false,'The peer must verify the exact event owner, too');
  console.log(JSON.stringify({fixture:'inbox-requested-notification',explicitHumanRequest:true,progressQuiet:true,promptAnswerQuiet:true,explicitPartialRefused:true,bodylessFinal:true,quietHonorsArm:true,informationalFinal:true,terminalFailure:true,
    evidence:{explicitInformational:receipt(results[informationRings]),armedInformational:receipt(results[informationRings+1]),
      explicitUncheckedWork:receipt(results[informationRings+2]),armedQuietWork:receipt(results[2]),armedQuietRouter:receipt(results[5]),

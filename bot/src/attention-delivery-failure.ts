@@ -34,15 +34,16 @@ function sourceFromRun(runId:unknown,sessionId:number|null) {
 /** Resolve the sender from the owner's evidence. A courier cannot choose a recipient. */
 export function attentionDeliveryFailure(body:unknown) {
   if(!body||typeof body!=='object'||Array.isArray(body))throw new Error('Expected notification failure evidence.');
-  const {eventId,reason,surface,detail}=body as Record<string,unknown>;
-  if(Object.keys(body).some(key=>!['eventId','reason','surface','detail'].includes(key))
+  const {eventId,eventSessionId,reason,surface,detail}=body as Record<string,unknown>;
+  if(Object.keys(body).some(key=>!['eventId','eventSessionId','reason','surface','detail'].includes(key))
     ||typeof eventId!=='string'||!eventId.length||eventId.length>1300
+    ||(eventSessionId!==undefined&&(typeof eventSessionId!=='string'||!localSessionNumber(eventSessionId)))
     ||typeof reason!=='string'||!Object.hasOwn(reasons,reason)
     ||(surface!==undefined&&surface!=='apns'&&surface!=='webpush')
     ||(detail!==undefined&&(typeof detail!=='string'||!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/.test(detail))))
     throw new Error('Invalid notification failure evidence.');
   const event=db.query("SELECT session_id,turn_id,payload_json FROM session_owner_events WHERE event_id=? AND kind='needs_you'").get(eventId) as Event|null;
-  if(!event)return null;
+  if(!event||typeof eventSessionId==='string'&&localSessionNumber(eventSessionId)!==event.session_id)return null;
   const attention=JSON.parse(event.payload_json);
   if(attention.outcome!=='needs_you'&&!(attention.outcome==='response'
     &&(attention.requestedNotification===true||typeof attention.notificationInputId==='string')))return null;
