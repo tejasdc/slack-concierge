@@ -3,7 +3,7 @@ import {isWebChat,WEB_CHAT_SQL,geminiChatId,GEMINI_WEB_MODEL,GEMINI_WEB_ACCOUNT_
 import {isLiveCommandTurn} from './claude-terminal-process';
 import {keepWorkingView} from './keep-working';
 import {readHeldMessageSnapshot} from './held-message-resolution-capability';
-import {attentionDeliveryFailure,peerAttentionDeliveryFailure} from './attention-delivery-failure';
+import {attentionDeliveryFailure,parseAttentionDeliveryFailure,peerAttentionDeliveryFailure} from './attention-delivery-failure';
 import {INBOX_LINEAGE_SQL} from './inbox-lineage-sql';
 import {HELD_RESOLUTION_SCOPE,parseHeldMessageResolution,heldMessageBinding,heldResolutionIsCurrent,heldResolutionProgress,type HeldMessageBinding} from './held-message-resolution';
 import {withContentReader,trustedContentReader,verifiedContentSource,contentReader,contentReaderHeaders,assertInputContent,inputContentVisible,inputIdContentVisible,assertMessageContent,messageContentVisible,evidenceContentVisible,assertOpaqueSession,opaqueSessionProtected,LabDisclosureError} from './lab-content-disclosure';
@@ -6010,11 +6010,12 @@ ${input.text}`;
         if(['x-concierge-agent-principal','x-concierge-verified-peer','x-concierge-agent-source','x-concierge-agent-test-create']
           .some(header=>request.headers.has(header)))
           throw new SessionOwnerError('Delivery feedback requires the trusted local thnkr.ing service entrance.',403,'SERVICE_ONLY');
-        const eventSession=typeof body?.eventSessionId==='string'?/^([a-z][a-z0-9-]*):([1-9][0-9]*)$/.exec(body.eventSessionId):null;
-        if(eventSession&&!localSessionNumber(body.eventSessionId)){
+        const evidence=parseAttentionDeliveryFailure(body);
+        const eventSession=typeof evidence.eventSessionId==='string'?/^([a-z][a-z0-9-]*):([1-9][0-9]*)$/.exec(evidence.eventSessionId):null;
+        if(eventSession&&!localSessionNumber(eventSession[0])){
           if(this.selfMachine!=='cloud'||!this.peers?.names().includes(eventSession[1]!))
             throw new SessionOwnerError('The notification’s owner is unavailable.',503,'ATTENTION_FEEDBACK_PEER_UNAVAILABLE');
-          const packet={...body,eventSessionId:`concierge:${eventSession[2]}`};
+          const packet={...evidence,eventSessionId:`concierge:${eventSession[2]}`};
           result=await this.peers.client(eventSession[1]!).request('POST','/sessions/v1/peers/attention-delivery-failures/event',packet,8_000);
         }else{
           const failure=attentionDeliveryFailure(body);

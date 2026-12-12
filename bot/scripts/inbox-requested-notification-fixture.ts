@@ -599,6 +599,9 @@ try{
  };
  communication.peersOrNull=()=>new SessionPeers({self:'cloud',clients:new Map([['mac',macClient]]),owner,isOwnerAlive:()=>true,onError:error=>errors.push(error)});
  const directMacFeedback={...feedback,eventId:directEvent,eventSessionId:`mac:${worker.actor.sessionId}`};
+ assert.equal((await receiveFailure({...directMacFeedback,notificationBody:'private words'}))?.status,400);
+ assert.equal((await receiveFailure({...directMacFeedback,detail:'raw private error detail'}))?.status,400);
+ assert.equal(relays,0,'Unapproved payloads are refused before crossing machines');
  const macReceipt=await (await receiveFailure(directMacFeedback))!.json() as typeof deliveryReceipt;
  assert.equal(macReceipt.accepted,true);
  assert.equal(macReceipt.operation.sessionId,target.session.id);
