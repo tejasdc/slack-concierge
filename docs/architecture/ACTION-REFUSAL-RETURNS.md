@@ -30,7 +30,7 @@ One shared owner module (`bot/src/action-refusal-returns.ts`) does three things:
    session that received the refusal can resolve it; the first resolution stands and a retry
    returns it. A **challenge** must reach someone who answers it: `--challenge-request` names a
    request this same session sent (`sessions ask`, local or to the other machine) after the refusal
-   reached it, which its recipient is held to answer; any `[decision: <id>]` the text cites must
+   reached it and that names the refusal, which its recipient is held to answer; any `[decision: <id>]` the text cites must
    exist in his decision record. A UUID-shaped string or a decision alone is refused.
 
 The return never resends or retries the refused action. Correcting it is a new action with a new
@@ -55,9 +55,9 @@ message to the calling command before anything is retained.
 
 | Agent action | Refused where | Detail |
 | --- | --- | --- |
-| A reply (progress, final or turn question) to a request from the other machine | The origin answers `refused`, or rejects the exact reply with HTTP 400/422 | The reply is marked `refused_unreturned` first, then `refused` once its author has the return; a paused or archived author keeps it waiting and the peer reconciliation retries it. A refused final stops counting as the answer, so the owed check asks for a corrected one |
+| A reply (progress, final or turn question) to a request from the other machine | The origin answers `refused`, or rejects the exact reply with HTTP 400/422 | The reply is marked `refused_unreturned` first, then `refused` once its author has the return; a paused or archived author keeps it waiting and the peer reconciliation retries it. A refused final stops counting as the answer, so a corrected final can be sent; the refusal obligation, not a demand for another final, holds Stop (the origin may have closed the request) |
 | A requested phone notification | thnkr.ing's courier reports `dispatch-refused`, `no-device`, `transport-failed` or `stale` | Same trusted wire and receipt as before; the feedback input now carries the refusal record and resolve instruction. `delivery-uncertain` and `delivery-error` stay plain feedback |
-| A retained command an agent submitted through its marked door (e.g. a test notification reply) | The owner refuses it with a 4xx when the command queue delivers it | The exact validated source pair, action ID, path, error code and message return to that agent before the command settles. 5xx stays a same-identity retry; his own refused notification replies keep their existing notice |
+| A retained command whose agent source thnkr.ing stamped (the agent door's verified source on a session input, or the device notification-reply route's own marker) | The owner refuses it (400, 403, 409, 410, 422 or 424, never an idempotency conflict) when the command queue delivers it | The exact validated source pair, action ID, path, error code and message return to that agent, kept in the ledger before the command settles; a failed admission is retried on the next usage reading, never by resending the command. Any other marker field is browser payload and names no agent. 5xx stays a same-identity retry; his own refused notification replies keep their existing notice |
 
 **Asynchronous owners that return a result but do not hold Stop:** a request sent to the other
 machine that it rejects (settles failed and returns through the failed-request return, even with a

@@ -3359,7 +3359,7 @@ export class SessionCommunicationCoordinator {
     private answeredBefore(requestId:string):boolean {
         return !!db.query(`SELECT 1 FROM session_communication_events WHERE request_id=?
               AND (kind='final' OR kind='progress' AND json_extract(payload_json,'$.answersQuestion')=1)
-            UNION ALL SELECT 1 FROM session_peer_replies WHERE request_id=?
+            UNION ALL SELECT 1 FROM session_peer_replies WHERE request_id=? AND status NOT IN ('refused','refused_unreturned')
               AND (kind='final' OR kind='progress' AND json_extract(payload_json,'$.answersQuestion')=1)`).get(requestId,requestId);
     }
     private readonly renewalDesktopReads=new Map<string,Promise<{desktop:unknown;observedAt:string}>>();

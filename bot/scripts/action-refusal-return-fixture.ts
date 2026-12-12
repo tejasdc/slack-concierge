@@ -9,7 +9,7 @@ process.env.CONCIERGE_STATE_DIR=scratch;
 process.env.CONCIERGE_CAPTURE_STATE_DIR=join(scratch,'capture');
 process.env.CONCIERGE_TEST_MODE='1';
 process.env.CONCIERGE_TEST_AUTHORIZATION='action-refusal-return-2026-12-12';
-const [{SessionOwner},{SessionCommunicationCoordinator},{db,claimNextQueuedTurn,markTurnProviderAdmissionIntended,acknowledgeTurnProviderInput},{nativeRunId,getAcceptedSessionInput},{SessionPeers,PeerError},{returnActionRefusal,returnCommandRefusal,ACTION_REFUSAL_PREFIX},{parseRouterSessionsArgs}]=await Promise.all([
+const [{SessionOwner},{SessionCommunicationCoordinator},{db,claimNextQueuedTurn,markTurnProviderAdmissionIntended,acknowledgeTurnProviderInput},{nativeRunId,getAcceptedSessionInput},{SessionPeers,PeerError},{returnActionRefusal,returnCommandRefusal,commandAgentSource,retryPendingActionRefusals,ACTION_REFUSAL_PREFIX},{parseRouterSessionsArgs}]=await Promise.all([
   import('../src/session-owner'),import('../src/session-communication'),import('../src/state'),import('../src/session-inputs'),
   import('../src/session-peers'),import('../src/action-refusal-returns'),import('./router-sessions')]);
 const owner=new SessionOwner({available:()=>true,wake:()=>{},stop:async()=>false,steer:()=>false} as any,scratch);
@@ -96,16 +96,36 @@ try {
 
   // 2d. A marked agent's retained command refused on delivery returns to that agent; a 5xx (unproven),
   // an unmarked human command or an unknown source does not, and a replay reuses the same return.
-  const command={actionId:'cmd-1',method:'POST',path:'/sessions/concierge:1/notification-replies',body:{text:'reply',agentSource:{inputId:acting.inputId,runId:acting.runId}}};
+  const pair={inputId:acting.inputId,runId:acting.runId};
+  const notificationPath='/sessions/v1/sessions/concierge%3A1/notification-replies';
+  const command={actionId:'notification-reply:00000000-0000-4000-8000-000000000001',clientId:'notification-reply:00000000-0000-4000-8000-000000000001',
+    door:'iPhone notification',method:'POST',path:notificationPath,body:{text:'reply',agentSource:pair}};
   const refusedCommand={status:409,value:{error:{code:'REPLY_TARGET_CLOSED',message:'The notification is no longer open.'}}};
   const commandReturn=returnCommandRefusal(owner.admit.bind(owner),command,refusedCommand);
   assert.ok(commandReturn);
   assert.match(JSON.parse(getAcceptedSessionInput(commandReturn!)!.payload_json).text,/REPLY_TARGET_CLOSED \(HTTP 409\): The notification is no longer open/);
   assert.equal(returnCommandRefusal(owner.admit.bind(owner),command,refusedCommand),commandReturn);
-  assert.equal(returnCommandRefusal(owner.admit.bind(owner),{...command,actionId:'cmd-2'},{status:503,value:null}),null);
-  assert.equal(returnCommandRefusal(owner.admit.bind(owner),{...command,actionId:'cmd-3',body:{text:'his reply'}},refusedCommand),null);
-  assert.equal(returnCommandRefusal(owner.admit.bind(owner),{...command,actionId:'cmd-4',body:{agentSource:{inputId:'missing',runId:'x'}}},refusedCommand),null);
-  assert.equal(refusalsOf(workerId).length,4);
+  assert.equal(returnCommandRefusal(owner.admit.bind(owner),{...command,actionId:'notification-reply:x2',clientId:'notification-reply:x2'},{status:503,value:null}),null);
+  assert.equal(returnCommandRefusal(owner.admit.bind(owner),{...command,actionId:'notification-reply:x3',clientId:'notification-reply:x3'},{status:429,value:null}),null);
+  assert.equal(returnCommandRefusal(owner.admit.bind(owner),{...command,actionId:'notification-reply:x4',clientId:'notification-reply:x4'},{status:409,value:{error:{code:'CONFLICT',message:'Idempotency conflict: this action ID has a different payload.'}}}),null);
+  assert.equal(returnCommandRefusal(owner.admit.bind(owner),{...command,body:{text:'his reply'}},refusedCommand),null);
+  assert.equal(returnCommandRefusal(owner.admit.bind(owner),{...command,body:{agentSource:{inputId:'missing',runId:'x'}}},refusedCommand),null);
+  // Browser payload cannot name an agent: another door, another route's agentSource, or an unstamped field.
+  assert.equal(commandAgentSource({...command,door:'thnkr.ing web'}),null);
+  const inputsPath='/sessions/v1/sessions/concierge%3A1/inputs';
+  assert.equal(commandAgentSource({actionId:'web-1',clientId:'web',door:'thnkr.ing web',method:'POST',path:inputsPath,body:{text:'x',agentSource:pair}}),null);
+  assert.equal(commandAgentSource({actionId:'web-2',clientId:'web',door:'thnkr.ing web',method:'POST',path:'/sessions/v1/attachments',body:{__verifiedAgentSource:pair}}),null);
+  // The authenticated agent door's stamp on a session input is trusted.
+  const stamped={actionId:'agent-input-1',clientId:'agent',door:'agent',method:'POST',path:inputsPath,body:{text:'x',__verifiedAgentSource:pair}};
+  assert.deepEqual(commandAgentSource(stamped),pair);
+  // A failed admission keeps the return in the ledger before the command settles, and a retry delivers it once.
+  const kept=returnCommandRefusal(()=>{throw new Error('owner restarting');},stamped,refusedCommand);
+  assert.ok(kept);assert.equal(getAcceptedSessionInput(kept!),null);
+  assert.equal((db.query('SELECT count(*) AS n FROM action_refusal_returns_pending WHERE input_id=?').get(kept) as any).n,1);
+  assert.deepEqual(retryPendingActionRefusals(owner.admit.bind(owner)).returned,[kept]);
+  assert.ok(getAcceptedSessionInput(kept!));
+  assert.equal((db.query('SELECT count(*) AS n FROM action_refusal_returns_pending').get() as any).n,0);
+  assert.equal(refusalsOf(workerId).length,5);
 
   // 3. A source that does not prove this session took the action in that run returns nothing.
   assert.equal(returnActionRefusal(owner.admit.bind(owner),{sessionId:workerId,source:{inputId:acting.inputId,runId:'wrong-run'},
@@ -120,7 +140,8 @@ try {
   const owed=(communication as any).owedForRunning({},{session_id:workerId,turn_id:feedbackRun.turnId,accepted_input_id:feedbackRun.inputId},[]);
   assert.ok(owed.actionRefusals.length>=1);
   assert.match(owed.actionRefusals[0],/refusal-resolve/);
-  assert.ok(peers.owedDeliveries(workerId,feedbackRun.runId,{offer:[],remind:false}).some(request=>request.request_id===requestId),'a refused final reopens the owed reply');
+  // A final the origin refused is held by the refusal obligation, not by a demand for another final it would refuse again.
+  assert.ok(!peers.owedDeliveries(workerId,feedbackRun.runId,{offer:[],remind:false}).some(request=>request.request_id===requestId));
 
   // 5. Resolution: only the owning session, only a known resolution, with an explanation; first one stands.
   const source={input_id:feedbackRun.inputId,run_id:feedbackRun.runId};
@@ -144,7 +165,9 @@ try {
   assert.throws(()=>challenge('00000000-0000-4000-8000-000000000000','Request 00000000-0000-4000-8000-000000000000 says so.'),/not sent by this session/);
   communication.start();await communication.idle();
   const asked=await communication.ask({source,action_id:'challenge-ask',address:other.address,summary:'Challenge a refusal',
-    text:'This progress note was refused; [decision: act-then-tell] says it should be accepted.',requestedEffect:'informational'} as any);
+    text:`Refusal ${second.id} was wrong; [decision: act-then-tell] says it should be accepted.`,requestedEffect:'informational'} as any);
+  const unrelated=await communication.ask({source,action_id:'unrelated-ask',address:other.address,summary:'Unrelated',text:'Something else entirely.',requestedEffect:'informational'} as any);
+  assert.throws(()=>challenge(unrelated.request_id,'Raised elsewhere; [decision: act-then-tell] supports it.'),/does not name the refusal/);
   assert.throws(()=>challenge(asked.request_id,'Cites a missing [decision: not-a-real-decision] here.'),/not in his decision record/);
   const challenged=challenge(asked.request_id,'Raised with the receiving session; [decision: act-then-tell] supports it.');
   assert.equal(challenged.resolution,'challenged');assert.equal(challenged.challengeRequestId,asked.request_id);
