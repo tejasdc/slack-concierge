@@ -178,5 +178,7 @@ try{
  peerCommunication.stop();
  peers.stop();
  assert.deepEqual(errors,[]);
- console.log(JSON.stringify({fixture:'asked-answer',exactClock:true,semanticPartial:true,quietTimers:true,legacyExactLink:true,restartIdempotence:true,peerExactClock:true,peerReplyRetryIdentity:true,webChatNotReminded:true}));
+ // Through the same stream as the log sink and after its queued bytes: a direct console write
+ // overtook queued log lines under CI backpressure and fell out of the parent's 8 KB tail.
+ await new Promise<void>(resolve=>process.stdout.write(JSON.stringify({fixture:'asked-answer',exactClock:true,semanticPartial:true,quietTimers:true,legacyExactLink:true,restartIdempotence:true,peerExactClock:true,peerReplyRetryIdentity:true,webChatNotReminded:true})+'\n',()=>resolve()));
 }finally{communication.stop();rmSync(scratch,{recursive:true,force:true});}
