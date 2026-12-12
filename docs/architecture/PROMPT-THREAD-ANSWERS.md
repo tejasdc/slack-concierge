@@ -162,7 +162,12 @@ parser. A running agent can retain an older bundled parser across a deployment; 
 reply would reject `--answers-question` before the owner could record the answer.
 
 At two minutes without that signal, the recipient receives one service reminder through the same
-live-input channel. At three minutes, the origin records one overdue event in the request ledger.
+live-input channel. A recipient that answers with its whole turn (a web chat such as ChatGPT or
+the Gemini app, or a consultation-only copy) has no reply command and receives no reminder on
+either route: one check decides this for the server and peer timers, the clock still advances,
+and the overdue event says no reminder was sent. On 2026-12-12 a reminder typed into a ChatGPT
+session for an already answered request was refused before sending and surfaced as a misleading
+"retry stopped" alert. At three minutes, the origin records one overdue event in the request ledger.
 No timer event posts in Tejas's thread or notifies him, on either the server or Mac peer path.
 Older timer posts are retired from the Inbox projection with append-only collapse events; their
 request and original post records remain available for diagnosis.

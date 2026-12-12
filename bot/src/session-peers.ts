@@ -1,6 +1,7 @@
 import {isDeepStrictEqual} from "node:util";
 import {readTranscriptCorrections, type TranscriptReview} from './transcript-corrections';
 import {isWebChat} from './web-chat';
+import {receivesQuestionReminder} from './prompt-answer-policy';
 import {contentReaderHeaders} from './lab-content-disclosure';
 import {outsideContentReader} from './content-reader-scope';
 import {createHash,randomUUID} from 'node:crypto';
@@ -1969,7 +1970,7 @@ export class SessionPeers {
               .run(now,current.created_at_ms+PROMPT_ANSWER_OVERDUE_MS,current.request_id);
           } else {
             const remote=JSON.parse(current.remote_status_json??'{}');
-            this.event(current,'overdue',{text:`No answer to this ${human?'question':'marked test question'} arrived within three minutes. The agent has been reminded if its machine is awake. The request remains open, and its answer will still appear here when it arrives.`,promptAnswerOverdue:true,
+            this.event(current,'overdue',{text:`No answer to this ${human?'question':'marked test question'} arrived within three minutes. ${remote.execution?.answersWithTurn?'No reminder was sent, because this recipient answers with its whole turn.':'The agent has been reminded if its machine is awake.'} The request remains open, and its answer will still appear here when it arrives.`,promptAnswerOverdue:true,
               noticeGroup:`prompt-overdue:${current.peer}:${currentPeerRecipient(current).sessionId}:${remote.execution?.turnId??currentPeerRecipient(current).inputId}`});
             db.query('UPDATE session_peer_requests SET overdue_at_ms=? WHERE request_id=?').run(now,current.request_id);
           }
@@ -2364,7 +2365,10 @@ export class SessionPeers {
       return;
     }
     const target=getAcceptedSessionInput(row.target_input_id);
-    this.dependencies.owner.admit({sessionId:row.target_session_id,inputId:`question-reminder:${row.request_id}`,
+    // A web chat cannot run the reply command and would get the reminder as a new prompt; the
+    // origin's own three-minute overdue notice still tells the asker (prompt-answer-policy.ts).
+    const recipient=getSessionById(row.target_session_id);
+    if(receivesQuestionReminder(recipient,recipient&&sessionMetadata(recipient).interactionPolicy))this.dependencies.owner.admit({sessionId:row.target_session_id,inputId:`question-reminder:${row.request_id}`,
       origin:'service',sourceInputId:row.target_input_id,sourceRunId:target?.turn_id?nativeRunId(target.turn_id):row.origin_run_id,requestId:row.request_id,
       text:`${JSON.parse(row.origin_provenance_json??'{}').forwardedIntent?.forwardedReply?.authorKind==='agent'?'The marked agent test':'Tejas'} is still waiting for an answer to the question in request ${row.request_id}. Answer in the Inbox thread now with sessions reply ${row.request_id} --partial --answers-question --mine "<what of your work it is about>" (or, when it is not your work, pass it on with --to-inbox -- "<why>"), even if the rest of the work continues. A progress-only reply does not answer it.`});
     db.query('UPDATE session_peer_deliveries SET prompt_reminded_at_ms=? WHERE request_id=? AND prompt_reminded_at_ms IS NULL').run(this.now(),row.request_id);

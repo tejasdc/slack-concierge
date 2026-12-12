@@ -99,6 +99,7 @@ import { isHisChatGpt,parseProviderSelector,resolveProviderSelector,chatgptProje
 import {humanChoseChatGptEffort,humanChoseProvider,humanChoseThinkingModel} from './model-escalation-custody';
 import {escalationReason} from './model-escalation';
 import {astraAllowedForTurn,recordModelStartDenial} from './astra-turn-gate';
+import {receivesQuestionReminder} from './prompt-answer-policy';
 import {CURRENT_SOL_MODEL,isAstraModel,modelDisplayName,providerDisplayName} from './aliases';
 import type {ProviderId} from './state';
 
@@ -4451,17 +4452,21 @@ export class SessionCommunicationCoordinator {
                 db.transaction(()=>{
                     const current=this.row(request.request_id);
                     if(current.outcome||current.prompt_answered_at_ms!==null||current.overdue_at_ms!==null)return;
+                    const recipient=getSessionById(current.target_session_id);
+                    const reminded=receivesQuestionReminder(recipient,recipient&&sessionMetadata(recipient).interactionPolicy);
                     if(current.prompt_reminded_at_ms===null) {
                         this.healthyRechecks.delete(current.request_id);
                         // One reminder joins the recipient's current run. The retained input ID
-                        // makes a restart or reconciliation harmless.
-                        this.dependencies.owner!.admit({sessionId:current.target_session_id,inputId:`question-reminder:${current.request_id}`,
+                        // makes a restart or reconciliation harmless. A web chat gets none: it
+                        // cannot run the reply command, and the reminder would be typed into the
+                        // chat as a new prompt. Its clock still moves on to the overdue notice.
+                        if(reminded)this.dependencies.owner!.admit({sessionId:current.target_session_id,inputId:`question-reminder:${current.request_id}`,
                             origin:'service',threadReplyNotRequired:true,sourceInputId:current.source_input_id!,sourceRunId:nativeRunId(current.source_turn_id),requestId:current.request_id,
                             text:`${asker} is still waiting for an answer to the question in request ${current.request_id}. Answer in the Inbox thread now with sessions reply ${current.request_id} --partial --answers-question --mine "<what of your work it is about>" (or, when it is not your work, pass it on with --to-inbox -- "<why>"), even if the rest of the work continues. A progress-only reply does not answer it.`});
                         db.query('UPDATE session_communication_requests SET prompt_reminded_at_ms=?,due_at_ms=? WHERE request_id=?')
                             .run(now,current.created_at_ms+PROMPT_ANSWER_OVERDUE_MS,current.request_id);
                     } else {
-                        this.event(current,'overdue',{text:`No answer to this ${asker==='Tejas'?'question':'marked test question'} arrived within three minutes. The agent has been reminded. The request remains open, and its answer will still appear here when it arrives.`,promptAnswerOverdue:true,
+                        this.event(current,'overdue',{text:`No answer to this ${asker==='Tejas'?'question':'marked test question'} arrived within three minutes. ${reminded?'The agent has been reminded.':'No reminder was sent, because this recipient answers with its whole turn.'} The request remains open, and its answer will still appear here when it arrives.`,promptAnswerOverdue:true,
                             noticeGroup:`prompt-overdue:concierge:${current.target_session_id}:${this.binding(current)?.turn_id??current.target_input_id}`});
                         db.query('UPDATE session_communication_requests SET overdue_at_ms=? WHERE request_id=?').run(now,current.request_id);
                     }

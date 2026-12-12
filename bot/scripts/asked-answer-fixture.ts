@@ -150,8 +150,33 @@ try{
  assert.equal(retried.events.length,1);
  assert.equal(retried.events[0].event_id,replyEvent);
  assert.throws(()=>peerCommunication.reply({...reply,answers_question:true}),conflict);
+ // A web chat recipient has no reply command, and a reminder would become a second prompt typed
+ // into the chat (2026-12-12). Neither route sends one; the asker still hears it is overdue.
+ const chat=await owner.create({clientActionId:randomUUID(),provider:'codex',purpose:'chat'});
+ const chatId=Number(chat.session.id.slice(10));
+ const chatAsk=await peerCommunication.ask({source:asker.source,action_id:'asked-web-chat',address:chat.session.address,thread:root,
+  summary:'Answer in a web chat',text:'Answer this question.',transcriptCorrections:[],requestedEffect:'work'});
+ await peerCommunication.idle();
+ db.query("UPDATE sessions SET provider_id='chatgpt' WHERE id=?").run(chatId);
+ db.query("UPDATE session_communication_requests SET payload_json=json_set(payload_json,'$.promptAnswer',1),created_at_ms=?,due_at_ms=? WHERE request_id=?")
+  .run(now,now+PROMPT_ANSWER_REMINDER_MS,chatAsk.request_id);
+ const chatRow=()=>db.query('SELECT * FROM session_communication_requests WHERE request_id=?').get(chatAsk.request_id) as any;
+ now+=PROMPT_ANSWER_REMINDER_MS;peerCommunication.wake();await peerCommunication.idle();
+ assert.ok(chatRow().prompt_reminded_at_ms,'The web chat clock moves on');
+ assert.equal((db.query('SELECT count(*) AS n FROM session_inputs WHERE id=?').get(`question-reminder:${chatAsk.request_id}`) as any).n,0,'A web chat gets no local reminder');
+ now+=PROMPT_ANSWER_OVERDUE_MS-PROMPT_ANSWER_REMINDER_MS;peerCommunication.wake();await peerCommunication.idle();
+ assert.ok(chatRow().overdue_at_ms,'The web chat request is still reported overdue');
+ const overdue=db.query("SELECT payload_json FROM session_communication_events WHERE request_id=? AND kind='overdue'").get(chatAsk.request_id) as any;
+ assert.match(JSON.parse(overdue.payload_json).text,/No reminder was sent, because this recipient answers with its whole turn/);
+ const chatPeerId=randomUUID();
+ db.query(`INSERT INTO session_peer_deliveries(request_id,peer,origin_session_id,origin_input_id,origin_run_id,
+  target_session_id,target_input_id,requested_effect,origin_provenance_json,created_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?)`)
+  .run(chatPeerId,'cloud',`concierge:${inboxId}`,root,asker.actor.runId,chatId,`request:${chatAsk.request_id}`,'work','{}',now-180_000);
+ peers.requirePromptAnswer(chatPeerId,{...clock,createdAtMs:now-180_000});
+ assert.equal((db.query('SELECT count(*) AS n FROM session_inputs WHERE id=?').get(`question-reminder:${chatPeerId}`) as any).n,0,'A web chat gets no peer reminder');
+ assert.ok((db.query('SELECT prompt_reminded_at_ms FROM session_peer_deliveries WHERE request_id=?').get(chatPeerId) as any).prompt_reminded_at_ms,'The peer clock is spent, not retried');
  peerCommunication.stop();
  peers.stop();
  assert.deepEqual(errors,[]);
- console.log(JSON.stringify({fixture:'asked-answer',exactClock:true,semanticPartial:true,quietTimers:true,legacyExactLink:true,restartIdempotence:true,peerExactClock:true,peerReplyRetryIdentity:true}));
+ console.log(JSON.stringify({fixture:'asked-answer',exactClock:true,semanticPartial:true,quietTimers:true,legacyExactLink:true,restartIdempotence:true,peerExactClock:true,peerReplyRetryIdentity:true,webChatNotReminded:true}));
 }finally{communication.stop();rmSync(scratch,{recursive:true,force:true});}
