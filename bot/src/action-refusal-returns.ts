@@ -20,6 +20,7 @@ import type {OwnerAdmission} from './session-owner';
 export const ACTION_REFUSAL_PREFIX='action-refused:';
 export const RESOLUTIONS=['corrected','challenged','stops'] as const;
 export type RefusalResolution=typeof RESOLUTIONS[number];
+const CHALLENGE_EVIDENCE=/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|\[decision:\s*[a-z0-9-]+\]/i;
 
 export type RefusedAction={
   /** Who acted: the exact accepted input and run that took the action. */
@@ -42,7 +43,7 @@ function refusalText(inputId:string,action:RefusedAction) {
     `${action.refusedBy} refused an action you already took, after your command had returned: ${action.kind} for ${action.target} (your action ID ${action.actionId}).`,
     `Reason given: ${reason}`,
     'Nothing was resent and nothing was retried. This is feedback for your exact action, not a new request.',
-    'Resolve it before you end your turn. Either correct it with a new action ID, or challenge it with the exact request or decision that says it should be accepted, or explain why this boundary legitimately stops the action. Then record which:',
+    'Resolve it before you end your turn. Either correct it with a new action ID; or challenge it by raising the evidence with whoever owns this boundary (router-actions.sh report with the request or decision that says it should be accepted, or sessions ask to the refusing session) and citing that request ID or [decision: <id>]; or explain why this boundary legitimately stops the action. Then record which:',
     `router-actions.sh sessions refusal-resolve '${inputId}' --resolution corrected|challenged|stops --source-input <this input> --source-run <this run> --action-id <stable-id> -- '<what you did, or the evidence, or why it stops>'`,
   ].join('\n');
 }
@@ -82,6 +83,9 @@ export function resolveActionRefusal(input:{sessionId:number;actorInputId:string
   if(!(RESOLUTIONS as readonly string[]).includes(input.resolution))throw new Error('--resolution takes corrected, challenged or stops.');
   const text=input.text.trim();
   if(text.length<12)throw new Error('Say what you corrected, the request or decision evidence for your challenge, or why the boundary stops this action.');
+  // A challenge has to reach whoever owns the boundary, so it cites where it was raised and why.
+  if(input.resolution==='challenged'&&!CHALLENGE_EVIDENCE.test(text))
+    throw new Error('A challenge cites its evidence: the request ID of the report or ask that raised it (router-actions.sh report …, or sessions ask to the refusing side) or a [decision: <id>] that says the action should be accepted.');
   const eventId=`action-refusal-resolved:${input.refusalInputId}`;
   const prior=db.query('SELECT payload_json FROM session_owner_events WHERE event_id=?').get(eventId) as {payload_json:string}|null;
   if(prior)return {resolved:true,duplicate:true,...JSON.parse(prior.payload_json)};

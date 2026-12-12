@@ -71,6 +71,29 @@ try {
   assert.equal((db.query('SELECT status FROM session_peer_replies WHERE event_id=?').get('progress-2') as any).status,'refused');
   assert.equal(refusalsOf(workerId).length,2);
 
+  // 2b. Other 4xx statuses (a rate limit, a missing route) are not proof of refusal: uncertain, never told as refused.
+  answer=()=>{throw new PeerError('Too many requests.','refused',429,'RATE_LIMITED');};
+  reply('progress-3','progress-c','progress');
+  await (peers as any).forwardReplies(delivery());
+  assert.equal((db.query('SELECT status FROM session_peer_replies WHERE event_id=?').get('progress-3') as any).status,'failed_budget');
+  assert.equal(refusalsOf(workerId).length,2);
+
+  // 2c. A session that cannot receive now keeps the refusal waiting, durable and unsent, until it can.
+  const canSend=owner.canSend.bind(owner);
+  owner.canSend=(()=>false) as any;
+  answer=eventId=>({eventId,recorded:'refused',reason:'Held while paused.'});
+  reply('progress-4','progress-d','progress');
+  await (peers as any).forwardReplies(delivery());
+  assert.equal((db.query('SELECT status FROM session_peer_replies WHERE event_id=?').get('progress-4') as any).status,'refused_unreturned');
+  assert.equal(refusalsOf(workerId).length,2);
+  owner.canSend=canSend as any;
+  (peers as any).returnWaitingRefusals();
+  assert.equal((db.query('SELECT status FROM session_peer_replies WHERE event_id=?').get('progress-4') as any).status,'refused');
+  assert.equal(refusalsOf(workerId).length,3);
+  const sentBefore=posts.length;
+  await (peers as any).forwardReplies(delivery());
+  assert.equal(posts.length,sentBefore,'nothing refused is sent again');
+
   // 3. A source that does not prove this session took the action in that run returns nothing.
   assert.equal(returnActionRefusal(owner.admit.bind(owner),{sessionId:workerId,source:{inputId:acting.inputId,runId:'wrong-run'},
     kind:'final reply',actionId:'x',target:'request y',refusedBy:'Fixture',reason:'no'}),null);
@@ -90,6 +113,7 @@ try {
   const source={input_id:feedbackRun.inputId,run_id:feedbackRun.runId};
   assert.throws(()=>communication.resolveRefusal({source,action_id:'bad',refusal_input_id:feedback.id,resolution:'ignored',text:'because I said so here'}),/corrected, challenged or stops/);
   assert.throws(()=>communication.resolveRefusal({source,action_id:'short',refusal_input_id:feedback.id,resolution:'stops',text:'no'}));
+  assert.throws(()=>communication.resolveRefusal({source,action_id:'bare-challenge',refusal_input_id:feedback.id,resolution:'challenged',text:'I think this refusal is wrong.'}),/cites its evidence/);
   const resolved=communication.resolveRefusal({source,action_id:'resolve-1',refusal_input_id:feedback.id,resolution:'stops',
     text:'The origin already settled this request as answered, so a second final is correctly refused.'});
   assert.equal(resolved.resolution,'stops');

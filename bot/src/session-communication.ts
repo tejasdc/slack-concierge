@@ -1103,7 +1103,8 @@ export class SessionCommunicationCoordinator {
         if(!running.accepted_input_id)return {owed:[] as OwedRequest[],unfiled,waiting:false,source:null};
         const runId=nativeRunId(running.turn_id);
         const source={input_id:running.accepted_input_id,run_id:runId};
-        if(waitingOnLiveRequest(running.session_id))return {owed:[] as OwedRequest[],unfiled,waiting:true,source};
+        const refusals=pendingActionRefusals(running.session_id,{inputId:running.accepted_input_id,runId});
+        if(waitingOnLiveRequest(running.session_id))return {owed:[] as OwedRequest[],unfiled,waiting:true,source,actionRefusals:refusals};
         const owed:OwedRequest[]=[];
         for(const request of db.query(`SELECT * FROM session_communication_requests WHERE target_session_id=? AND outcome IS NULL AND stalled_at_ms IS NULL
             AND source_input_id IS NOT NULL AND target_input_id IS NOT NULL AND created_at_ms>=? ORDER BY rowid`).all(running.session_id,REMINDERS_SINCE_MS) as RequestRow[]) {
@@ -1127,7 +1128,6 @@ export class SessionCommunicationCoordinator {
         }
         const failed=db.query("SELECT 1 FROM session_inputs WHERE source_input_id=? AND source_run_id=? AND json_extract(payload_json,'$.kind')='turn-outcome' AND json_extract(payload_json,'$.outcome')='failed' AND receipt_json IS NOT NULL LIMIT 1").get(running.accepted_input_id,runId);
         const journalProcessing=failed?null:pendingJournalProcessing(running.accepted_input_id,runId);
-        const refusals=pendingActionRefusals(running.session_id,{inputId:running.accepted_input_id,runId});
         return {owed,unfiled,waiting:false,source,journalProcessing,actionRefusals:refusals,keepWorking:this.keepWorkingReminder(running)};
     }
     /** The calling run's keep-working reminder: set only when the mode is on and nothing but this run is holding the session awake. */
@@ -3368,7 +3368,7 @@ export class SessionCommunicationCoordinator {
         const request=db.query(`SELECT target_session_id,target_input_id,action_id AS local_action,outcome IS NULL AS open
             FROM session_external_requests WHERE request_id=? AND agent_name='signin-renewal' AND requested_effect='work'
             UNION ALL SELECT target_session_id,target_input_id,NULL,closed_at_ms IS NULL
-              AND NOT EXISTS (SELECT 1 FROM session_peer_replies WHERE request_id=d.request_id AND kind='final')
+              AND NOT EXISTS (SELECT 1 FROM session_peer_replies WHERE request_id=d.request_id AND kind='final' AND status NOT IN ('refused','refused_unreturned'))
             FROM session_peer_deliveries d WHERE request_id=? AND requested_effect='work'
               AND json_extract(origin_provenance_json,'$.machineNeed.kind')='provider-renewal'`)
             .get(requestId,requestId) as {target_session_id:number;target_input_id:string;local_action:string|null;open:number}|null;
