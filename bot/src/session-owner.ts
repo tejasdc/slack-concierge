@@ -192,6 +192,12 @@ function answersQuestionsOnly(session:SessionRow,meta:ReturnType<typeof sessionM
 }
 const iso=(value:string|null|undefined)=>value?new Date(value.includes('T')?value:value+'Z').toISOString():null;
 const errorView=(value:any)=>!value?null:typeof value==='string'?{code:'EXECUTION_FAILED',message:value}:value;
+// Unary + preserves NULL but keeps SQLite from starting with the much larger
+// turn_id index range. Seek by notice scope, then check whether execution exists.
+export const repairNoticeRetrySql=`SELECT * FROM session_inputs
+  WHERE scope='service:repair-notice' AND +turn_id IS NULL AND steering_id IS NULL
+  AND NOT EXISTS (SELECT 1 FROM turns WHERE accepted_input_id=session_inputs.id)
+  ORDER BY rowid`;
 // How long a commit may sit unrun before its update counts as stuck rather than about to start.
 // A push normally reaches a running deployment in seconds; this is a margin, not a measurement.
 const NEVER_STARTED_MS=15*60_000;
@@ -1860,10 +1866,7 @@ export class SessionOwner {
   async deliverRepairNotices():Promise<number> {
     // Receipt custody precedes dispatch. Retry that handoff after an interruption
     // or Pause. Once dispatch attaches execution, its ordinary recovery takes over.
-    const waiting=db.query(`SELECT * FROM session_inputs
-      WHERE scope='service:repair-notice' AND turn_id IS NULL AND steering_id IS NULL
-      AND NOT EXISTS (SELECT 1 FROM turns WHERE accepted_input_id=session_inputs.id)
-      ORDER BY rowid`).all() as AcceptedSessionInput[];
+    const waiting=db.query(repairNoticeRetrySql).all() as AcceptedSessionInput[];
     for(const input of waiting)this.dispatch(input);
     this.retryUnsentSignInRenewals();
     if(process.platform==='darwin'&&!pendingRepairNotices(db).length)await retryMacLockBlockedClaudeRenewal();

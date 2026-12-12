@@ -9,7 +9,7 @@ process.env.CONCIERGE_STATE_DIR=scratch;
 process.env.CONCIERGE_STATE_DB=join(scratch,'state.db');
 process.env.CONCIERGE_WORKSPACE_ROOT=scratch;
 const {db}=await import('../src/state');
-const {SessionOwner}=await import('../src/session-owner');
+const {repairNoticeRetrySql,SessionOwner}=await import('../src/session-owner');
 const {attachSessionSteering,createNativeSession,getAcceptedSessionInput,updateSessionMetadata}=await import('../src/session-inputs');
 const {markRepairNoticesDelivered,pendingRepairNotices,recordRepairNotice}=await import('../src/repair-notices');
 const {PeerClient,SessionPeers}=await import('../src/session-peers');
@@ -180,7 +180,26 @@ try {
   const received=await receiver.accept(incoming);
   assert.equal(received.sessionId,`concierge:${browser.id}`);
   assert.equal(JSON.parse(getAcceptedSessionInput(received.operationId)!.payload_json).machineNeed.kind,'provider-renewal');
-  console.log('Repair notice fixture: rollback, exact retry, Pause, live steering, startup renewal retry and both renewal entrances passed.');
+
+  // Use action IDs that sort differently from insertion order in the scope index.
+  const insertInput=db.query(`INSERT INTO session_inputs
+    (id,session_id,scope,action_id,kind,origin,payload_json,turn_id,steering_id)
+    VALUES (?,?,?,?,'input','service','{}',?,?)`);
+  const noticeScope='service:repair-notice';
+  insertInput.run('fixture-first',repair.id,noticeScope,'z-first',null,null);
+  insertInput.run('fixture-unrelated',repair.id,'service:unrelated','a-unrelated',null,null);
+  insertInput.run('fixture-enqueued',repair.id,noticeScope,'b-enqueued',original!.turn_id,null);
+  insertInput.run('fixture-steered',repair.id,noticeScope,'c-steered',null,recovered.steering_id);
+  insertInput.run('fixture-linked',repair.id,noticeScope,'d-linked',null,null);
+  db.query('UPDATE turns SET accepted_input_id=? WHERE id=?').run('fixture-linked',original!.turn_id);
+  insertInput.run('fixture-second',repair.id,noticeScope,'a-second',null,null);
+
+  const plan=db.query('EXPLAIN QUERY PLAN '+repairNoticeRetrySql).all() as {detail:string}[];
+  assert.ok(plan.some(({detail})=>/^SEARCH session_inputs USING INDEX .* \(scope=\?\)$/.test(detail)),
+    `Retry must seek by repair notice scope: ${JSON.stringify(plan)}`);
+  const selected=db.query(repairNoticeRetrySql).all() as {id:string}[];
+  assert.deepEqual(selected.map(({id})=>id),['fixture-first','fixture-second']);
+  console.log('Repair notice fixture: scope lookup, retry order, rollback, exact retry, Pause, live steering, startup renewal retry and both renewal entrances passed.');
 } finally {
   rmSync(scratch,{recursive:true,force:true});
 }
