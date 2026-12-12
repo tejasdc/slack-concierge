@@ -3,6 +3,7 @@ import {existsSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {join} from 'node:path';
 import {db} from './state';
+import {log,errorFields} from './log';
 import {getAcceptedSessionInput,handedToARun,nativeRunId,recordSessionEvent} from './session-inputs';
 import type {OwnerAdmission} from './session-owner';
 
@@ -137,9 +138,16 @@ export function returnActionRefusalDurably(admit:Admit,action:RefusedAction):str
   const inputId=actionRefusalInputId(action);
   try {return returnActionRefusal(admit,action);}
   catch(error) {
-    db.query(`INSERT INTO action_refusal_returns_pending(input_id,action_json,error,created_at_ms) VALUES(?,?,?,?)
-      ON CONFLICT(input_id) DO UPDATE SET attempts=attempts+1,error=excluded.error`)
-      .run(inputId,JSON.stringify(action),error instanceof Error?error.message.slice(0,500):String(error).slice(0,500),Date.now());
+    // Never let feedback custody fail the caller: a throw here would leave the refused command
+    // unsettled and redelivered, replaying the action this module promises never to replay.
+    try {
+      db.query(`INSERT INTO action_refusal_returns_pending(input_id,action_json,error,created_at_ms) VALUES(?,?,?,?)
+        ON CONFLICT(input_id) DO UPDATE SET attempts=attempts+1,error=excluded.error`)
+        .run(inputId,JSON.stringify(action),error instanceof Error?error.message.slice(0,500):String(error).slice(0,500),Date.now());
+    } catch(custody) {
+      log('error','action_refusal_return_lost',{input_id:inputId,session_id:action.sessionId,action_id:action.actionId.slice(0,200),...errorFields(custody)});
+      return null;
+    }
     return inputId;
   }
 }
