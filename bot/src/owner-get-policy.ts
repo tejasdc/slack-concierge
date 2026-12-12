@@ -46,6 +46,7 @@ export const OWNER_GET_EXCEPTIONS:readonly Route[]=[
  {path:'/files',purpose:'one explicitly named workspace file; size still capped',maxResponseBytes:32*MiB,kind:'control'},
  {path:'/saved-work/settings',purpose:'one saved-work settings record',maxResponseBytes:MiB,kind:'control'},
  {path:'/attachments/:id',purpose:'one retained attachment; size still capped',maxResponseBytes:64*MiB,kind:'control'},
+ {path:'/attachments/:id/content',purpose:'one retained attachment\'s bytes, validated by its sha256; size still capped',maxResponseBytes:64*MiB,kind:'control'},
  {path:'/attachments/:id/transcription',purpose:'one attachment transcription status',maxResponseBytes:MiB,kind:'control'},
  {path:'/operations/:id',purpose:'one exact operation receipt',maxResponseBytes:2*MiB,kind:'control'},
  {path:'/operations/:id/human-conversation',purpose:'his own messages around one exact message of his, from the retained ledger; paged',maxResponseBytes:4*MiB,kind:'control'},
