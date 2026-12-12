@@ -121,6 +121,9 @@ wording and Tejas's quoted reasons as dated evidence, not current operating auth
 - Empty, unacknowledged service report-backs use a separate exact-input recovery with durable
   deduplication and immutable result history; see [router actions](docs/runbooks/ROUTER-ACTIONS.md#exact-codex-report-back-recovery)
   and [the incident evidence](docs/runbooks/CODEX-EMPTY-REPORT-BACK-RECOVERY-EVIDENCE.md).
+- An accepted agent action refused after its command returned goes back once to that exact
+  agent and holds its Stop until resolved, without resending; uncertain outcomes are not
+  refusals. See [refused agent actions](docs/architecture/ACTION-REFUSAL-RETURNS.md).
 - Final replies expire only questions linked to that dispatch; repair an older
   sibling expiry through the exact-event restoration described in the
   [native Inbox contract](docs/contracts/native-inbox.md).

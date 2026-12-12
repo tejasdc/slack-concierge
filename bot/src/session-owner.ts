@@ -491,7 +491,7 @@ function boundedLimit(value:string|null,max:number) {
  * notice needs that guarantee — a notice that spends a turn on an idle session is the very
  * cost it exists to warn about.
  */
-export type OwnerAdmission = {sessionId:number;inputId:string;origin:'agent'|'service';sourceInputId:string;sourceRunId:string;requestId:string;text:string;journalProcessing?:{version:1;rootId:string};attachments?:string[];delivery?:'queue'|'steer';alreadyPostedInThread?:boolean;threadReplyNotRequired?:boolean};
+export type OwnerAdmission = {sessionId:number;inputId:string;origin:'agent'|'service';sourceInputId:string;sourceRunId:string;requestId:string;text:string;journalProcessing?:{version:1;rootId:string};actionRefusal?:{version:1;kind:string;actionId:string;target:string;refusedBy:string;reason:string};attachments?:string[];delivery?:'queue'|'steer';alreadyPostedInThread?:boolean;threadReplyNotRequired?:boolean};
 type PreparedConsultation = {address:string;parent:SessionRow;source:any;packet:Array<{role:string;eventId:string;locator:string;textHash:string;text:string}>};
 type SearchMeaning=()=>Promise<MeaningSearch|null>;
 type SearchRoutingSource={beforeTs:string;excludeChannel:string;excludeRootTs:string};
@@ -3610,7 +3610,7 @@ export class SessionOwner {
     // A returned answer can carry the files it answered with. They are retained custody the
     // owner verifies here; the execution host writes them beside the turn like any attachment.
     const attachments=input.attachments?.length?this.attachments(input.attachments).map(file=>file.id):[];
-    const saved=db.transaction(()=>retainSessionInput({id:input.inputId,sessionId:input.sessionId,scope:`session:${input.sourceInputId}`,actionId:input.inputId,kind:'input',origin:input.origin,payload:{text:input.text,...(input.journalProcessing?{journalProcessing:input.journalProcessing}:{}),...(attachments.length?{attachments}:{}),...(input.delivery?{delivery:input.delivery}:{}),...(input.alreadyPostedInThread?{alreadyPostedInThread:true}:{}),...(input.threadReplyNotRequired?{threadReplyNotRequired:true}:{})},sourceInputId:input.sourceInputId,sourceRunId:input.sourceRunId,requestId:input.requestId}))();
+    const saved=db.transaction(()=>retainSessionInput({id:input.inputId,sessionId:input.sessionId,scope:`session:${input.sourceInputId}`,actionId:input.inputId,kind:'input',origin:input.origin,payload:{text:input.text,...(input.journalProcessing?{journalProcessing:input.journalProcessing}:{}),...(input.actionRefusal?{actionRefusal:input.actionRefusal}:{}),...(attachments.length?{attachments}:{}),...(input.delivery?{delivery:input.delivery}:{}),...(input.alreadyPostedInThread?{alreadyPostedInThread:true}:{}),...(input.threadReplyNotRequired?{threadReplyNotRequired:true}:{})},sourceInputId:input.sourceInputId,sourceRunId:input.sourceRunId,requestId:input.requestId}))();
     return this.dispatch(saved.input);
   }
 

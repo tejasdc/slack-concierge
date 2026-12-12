@@ -519,6 +519,9 @@ export function initializeSessionOwnerSchema(db: Database, schemaVersionAtOpen: 
           created_at_ms INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS session_peer_replies_pending ON session_peer_replies(status) WHERE status='pending';
+        CREATE INDEX IF NOT EXISTS session_peer_replies_unreturned ON session_peer_replies(status) WHERE status='refused_unreturned';
+        -- A definitive refusal whose return could not be admitted yet; retried until it is (action-refusal-returns.ts).
+        CREATE TABLE IF NOT EXISTS action_refusal_returns_pending (input_id TEXT PRIMARY KEY, action_json TEXT NOT NULL, error TEXT, attempts INTEGER NOT NULL DEFAULT 1, created_at_ms INTEGER NOT NULL);
         -- The last catalogue a peer answered with, so its sessions stay addressable while it is offline.
         CREATE TABLE IF NOT EXISTS session_peer_catalogue (
           peer TEXT NOT NULL,

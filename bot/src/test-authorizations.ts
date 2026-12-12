@@ -39,3 +39,4 @@ export const API_CREDITS_ROUTE_TEST_AUTHORIZATION='api-credits-route-e10abd14';
 export const BANKED_THREAD_TEST_AUTHORIZATION='banked-thread-770ad3fa';
 // Worker request e1b56502: the Dec 2 Claude sign-in outage is replayed in a disposable ledger.
 export const SIGNIN_HOLD_TEST_AUTHORIZATION='signin-hold-e1b56502';
+export const ACTION_REFUSAL_RETURN_TEST_AUTHORIZATION='action-refusal-return-2026-12-12';

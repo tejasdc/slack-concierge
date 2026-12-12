@@ -5,6 +5,7 @@ import {isWebChat} from './web-chat';
 import {HELD_RESOLUTION_SCOPE,heldMessageBinding,heldResolutionIsCurrent,heldResolutionProgress} from './held-message-resolution';
 import {adoptContentSource,assertCommunicationContent,assertInputContent,contentReaderHeaders,outsideContentReader,withContentSource} from './lab-content-disclosure';
 import {pendingJournalProcessing} from "./journal-processing";
+import {pendingActionRefusals,resolveActionRefusal} from "./action-refusal-returns";
 import { readFileSync } from 'node:fs';
 import {progressRunnerCodexRuntimeMaintenance} from './runner-provider-account-owner';
 import {providerRunnerTarget} from './provider-runner-target';
@@ -1052,6 +1053,14 @@ export class SessionCommunicationCoordinator {
             throw new Error('This turn has no held fifth edit; continue normally or use sessions implement for fixed work.');
         return recordImplementationEditReason(actor.turn,actor.session,actor.inputId,input.reason,input.action_id);
     }
+    /** The agent's answer to a refused action Concierge returned to it (action-refusal-returns.ts). */
+    resolveRefusal(input:{source:CommunicationSource;action_id:string;refusal_input_id:string;resolution:string;text:string;challenge_request?:string}) {
+        const actor=this.fenced(this.actor(input.source));
+        action(input.action_id);
+        if(!actor.inputId||typeof input.refusal_input_id!=='string'||typeof input.text!=='string')throw new Error('Resolving a refused action needs this run, the refused-action input and your explanation.');
+        return resolveActionRefusal({sessionId:actor.session,actorInputId:actor.inputId,actorRunId:nativeRunId(actor.turn),actionId:input.action_id,
+            refusalInputId:input.refusal_input_id,resolution:input.resolution,text:input.text,...(typeof input.challenge_request==='string'?{challengeRequestId:input.challenge_request}:{})});
+    }
     async codexMaintenance(input:{source:CommunicationSource;action_id:string;required_commit:string;resume_operation?:string}) {
         if(this.stopped)throw new Error('Session communication is not accepting requests.');
         const authority=this.authority(this.fenced(this.actor(input.source))),actor=authority.actor;action(input.action_id);
@@ -1094,7 +1103,8 @@ export class SessionCommunicationCoordinator {
         if(!running.accepted_input_id)return {owed:[] as OwedRequest[],unfiled,waiting:false,source:null};
         const runId=nativeRunId(running.turn_id);
         const source={input_id:running.accepted_input_id,run_id:runId};
-        if(waitingOnLiveRequest(running.session_id))return {owed:[] as OwedRequest[],unfiled,waiting:true,source};
+        const refusals=pendingActionRefusals(running.session_id,{inputId:running.accepted_input_id,runId});
+        if(waitingOnLiveRequest(running.session_id))return {owed:[] as OwedRequest[],unfiled,waiting:true,source,actionRefusals:refusals};
         const owed:OwedRequest[]=[];
         for(const request of db.query(`SELECT * FROM session_communication_requests WHERE target_session_id=? AND outcome IS NULL AND stalled_at_ms IS NULL
             AND source_input_id IS NOT NULL AND target_input_id IS NOT NULL AND created_at_ms>=? ORDER BY rowid`).all(running.session_id,REMINDERS_SINCE_MS) as RequestRow[]) {
@@ -1118,7 +1128,7 @@ export class SessionCommunicationCoordinator {
         }
         const failed=db.query("SELECT 1 FROM session_inputs WHERE source_input_id=? AND source_run_id=? AND json_extract(payload_json,'$.kind')='turn-outcome' AND json_extract(payload_json,'$.outcome')='failed' AND receipt_json IS NOT NULL LIMIT 1").get(running.accepted_input_id,runId);
         const journalProcessing=failed?null:pendingJournalProcessing(running.accepted_input_id,runId);
-        return {owed,unfiled,waiting:false,source,journalProcessing,keepWorking:this.keepWorkingReminder(running)};
+        return {owed,unfiled,waiting:false,source,journalProcessing,actionRefusals:refusals,keepWorking:this.keepWorkingReminder(running)};
     }
     /** The calling run's keep-working reminder: set only when the mode is on and nothing but this run is holding the session awake. */
     private keepWorkingReminder(running:OwedRunning):{reason:string}|null {
@@ -3349,7 +3359,7 @@ export class SessionCommunicationCoordinator {
     private answeredBefore(requestId:string):boolean {
         return !!db.query(`SELECT 1 FROM session_communication_events WHERE request_id=?
               AND (kind='final' OR kind='progress' AND json_extract(payload_json,'$.answersQuestion')=1)
-            UNION ALL SELECT 1 FROM session_peer_replies WHERE request_id=?
+            UNION ALL SELECT 1 FROM session_peer_replies WHERE request_id=? AND status NOT IN ('refused','refused_unreturned')
               AND (kind='final' OR kind='progress' AND json_extract(payload_json,'$.answersQuestion')=1)`).get(requestId,requestId);
     }
     private readonly renewalDesktopReads=new Map<string,Promise<{desktop:unknown;observedAt:string}>>();
@@ -3358,7 +3368,7 @@ export class SessionCommunicationCoordinator {
         const request=db.query(`SELECT target_session_id,target_input_id,action_id AS local_action,outcome IS NULL AS open
             FROM session_external_requests WHERE request_id=? AND agent_name='signin-renewal' AND requested_effect='work'
             UNION ALL SELECT target_session_id,target_input_id,NULL,closed_at_ms IS NULL
-              AND NOT EXISTS (SELECT 1 FROM session_peer_replies WHERE request_id=d.request_id AND kind='final')
+              AND NOT EXISTS (SELECT 1 FROM session_peer_replies WHERE request_id=d.request_id AND kind='final' AND status NOT IN ('refused','refused_unreturned'))
             FROM session_peer_deliveries d WHERE request_id=? AND requested_effect='work'
               AND json_extract(origin_provenance_json,'$.machineNeed.kind')='provider-renewal'`)
             .get(requestId,requestId) as {target_session_id:number;target_input_id:string;local_action:string|null;open:number}|null;

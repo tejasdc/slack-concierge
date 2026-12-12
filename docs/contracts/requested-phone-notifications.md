@@ -74,7 +74,10 @@ message to the sending agent. Retries reuse one receipt per local post or questi
 occurrence, failure category and transport. For a peer, mirrored posts of the same
 reply share its receipt. Both owners derive the receipt identity from retained
 evidence. Feedback creates neither a new push nor permission to replay an
-uncertain delivery.
+uncertain delivery. A definitive failure (`dispatch-refused`, `no-device`,
+`transport-failed`, `stale`) joins the common
+[refused-action obligation](../architecture/ACTION-REFUSAL-RETURNS.md): the sender's
+Stop is held until it resolves it. `delivery-uncertain` and `delivery-error` stay plain feedback.
 
 The owner resolves dispatches by the exact source or an explicit source-to-work
 link. Several marked messages joined to the same pending Inbox obligation

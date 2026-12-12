@@ -10,6 +10,7 @@ import {createSessionPeerServices} from './session-peer-services';
 import { withRetry } from './retry';
 import { RETRY_POLICIES } from './retry-policies';
 import { SessionCommunicationCoordinator } from './session-communication';
+import {commandAgentSource,retryPendingActionRefusals,returnCommandRefusal} from './action-refusal-returns';
 import { db, getTurnDependencies, recoverRoutedInputClaim, failUnacknowledgedClaudeParkedTurns } from "./state";
 import { prepareSavedWorkForClaims } from "./saved-work";
 import { createBankedUpkeep } from "./banked-upkeep";
@@ -4044,7 +4045,7 @@ async function reconcilePriorInstanceTurns() {
 // watch cannot start competing reads of the same accounts. Each reading is followed by the
 // forecast check, which is what turns a number on a screen into a warning before the wall.
 function startServingProviderUsageWatch() {
-  startProviderUsageWatch({ stopped: () => draining, urgent: bankedUpkeep.hasActiveUnattendedBanked, onReading: () => { sessionExecutionHost.checkContradictedClaudeHold(); bankedUpkeep.onReading(); void keepThreadsCurrent((admission) => sessionExecutionHost.owner.admit(admission), (requestId, replacedBy) => sessionCommunication?.withdrawSupersededAttempt(requestId, replacedBy) ?? false).catch(error => log('error','inbox_recovery_pass_failed',errorFields(error))); reconcileCoveredTasteRequest(); recoverOctoberBudgetPauses(); recoverExhaustedClaudeWork(); moveStandingRolesOffSpentProviders(); moveHeldWork(); wakeDeferredQuestions(Date.now(), (admission) => sessionExecutionHost.owner.admit(admission)); void closeQuestionsAnsweredByTodos((admission) => sessionExecutionHost.owner.admit(admission)).catch(() => {}); sessionExecutionHost.owner.settleProposalsSoon(); publishUsageForecastNotices(recordOwnerEvent); publishExpiringResetNotices(recordOwnerEvent); refreshUsageBreakdownIfStale(); briefRunningSessions(admission => sessionExecutionHost.owner.admit(admission)); } });
+  startProviderUsageWatch({ stopped: () => draining, urgent: bankedUpkeep.hasActiveUnattendedBanked, onReading: () => { sessionExecutionHost.checkContradictedClaudeHold(); bankedUpkeep.onReading(); void keepThreadsCurrent((admission) => sessionExecutionHost.owner.admit(admission), (requestId, replacedBy) => sessionCommunication?.withdrawSupersededAttempt(requestId, replacedBy) ?? false).catch(error => log('error','inbox_recovery_pass_failed',errorFields(error))); reconcileCoveredTasteRequest(); recoverOctoberBudgetPauses(); recoverExhaustedClaudeWork(); moveStandingRolesOffSpentProviders(); moveHeldWork(); wakeDeferredQuestions(Date.now(), (admission) => sessionExecutionHost.owner.admit(admission)); void closeQuestionsAnsweredByTodos((admission) => sessionExecutionHost.owner.admit(admission)).catch(() => {}); sessionExecutionHost.owner.settleProposalsSoon(); publishUsageForecastNotices(recordOwnerEvent); publishExpiringResetNotices(recordOwnerEvent); refreshUsageBreakdownIfStale(); briefRunningSessions(admission => sessionExecutionHost.owner.admit(admission)); { const refusals = retryPendingActionRefusals(admission => sessionExecutionHost.owner.admit(admission)); if (refusals.returned.length || refusals.dropped.length) log(refusals.dropped.length ? 'warn' : 'info', 'action_refusal_returns_retried', { returned: refusals.returned, dropped: refusals.dropped }); } } });
 }
 const stopBackgroundJobWatch = startBackgroundJobWatch(admission => sessionExecutionHost.owner.admit(admission));
 const stopUpdateWaitWatch = startUpdateWaitWatch({admit: admission => sessionExecutionHost.owner.admit(admission), stateDir: process.env.CONCIERGE_STATE_DIR!});
@@ -4272,15 +4273,22 @@ sandboxSlackIdentity?.setFailureHandler((error) => {
         deliver: (command,prepared)=>callThinkeringCommand("/session/command-deliver-prepared",{
           version:1,method:command.method,path:command.path,prepared,
         },process.env.THINKERING_SESSION_CAPABILITY_SOCKET || "/run/thinkering/session-capabilities.sock"),
-        refused:command=>{
-          if(!command.path.endsWith('/notification-replies'))return;
-          // An agent testing the reply path through its own marked entrance is told by its own
-          // answer; filing the refusal into his thread made a test read as his reply failing
-          // (2026-10-19, two Watch-reply tests filed as things for him to read).
-          if(command.body.agentSource){
-            log("info","agent_notification_reply_refused",{action_id:command.actionId,session_id:command.sessionId});
+        refused:(command,result)=>{
+          // A marked agent's retained command refused after it was queued returns to that exact
+          // agent (action-refusal-returns.ts), never into his thread: filing it there made a test
+          // read as his reply failing (2026-10-19, two Watch-reply tests filed for him to read).
+          // Only a source thnkr.ing's server stamped names an agent; the return is kept in the
+          // ledger before this command settles, so a failed admission is retried, not lost.
+          if(commandAgentSource(command)){
+            const returned=returnCommandRefusal(admission=>sessionExecutionHost.owner.admit(admission),command,result);
+            log("info","agent_command_refused",{action_id:command.actionId,session_id:command.sessionId,owner_status:result.status,returned_input_id:returned});
             return;
           }
+          if(command.body.agentSource||command.body.__verifiedAgentSource){
+            log("warn","command_unverified_agent_marker_refused",{action_id:command.actionId,session_id:command.sessionId,owner_status:result.status});
+            return;
+          }
+          if(!command.path.endsWith('/notification-replies'))return;
           const path='/agents?'+new URLSearchParams({conversation:command.sessionId});
           publishProviderFreeNotice(db,{key:`notification-reply-refused:${command.actionId}`,kind:'notification_reply_refused',
             text:`Your notification reply was refused. [Open the conversation](https://thnkr.ing${path}) to retry with the words kept below.\n\n${String(command.body.text??'')}`,

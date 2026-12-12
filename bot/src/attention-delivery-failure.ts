@@ -2,6 +2,7 @@ import {createHash} from 'node:crypto';
 import {db} from './state';
 import {acceptedInputForTurn,getAcceptedSessionInput,nativeRunId} from './session-inputs';
 import {localSessionNumber} from './peer-identity';
+import {refusalResolveInstruction} from './action-refusal-returns';
 
 const reasons = {
   'dispatch-refused': 'The courier refused to start delivery.',
@@ -14,14 +15,21 @@ const reasons = {
 
 type Event = {session_id:number;turn_id:number|null;payload_json:string};
 type Source = {inputId:string;runId:string};
-type Feedback = {identity:string;effect:string;description:string};
+type Feedback = {identity:string;effect:string;description:string;reason:string};
 
 function agentInput(source:Source,sender:number|null,feedback:Feedback) {
   const input=getAcceptedSessionInput(source.inputId);
   if(!input?.turn_id||nativeRunId(input.turn_id)!==source.runId||(sender!==null&&sender!==input.session_id))return null;
-  return {sessionId:input.session_id,inputId:`attention-delivery-failure:${feedback.identity}`,sourceInputId:input.id,sourceRunId:source.runId,
-    text:`Your notification for ${feedback.effect} needs attention. ${feedback.description} This is feedback from thnkr.ing. Check the original notification's delivery receipt and fix or report the cause. Treat an uncertain send as possibly delivered.`};
+  const inputId=`attention-delivery-failure:${feedback.identity}`;
+  // A definitive refusal joins the common refused-action obligation; an uncertain send (it may
+  // have been delivered) stays plain feedback and is never treated as refused.
+  const refused=DEFINITIVE.has(feedback.reason);
+  return {sessionId:input.session_id,inputId,sourceInputId:input.id,sourceRunId:source.runId,
+    text:`Your notification for ${feedback.effect} needs attention. ${feedback.description} This is feedback from thnkr.ing. Check the original notification's delivery receipt and fix or report the cause. Treat an uncertain send as possibly delivered.${refused?`\n${refusalResolveInstruction(inputId)}`:''}`,
+    ...(refused?{actionRefusal:{version:1 as const,kind:'phone notification',actionId:feedback.effect,target:feedback.effect,
+      refusedBy:'thnkr.ing’s notification courier',reason:feedback.description}}:{})};
 }
+const DEFINITIVE=new Set(['dispatch-refused','no-device','transport-failed','stale']);
 
 function sourceFromRun(runId:unknown,sessionId:number|null) {
   if(typeof runId!=='string')return null;
@@ -63,7 +71,7 @@ export function attentionDeliveryFailure(body:unknown) {
   const identity=createHash('sha256').update(JSON.stringify([event.session_id,effect,reason,surface??null])).digest('hex');
   const explanation=reasons[reason as keyof typeof reasons];
   const device=surface==='apns'?' iPhone push.':surface==='webpush'?' Web push.':'';
-  const feedback={identity,effect,description:`${explanation}${device}${detail?` Delivery code: ${detail}.`:''}`};
+  const feedback={identity,effect,reason:String(reason),description:`${explanation}${device}${detail?` Delivery code: ${detail}.`:''}`};
   if(namedSender&&sender===null){
     const peer=namedSender.split(':')[0]!;
     const requestId=message.requestId;
@@ -109,5 +117,5 @@ export function peerAttentionDeliveryFailure(body:unknown) {
   const description=reasons[packet.reason as keyof typeof reasons]+(packet.surface==='apns'?' iPhone push.':packet.surface==='webpush'?' Web push.':'')
     +(packet.detail?` Delivery code: ${packet.detail}.`:'');
   const identity=createHash('sha256').update(JSON.stringify([packet.requestId,packet.replyEventId,packet.reason,packet.surface??null])).digest('hex');
-  return agentInput({inputId:packet.source.inputId,runId:packet.source.runId},sender,{identity,effect:`post:forward:${packet.replyEventId}`,description});
+  return agentInput({inputId:packet.source.inputId,runId:packet.source.runId},sender,{identity,effect:`post:forward:${packet.replyEventId}`,description,reason:String(packet.reason)});
 }

@@ -552,6 +552,12 @@ try{
  assert.equal(deliveryReceipt.operation.sessionId,target.session.id,'The answer author receives the failure, not the Inbox router');
  assert.equal(deliveryReceipt.operation.origin,'service');
  assert.match(getAcceptedSessionInput(deliveryReceipt.operation.operationId)!.payload_json,/BadDeviceToken/);
+ // A definitive courier refusal joins the common refused-action obligation (action-refusal-returns.ts).
+ const definitive=JSON.parse(getAcceptedSessionInput(deliveryReceipt.operation.operationId)!.payload_json);
+ assert.equal(definitive.actionRefusal?.kind,'phone notification');
+ assert.match(definitive.text,/refusal-resolve/);
+ const uncertainReceipt=await (await receiveFailure({...feedback,reason:'delivery-uncertain',detail:undefined}))!.json() as typeof deliveryReceipt;
+ assert.equal(JSON.parse(getAcceptedSessionInput(uncertainReceipt.operation.operationId)!.payload_json).actionRefusal,undefined,'A send that may have arrived is not a refusal');
  const retry=await (await receiveFailure(feedback))!.json() as typeof deliveryReceipt;
  assert.equal(retry.operation.operationId,deliveryReceipt.operation.operationId);
  assert.equal(rings().length,results.length,'Failure feedback and retries emit no push');
