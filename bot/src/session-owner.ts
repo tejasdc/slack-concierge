@@ -39,7 +39,7 @@ import {boundSearchResponse,queryConcepts} from './search-response-boundary';
 import {isTransientDatabaseError} from './database-retry';
 import {SessionCapabilityError} from './session-capability-client';
 import {validateJournalReview,existingJournalRequestEvidence,type JournalReview} from './journal-processing';
-import {awaitingOutside,observeStorageOperation,storageObservationFailures,withStorageReadBudget,StorageReadBudgetError,type StorageWork} from './storage-observation';
+import {awaitingOutside,observeStorageOperation,outsideStorageReadBudget,storageObservationFailures,withStorageReadBudget,StorageReadBudgetError,type StorageWork} from './storage-observation';
 import {startStorageIntervals,takeStorageInterval} from './storage-interval';
 import {ownerGetPolicy} from './owner-get-policy';
 import {reportSourceChain,reportWindow} from './agent-report-reads';
@@ -5736,7 +5736,7 @@ ${input.text}`;
         return this.stream(request,url);
       }
       if(request.method==='GET'&&parts[0]==='presentation'&&['topics','questions'].includes(parts[1]??''))
-        closeQuestionsAnsweredByTodosSoon(admission=>this.admit(admission),'inbox');
+        outsideStorageReadBudget(()=>closeQuestionsAnsweredByTodosSoon(admission=>this.admit(admission),'inbox'));
       if(request.method==='POST'&&this.communication&&((parts[0]==='inbox'&&parts[1]==='posts')||(parts[0]==='peers'&&parts[1]==='inbox-post-source'))&&parts.length===2){
         // The private service socket and authenticated peer listener may carry Lab publication.
         // A run/runner token cannot choose another actor by supplying source IDs.
@@ -5796,7 +5796,8 @@ ${input.text}`;
       else if(request.method==='GET'&&parts[0]==='presentation'&&parts[1]==='sessions'&&parts[2]==='window'&&parts.length===3){
         const space=sessionSpaceParam(url.searchParams.get('space'));
         if(!space)throw new SessionOwnerError('space is required: lab or everyday.');
-        closeQuestionsAnsweredByTodosSoon(admission=>this.admit(admission));
+        // Upkeep the window read starts and does not wait for; it is not the read's work.
+        outsideStorageReadBudget(()=>closeQuestionsAnsweredByTodosSoon(admission=>this.admit(admission)));
         const attention=url.searchParams.get('needsAttention');
         if(attention!==null&&attention!=='true'&&attention!=='false')throw new SessionOwnerError('needsAttention is true or false.');
         const workflowId=url.searchParams.get('workflowId');
@@ -5978,13 +5979,13 @@ ${input.text}`;
       }
       else if(request.method==='GET'&&parts[0]==='sessions'&&parts[2]==='view'&&parts.length===3){
         const session=this.session(parts[1]!);
-        closeQuestionsAnsweredByTodosSoon(admission=>this.admit(admission),sessionMetadata(session).inbox?'inbox':session.id);
+        outsideStorageReadBudget(()=>closeQuestionsAnsweredByTodosSoon(admission=>this.admit(admission),sessionMetadata(session).inbox?'inbox':session.id));
         result={session:this.view(this.session(parts[1]!))};
       }
       else if(request.method==='GET'&&parts[0]==='presentation'&&parts[1]==='sessions'&&parts[3]==='attention'&&parts.length===4){
         const session=this.session(parts[2]!);
         if(!sessionMetadata(session).inbox)throw new SessionOwnerError('Paged attention belongs to the Inbox.');
-        closeQuestionsAnsweredByTodosSoon(admission=>this.admit(admission),'inbox');
+        outsideStorageReadBudget(()=>closeQuestionsAnsweredByTodosSoon(admission=>this.admit(admission),'inbox'));
         result=preparedInboxAttention(session.id,url.searchParams.get('cursor'),boundedLimit(url.searchParams.get('limit'),20)??20);
       }
       else if(request.method==='GET'&&parts[0]==='sessions'&&parts.length===2)

@@ -42,6 +42,10 @@ export function withStorageReadBudget<T>(budget:StorageReadBudget,read:()=>T):T 
   return scopes.getStore()&&!scopes.getStore()!.closed?readBudgets.run(budget,read):
     observeStorageOperation('bounded-read',()=>readBudgets.run(budget,read),()=>{});
 }
+/** Background work a read starts and does not wait for (a fire-and-forget upkeep) is not the read:
+ *  without this it would inherit the read's budget through async context and be refused, and the
+ *  release reach check would count its statements as the page's own. */
+export function outsideStorageReadBudget<T>(work:()=>T):T {return readBudgets.exit(work);}
 function admitRead(sql:string,method:string,work:StorageWork){
   const budget=readBudgets.getStore();if(!budget)return;
   // WITH can prefix UPDATE/DELETE ... RETURNING as well as SELECT. Prepared readers

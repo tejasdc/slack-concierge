@@ -1,5 +1,6 @@
 import {heldMessageBinding,heldResolutionIsCurrent} from './held-message-resolution';
 import {acceptedInputAuthor,sessionAuthor,withCurrentAuthors} from './session-message-author';
+import {outsideStorageReadBudget} from './storage-observation';
 import {questionDisplay} from './topic-display-rules';
 import {topicReplyTargets,type ReplyTargets} from './reply-target-rules';
 import {isImplementationWorker,workerOwner} from './implementation-workers';
@@ -3405,7 +3406,8 @@ export function closeQuestionsAnsweredByTodosSoon(admit:Parameters<typeof closeQ
   scope:'all'|'inbox'|number='all'):void {
   const key=String(scope);
   if(todoChecksInFlight.has(key))return;
-  const check=closeQuestionsAnsweredByTodos(admit,scope).catch(error=>{
+  // The sessions window read starts this and answers without it; it must not run on the read's budget.
+  const check=outsideStorageReadBudget(()=>closeQuestionsAnsweredByTodos(admit,scope)).catch(error=>{
     log('warn','question_todo_check_failed',{scope:key,reason:error instanceof Error?error.message.slice(0,80):'failed'});return 0;})
     .finally(()=>todoChecksInFlight.delete(key));
   todoChecksInFlight.set(key,check);
