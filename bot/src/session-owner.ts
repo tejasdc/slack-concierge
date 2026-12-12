@@ -5056,6 +5056,23 @@ ${input.text}`;
     const {id:_,...attachment}=this.attachments([id])[0]!;
     return attachment;
   }
+  /**
+   * The attachment's bytes as themselves. A custody ID's bytes never change after upload (only an
+   * audio file's transcript is filled in later, and that is not part of this answer), so the
+   * sha256 is a permanent validator: a caller that already holds these bytes gets 304 without the
+   * blob being read, and the JSON form's base64 copy and parse (300-500 ms to first byte for
+   * 10-13 MB files under load, 2026-12-11) are skipped.
+   */
+  attachmentContent(id:string,request:Request):Response {
+    const head=db.query('SELECT content_type,sha256 FROM session_attachments WHERE id=?').get(id) as {content_type:string;sha256:string}|null;
+    if(!head)throw new SessionOwnerError('Unknown attachment custody ID.',404);
+    const headers:Record<string,string>={'content-type':head.content_type,etag:`"${head.sha256}"`,
+      'cache-control':'private, max-age=31536000, immutable','x-content-type-options':'nosniff'};
+    if(request.headers.get('if-none-match')===headers.etag)return new Response(null,{status:304,headers});
+    const {bytes}=db.query('SELECT bytes FROM session_attachments WHERE id=?').get(id) as {bytes:Uint8Array};
+    if(createHash('sha256').update(bytes).digest('hex')!==head.sha256)throw new SessionOwnerError('Retained attachment bytes failed verification.',409);
+    return new Response(bytes,{headers:{...headers,'content-length':String(bytes.byteLength)}});
+  }
   // A retried request for audio already being transcribed joins that job instead of queuing a
   // second one behind it.
   private readonly transcribing=new Map<string,Promise<{text:string}>>();
@@ -6000,6 +6017,7 @@ ${input.text}`;
         result={events:page.events,nextCursor:page.nextCursor??url.searchParams.get('after')??null,hasMore:page.hasMore};
       }
       else if(request.method==='GET'&&parts[0]==='runs'&&parts.length===2)result={run:this.run(parts[1]!)};
+      else if(request.method==='GET'&&parts[0]==='attachments'&&parts.length===3&&parts[2]==='content')return this.attachmentContent(parts[1]!,request);
       else if(request.method==='GET'&&parts[0]==='attachments'&&parts.length===2)result=this.attachment(parts[1]!);
       else if(request.method==='POST'&&parts[0]==='sessions'&&parts.length===1) {
         if(body?.reconstruction!==undefined&&['x-concierge-agent-principal','x-concierge-verified-peer','x-concierge-agent-source','x-concierge-agent-test-create']

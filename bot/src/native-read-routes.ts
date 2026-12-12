@@ -20,7 +20,7 @@ const provider=new Set(['/sessions/:id/history','/sessions/:id/history/messages/
   '/sessions/:id/details/:id','/sessions/:id/artifacts/:id']);
 const filesystem=new Set(['/files','/projects/:id/instructions','/projects/:id/todos','/projects/:id/files',
   '/agent-test/sessions/:id/attachments/:id',
-  '/attachments/:id','/attachments/:id/transcription','/inbox/:id']);
+  '/attachments/:id','/attachments/:id/content','/attachments/:id/transcription','/inbox/:id']);
 const account=new Set(['/auth/providers']);
 
 function normalize(path:string):string {
