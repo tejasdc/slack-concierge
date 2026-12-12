@@ -63,10 +63,18 @@ message to the calling command before anything is retained.
 machine that it rejects (settles failed and returns through the failed-request return, even with a
 named thread); a link queued to open on the Mac (the link-open return).
 
-**Remaining:** refusals decided inside thnkr.ing after it accepted a call, other than the courier and
-the command queue, have no feedback route into Concierge; a new one should call
-`returnActionRefusal` from its Concierge-side receipt. Generic shell and external tools an agent runs
-itself (git, provider command lines, websites) are outside Concierge and answer the agent directly.
+**Message sends:** The send owner calls `POST /sessions/v1/message-send-refusals` on the root-only
+local socket with `messageId`, `actionId`, `inputId`, `runId`, `sourceSession` and a reason `code`. Only a
+confirmed refusal of an accepted send or a matched native Messages failure is eligible.
+The cloud owner routes to the source session's ledger. The peer validates the same session,
+input and run against its own ledger on the token-authenticated service lane. A result containing
+`receipt: null` means that ledger answered but found no match. An unavailable or older peer
+leaves the handoff pending. The app retries only
+this feedback, never the original send.
+
+New asynchronous owners can call `returnActionRefusal` from their Concierge-side receipt.
+Generic shell and external tools an agent runs itself (git, provider command lines, websites)
+are outside Concierge and answer the agent directly.
 
 Acceptance: `bot/scripts/action-refusal-return-fixture.ts` (in the release build) and the courier
 case in `bot/scripts/inbox-requested-notification-fixture.ts`. Failure record:
