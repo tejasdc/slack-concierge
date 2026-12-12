@@ -199,6 +199,7 @@ try{
    all_done:true,not_checked:'This only explains the retained report.'});await communication.idle();
  assert.equal(rings().length,informationRings+3,'A completed work final with unchecked evidence rings');
  assert.match(communication.inspect(unchecked.request_id).result.closingLine,/^Completed · Not checked live:/);
+
  const failed=await finalCheck('Failed answer','Notify me when the answer is ready.','work');
  communication.reply({...failed,action_id:'progress-before-failure',final:false,text:'I am still looking.'});await communication.idle();
  const afterFailureProgress=rings().length;
@@ -536,6 +537,39 @@ try{
      'SELECT consumed_by_message_id FROM inbox_thread_notifications WHERE input_id=?').get(ring.notificationInputId).consumed_by_message_id}:{})});
  const failureEvents=db.query("SELECT event_id,kind FROM session_communication_events WHERE request_id=? AND kind IN ('progress','final') ORDER BY rowid")
    .all(failed.request_id);
+ const uncheckedPost=`post:forward:${communication.inspect(unchecked.request_id).result.event_id}`;
+ const deliveryEvent=results.find(ring=>ring.postId===uncheckedPost)!.eventId;
+ const receiveFailure=async (body:object,principal?:string)=>owner.handle(new Request('http://fixture/sessions/v1/attention-delivery-failures',{
+   method:'POST',headers:{'content-type':'application/json',...(principal?{'x-concierge-agent-principal':principal}:{})},
+   body:JSON.stringify(body),
+ }));
+ const feedback={eventId:deliveryEvent,reason:'transport-failed',surface:'apns',detail:'BadDeviceToken'};
+ assert.equal((await receiveFailure(feedback,'test-agent'))?.status,403);
+ const received=await receiveFailure(feedback);
+ assert.equal(received?.status,202);
+ const deliveryReceipt=await received!.json() as {accepted:boolean;operation:{operationId:string;sessionId:string;origin:string}};
+ assert.equal(deliveryReceipt.accepted,true);
+ assert.equal(deliveryReceipt.operation.sessionId,target.session.id,'The answer author receives the failure, not the Inbox router');
+ assert.equal(deliveryReceipt.operation.origin,'service');
+ assert.match(getAcceptedSessionInput(deliveryReceipt.operation.operationId)!.payload_json,/BadDeviceToken/);
+ const retry=await (await receiveFailure(feedback))!.json() as typeof deliveryReceipt;
+ assert.equal(retry.operation.operationId,deliveryReceipt.operation.operationId);
+ assert.equal(rings().length,results.length,'Failure feedback and retries emit no push');
+ const refused=await (await receiveFailure({...feedback,eventId:'unrelated'}))!.json() as {accepted:boolean};
+ assert.equal(refused.accepted,false);
+ const {attentionDeliveryFailure,peerAttentionDeliveryFailure}=await import('../src/attention-delivery-failure');
+ const peerRing=results.find(ring=>ring.postId==='post:forward:fixture-peer-prompt')!;
+ const peerFeedback=attentionDeliveryFailure({...feedback,eventId:peerRing.eventId});
+ assert.equal(peerFeedback?.peer,'mac','A peer author retains its machine identity');
+ assert.equal(peerFeedback?.requestId,peerId);
+ const inboundId=randomUUID();
+ db.query(`INSERT INTO session_peer_deliveries(request_id,peer,origin_session_id,origin_input_id,origin_run_id,target_session_id,target_input_id,created_at_ms)
+   VALUES (?,'cloud',?,?,?,?,?,?)`).run(inboundId,inbox.session.id,router.actor.inputId,router.actor.runId,worker.actor.sessionId,worker.actor.inputId,Date.now());
+ db.query(`INSERT INTO session_peer_replies(event_id,request_id,kind,payload_json,created_at_ms) VALUES (?,?,'final',?,?)`)
+   .run(randomUUID(),inboundId,JSON.stringify({responding_session_id:target.session.id,source:worker.source}),Date.now());
+ const packet={...peerFeedback,requestId:inboundId,source:{inputId:worker.actor.inputId,runId:worker.actor.runId}};
+ assert.equal(peerAttentionDeliveryFailure(packet)?.sessionId,worker.actor.sessionId);
+ assert.equal(peerAttentionDeliveryFailure({...packet,source:{...packet.source,runId:router.actor.runId}}),null,'A different source cannot wake the peer agent');
  console.log(JSON.stringify({fixture:'inbox-requested-notification',explicitHumanRequest:true,progressQuiet:true,promptAnswerQuiet:true,explicitPartialRefused:true,bodylessFinal:true,quietHonorsArm:true,informationalFinal:true,terminalFailure:true,
    evidence:{explicitInformational:receipt(results[informationRings]),armedInformational:receipt(results[informationRings+1]),
      explicitUncheckedWork:receipt(results[informationRings+2]),armedQuietWork:receipt(results[2]),armedQuietRouter:receipt(results[5]),
