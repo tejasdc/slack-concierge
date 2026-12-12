@@ -3,6 +3,7 @@ import {isWebChat,WEB_CHAT_SQL,geminiChatId,GEMINI_WEB_MODEL,GEMINI_WEB_ACCOUNT_
 import {isLiveCommandTurn} from './claude-terminal-process';
 import {keepWorkingView} from './keep-working';
 import {readHeldMessageSnapshot} from './held-message-resolution-capability';
+import {attentionDeliveryFailure,peerAttentionDeliveryFailure} from './attention-delivery-failure';
 import {INBOX_LINEAGE_SQL} from './inbox-lineage-sql';
 import {HELD_RESOLUTION_SCOPE,parseHeldMessageResolution,heldMessageBinding,heldResolutionIsCurrent,heldResolutionProgress,type HeldMessageBinding} from './held-message-resolution';
 import {withContentReader,trustedContentReader,verifiedContentSource,contentReader,contentReaderHeaders,assertInputContent,inputContentVisible,inputIdContentVisible,assertMessageContent,messageContentVisible,evidenceContentVisible,assertOpaqueSession,opaqueSessionProtected,LabDisclosureError} from './lab-content-disclosure';
@@ -3612,6 +3613,13 @@ export class SessionOwner {
     const saved=db.transaction(()=>retainSessionInput({id:input.inputId,sessionId:input.sessionId,scope:`session:${input.sourceInputId}`,actionId:input.inputId,kind:'input',origin:input.origin,payload:{text:input.text,...(input.journalProcessing?{journalProcessing:input.journalProcessing}:{}),...(attachments.length?{attachments}:{}),...(input.delivery?{delivery:input.delivery}:{}),...(input.alreadyPostedInThread?{alreadyPostedInThread:true}:{}),...(input.threadReplyNotRequired?{threadReplyNotRequired:true}:{})},sourceInputId:input.sourceInputId,sourceRunId:input.sourceRunId,requestId:input.requestId}))();
     return this.dispatch(saved.input);
   }
+
+  private admitAttentionDeliveryFailure(failure:ReturnType<typeof peerAttentionDeliveryFailure>) {
+    if(!failure)return {accepted:false,reason:'no-exact-agent-source'};
+    const prior=getAcceptedSessionInput(failure.inputId);
+    const accepted=prior?this.dispatch(prior):this.admit({...failure,origin:'service',threadReplyNotRequired:true,requestId:failure.inputId});
+    return {accepted:true,operation:this.receipt(accepted)};
+  }
   /** The trusted thnkr.ing server wakes the existing keeper as a service, never as Tejas. */
   failJournalProcessing(source:{inputId:string;runId:string},reason:string) {
     const actor=agentTestSource(source)!;
@@ -5998,6 +6006,22 @@ ${input.text}`;
       else if(request.method==='POST'&&parts[0]==='canvas-observations'&&parts.length===1) result=this.createCanvasObservation(body);
       else if(request.method==='POST'&&parts[0]==='sessions'&&parts.length===3&&parts[2]==='canvas-observations') result=this.appendCanvasObservation(parts[1]!,body);
       else if(request.method==='POST'&&parts[0]==='journal'&&parts[1]==='observations'&&parts.length===2) result=this.submitJournalObservation(body);
+      else if(request.method==='POST'&&parts[0]==='attention-delivery-failures'&&parts.length===1) {
+        if(['x-concierge-agent-principal','x-concierge-verified-peer','x-concierge-agent-source','x-concierge-agent-test-create']
+          .some(header=>request.headers.has(header)))
+          throw new SessionOwnerError('Delivery feedback requires the trusted local thnkr.ing service entrance.',403,'SERVICE_ONLY');
+        const failure=attentionDeliveryFailure(body);
+        if(failure?.peer){
+          if(this.selfMachine!=='cloud'||!this.peers)throw new SessionOwnerError('The sending agent’s machine is unavailable.',503,'ATTENTION_FEEDBACK_PEER_UNAVAILABLE');
+          const {peer,...packet}=failure;
+          result=await this.peers.client(peer).request('POST','/sessions/v1/peers/attention-delivery-failures',packet,8_000);
+        }else result=this.admitAttentionDeliveryFailure(failure?.admission??null);
+      }
+      else if(request.method==='POST'&&parts[0]==='peers'&&parts[1]==='attention-delivery-failures'&&parts.length===2) {
+        if(this.selfMachine==='cloud'||request.headers.get('x-concierge-verified-peer')!=='1')
+          throw new SessionOwnerError('Peer delivery feedback requires the authenticated cloud owner.',403,'PEER_UNAUTHORIZED');
+        result=this.admitAttentionDeliveryFailure(peerAttentionDeliveryFailure(body));
+      }
       else if(request.method==='POST'&&parts[0]==='sessions'&&parts.length===3&&parts[2]==='inputs') result=await this.submit(parts[1]!,body);
       else if(request.method==='POST'&&parts[0]==='sessions'&&parts[2]==='feature-requests'&&(parts.length===3||parts.length===4&&parts[3]==='held-message')) {
         if(parts.length===4&&body?.resolution?.kind!=='held-message')
