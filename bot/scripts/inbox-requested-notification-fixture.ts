@@ -562,14 +562,23 @@ try{
  const peerFeedback=attentionDeliveryFailure({...feedback,eventId:peerRing.eventId});
  assert.equal(peerFeedback?.peer,'mac','A peer author retains its machine identity');
  assert.equal(peerFeedback?.requestId,peerId);
+ assert.equal(peerFeedback?.replyEventId,'fixture-peer-prompt');
  const inboundId=randomUUID();
  db.query(`INSERT INTO session_peer_deliveries(request_id,peer,origin_session_id,origin_input_id,origin_run_id,target_session_id,target_input_id,created_at_ms)
-   VALUES (?,'cloud',?,?,?,?,?,?)`).run(inboundId,inbox.session.id,router.actor.inputId,router.actor.runId,worker.actor.sessionId,worker.actor.inputId,Date.now());
+   VALUES (?,'cloud',?,?,?,?,?,?)`).run(peerId,inbox.session.id,router.actor.inputId,router.actor.runId,worker.actor.sessionId,worker.actor.inputId,Date.now());
  db.query(`INSERT INTO session_peer_replies(event_id,request_id,kind,payload_json,created_at_ms) VALUES (?,?,'final',?,?)`)
-   .run(randomUUID(),inboundId,JSON.stringify({responding_session_id:target.session.id,source:worker.source}),Date.now());
- const packet={...peerFeedback,requestId:inboundId,source:{inputId:worker.actor.inputId,runId:worker.actor.runId}};
+   .run('fixture-peer-prompt',peerId,JSON.stringify({responding_session_id:target.session.id,source:worker.source}),Date.now());
+ const {peer:_,...packet}=peerFeedback!;
+ packet.source={inputId:worker.actor.inputId,runId:worker.actor.runId};
  assert.equal(peerAttentionDeliveryFailure(packet)?.sessionId,worker.actor.sessionId);
  assert.equal(peerAttentionDeliveryFailure({...packet,source:{...packet.source,runId:router.actor.runId}}),null,'A different source cannot wake the peer agent');
+ db.query(`INSERT INTO session_peer_deliveries(request_id,peer,origin_session_id,origin_input_id,origin_run_id,target_session_id,target_input_id,created_at_ms)
+   VALUES (?,'cloud',?,?,?,?,?,?)`).run(inboundId,inbox.session.id,worker.actor.inputId,worker.actor.runId,router.actor.sessionId,router.actor.inputId,Date.now());
+ db.query(`INSERT INTO session_peer_replies(event_id,request_id,kind,payload_json,created_at_ms) VALUES (?,?,'final',?,?)`)
+   .run(randomUUID(),inboundId,JSON.stringify({responding_session_id:inbox.session.id,source:router.source}),Date.now());
+ assert.equal(peerAttentionDeliveryFailure({...packet,requestId:inboundId,source:{inputId:router.actor.inputId,runId:router.actor.runId}}),null,
+   'An unrelated valid request and source cannot take over this reply');
+ assert.throws(()=>peerAttentionDeliveryFailure({...packet,identity:randomUUID()}),/Invalid peer notification failure evidence/);
  console.log(JSON.stringify({fixture:'inbox-requested-notification',explicitHumanRequest:true,progressQuiet:true,promptAnswerQuiet:true,explicitPartialRefused:true,bodylessFinal:true,quietHonorsArm:true,informationalFinal:true,terminalFailure:true,
    evidence:{explicitInformational:receipt(results[informationRings]),armedInformational:receipt(results[informationRings+1]),
      explicitUncheckedWork:receipt(results[informationRings+2]),armedQuietWork:receipt(results[2]),armedQuietRouter:receipt(results[5]),

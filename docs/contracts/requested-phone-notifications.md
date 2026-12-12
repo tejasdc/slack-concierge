@@ -66,10 +66,12 @@ The private courier feedback entrance accepts the exact retained attention
 event, a failure category and, where available, a transport and safe reason code.
 Concierge derives the recipient from the accepted answer or question source.
 A forwarded peer answer requires a matching original peer request and retained
-reply on the sending machine. A failure goes back as a service message to the
-sending agent. Retries reuse one receipt per post or question occurrence,
-failure category and transport. Feedback creates neither a new push nor permission
-to replay an uncertain delivery.
+reply event and source on the sending machine. A failure goes back as a service
+message to the sending agent. Retries reuse one receipt per local post or question
+occurrence, failure category and transport. For a peer, mirrored posts of the same
+reply share its receipt. Both owners derive the receipt identity from retained
+evidence. Feedback creates neither a new push nor permission to replay an
+uncertain delivery.
 
 The owner resolves dispatches by the exact source or an explicit source-to-work
 link. Several marked messages joined to the same pending Inbox obligation

@@ -60,10 +60,18 @@ export function attentionDeliveryFailure(body:unknown) {
   if(namedSender&&sender===null){
     const peer=namedSender.split(':')[0]!;
     const requestId=message.requestId;
-    const source=message.answerSource;
-    if(typeof requestId!=='string'||typeof source?.inputId!=='string'||typeof source.runId!=='string'
+    if(typeof requestId!=='string'||!postId?.startsWith('post:forward:')
       ||!db.query('SELECT 1 FROM session_peer_requests WHERE request_id=? AND peer=?').get(requestId,peer))return null;
-    return {peer,requestId,source,identity,effect,reason,surface,detail};
+    // A mirror retains the original post, which retains the exact peer reply identity.
+    const originalId=postId.startsWith('post:forward:shared:')?message.answerGroup:postId;
+    if(typeof originalId!=='string'||!originalId.startsWith('post:forward:'))return null;
+    const replyEventId=originalId.slice('post:forward:'.length);
+    const reply=db.query('SELECT payload_json FROM session_peer_events WHERE request_id=? AND event_id=?')
+      .get(requestId,replyEventId) as {payload_json:string}|null;
+    const declared=reply?JSON.parse(reply.payload_json):null;
+    const source=declared?.source;
+    if(declared?.responding_session_id!==namedSender||typeof source?.input_id!=='string'||typeof source.run_id!=='string')return null;
+    return {peer,requestId,replyEventId,source:{inputId:source.input_id,runId:source.run_id},reason,surface,detail};
   }
   const source:Source|null=message?.answerSource??message?.postSource
     ??sourceFromRun(attention.runId??(event.turn_id?nativeRunId(event.turn_id):null),sender??(message||attention.blockingNotification===true?null:event.session_id));
@@ -73,24 +81,26 @@ export function attentionDeliveryFailure(body:unknown) {
 
 /** The peer already holds the original request and the sending reply; match both. */
 export function peerAttentionDeliveryFailure(body:unknown) {
-  const packet=body as {requestId?:unknown;source?:Partial<Source>;identity?:unknown;effect?:unknown;reason?:unknown;surface?:unknown;detail?:unknown};
-  if(!packet||typeof packet.requestId!=='string'||typeof packet.source?.inputId!=='string'||typeof packet.source.runId!=='string'
-    ||typeof packet.identity!=='string'||!/^[a-f0-9]{64}$/.test(packet.identity)
-    ||typeof packet.effect!=='string'||!/^post:[a-zA-Z0-9:._-]{1,1200}$/.test(packet.effect)
+  const packet=body as {requestId?:unknown;replyEventId?:unknown;source?:Partial<Source>;reason?:unknown;surface?:unknown;detail?:unknown};
+  if(!packet||typeof packet.requestId!=='string'||typeof packet.replyEventId!=='string'
+    ||!/^[a-zA-Z0-9:._-]{1,1200}$/.test(packet.replyEventId)
+    ||Object.keys(packet).some(key=>!['requestId','replyEventId','source','reason','surface','detail'].includes(key))
+    ||typeof packet.source?.inputId!=='string'||typeof packet.source.runId!=='string'
     ||typeof packet.reason!=='string'||!Object.hasOwn(reasons,packet.reason)
     ||(packet.surface!==undefined&&packet.surface!=='apns'&&packet.surface!=='webpush')
     ||(packet.detail!==undefined&&(typeof packet.detail!=='string'||!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/.test(packet.detail))))
     throw new Error('Invalid peer notification failure evidence.');
   const reply=db.query(`SELECT reply.payload_json FROM session_peer_replies reply
     JOIN session_peer_deliveries delivery ON delivery.request_id=reply.request_id
-    WHERE reply.request_id=? AND delivery.peer='cloud'
+    WHERE reply.request_id=? AND reply.event_id=? AND delivery.peer='cloud'
       AND json_extract(reply.payload_json,'$.source.input_id')=? AND json_extract(reply.payload_json,'$.source.run_id')=?`)
-    .get(packet.requestId,packet.source.inputId,packet.source.runId) as {payload_json:string}|null;
+    .get(packet.requestId,packet.replyEventId,packet.source.inputId,packet.source.runId) as {payload_json:string}|null;
   if(!reply)return null;
   const declared=JSON.parse(reply.payload_json);
   const sender=localSessionNumber(declared.responding_session_id??'');
   if(sender===null)return null;
   const description=reasons[packet.reason as keyof typeof reasons]+(packet.surface==='apns'?' iPhone push.':packet.surface==='webpush'?' Web push.':'')
     +(packet.detail?` Delivery code: ${packet.detail}.`:'');
-  return agentInput({inputId:packet.source.inputId,runId:packet.source.runId},sender,{identity:packet.identity,effect:packet.effect,description});
+  const identity=createHash('sha256').update(JSON.stringify([packet.requestId,packet.replyEventId,packet.reason,packet.surface??null])).digest('hex');
+  return agentInput({inputId:packet.source.inputId,runId:packet.source.runId},sender,{identity,effect:`post:forward:${packet.replyEventId}`,description});
 }
