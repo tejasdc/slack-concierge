@@ -65,6 +65,9 @@ notification path.
 The private courier feedback entrance accepts the exact retained attention
 event, a failure category and, where available, a transport and safe reason code.
 Concierge derives the recipient from the accepted answer or question source.
+A notification read from a peer's event stream also names the event's owning
+session. The server relays that evidence to the peer, which validates the
+event's session before it identifies and wakes the sender.
 A forwarded peer answer requires a matching original peer request and retained
 reply event and source on the sending machine. A failure goes back as a service
 message to the sending agent. Retries reuse one receipt per local post or question
