@@ -131,7 +131,7 @@ import {PeerError} from './session-peers';
 import {runnerMachineCall} from './runner-machine-calls';
 import {selectedClaudeHome,sharedClaudeHome,claudeHomeHasLogin} from './provider-account-dispatch';
 import {sessionSpace,type SessionSpace} from './session-roles';
-import {preparedSessionWindow,preparedSessionChanges,preparedInboxAttention,preparedLabRequestIds} from './presentation-session-reader';
+import {preparedSessionWindow,preparedSessionChanges,preparedInboxAttention,preparedLabRequestIds,preparedCardHead,observePreparedCardHead} from './presentation-session-reader';
 import {preparedReceiptWindow,preparedReceiptChanges} from './presentation-receipt-reader';
 import {codexAccountSwitchProjection} from './codex-account-switch-receipt';
 import {receiptAttachmentProjection} from './receipt-attachments';
@@ -5481,6 +5481,7 @@ ${input.text}`;
       const resume=request.headers.get('last-event-id')??url.searchParams.get('after');
       let after=resume==='now'?(db.query('SELECT COALESCE(MAX(sequence),0) AS sequence FROM session_owner_events').get() as {sequence:number}).sequence:Number(resume)||0,closed=false;
       let draining=false,changed=false,caughtUp=false,waiting:(()=>void)|null=null;
+      let detachCards=()=>{};
       readable=()=>{const wake=waiting;waiting=null;wake?.();};
       // A client far behind replays its whole gap, so the gap goes out one bounded page at a
       // time with the loop released between pages, and waits while the client is not reading.
@@ -5510,11 +5511,16 @@ ${input.text}`;
             if((controller.desiredSize??1)<=0)await new Promise<void>(resolve=>{waiting=resolve;});
             else await new Promise<void>(resolve=>setImmediate(resolve));
           }
-          if(!caughtUp){caughtUp=true;controller.enqueue(new TextEncoder().encode(`id: ${after}\nevent: caught-up\ndata: ${JSON.stringify({cursor:String(after)})}\n\n`));}
+          if(!caughtUp){caughtUp=true;controller.enqueue(new TextEncoder().encode(`id: ${after}\nevent: caught-up\ndata: ${JSON.stringify({cursor:String(after)})}\n\n`));
+            // Where the prepared session cards stand, then a frame each time a card he can see changes; only
+            // on the unfiltered catalogue stream, since a filtered reader asked for named kinds alone.
+            // The frames carry no id, so a reconnect still resumes from the last owner event.
+            const sendCards=(head:string|null)=>{if(head!==null&&!closed)try{controller.enqueue(new TextEncoder().encode(`event: cards\ndata: ${JSON.stringify({head})}\n\n`));}catch{}};
+            if(!closed&&!url.searchParams.has('kind')&&!url.searchParams.has('sessionId')){sendCards(preparedCardHead());detachCards=observePreparedCardHead(sendCards);}}
         }catch(error){if(!closed)log('warn','session_event_stream_failed',{error:String(error)});stop();}
         finally{draining=false;}
       };
-      dispose=()=>{if(closed)return false;closed=true;this.openStreams.delete(stop);detach();request.signal.removeEventListener('abort',stop);readable();return true;};
+      dispose=()=>{if(closed)return false;closed=true;this.openStreams.delete(stop);detach();detachCards();request.signal.removeEventListener('abort',stop);readable();return true;};
       // A consumer that cancelled has already closed the controller, so only an owner-side end closes it here.
       const stop=()=>{if(dispose())try{controller.close();}catch{}};
       detach=observeExecutionChanges(()=>void drain());this.openStreams.add(stop);request.signal.addEventListener('abort',stop,{once:true});
