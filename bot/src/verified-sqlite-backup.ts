@@ -187,7 +187,8 @@ function fileState(path: string) {
  * `freeFloorBytes`: the copy stops and is removed if the disk would fall below that much free.
  */
 export async function publishCompressedLedgerCopy(sourcePath: string, destination: string, freeFloorBytes: number,
-  onPinned: (reservation: string) => void = () => {}): Promise<{ bytes: number; sourceBytes: number; sha256: string }> {
+  onPinned: (reservation: string) => void = () => {},
+  onPhase: (phase: 'integrity_check' | 'stream', status: 'started' | 'completed') => void = () => {}): Promise<{ bytes: number; sourceBytes: number; sha256: string }> {
   if (!destination.endsWith('.zst')) throw new Error('A compressed ledger copy is named .zst.');
   const folder = dirname(destination);
   mkdirSync(folder, { recursive: true, mode: 0o700 });
@@ -220,8 +221,7 @@ export async function publishCompressedLedgerCopy(sourcePath: string, destinatio
 
     // Phase times show which phase overlapped what on the live host; on 2026-12-12 only the
     // unit's start and end were recorded, so the check and the stream could not be told apart.
-    const phase = (name: string, status: 'started' | 'completed') =>
-      console.error(JSON.stringify({ event: 'deployment_migration_copy_phase', phase: name, status, at: new Date().toISOString() }));
+    const phase = onPhase;
     phase('integrity_check', 'started');
     checkSqliteBackup(reader);
     phase('integrity_check', 'completed');

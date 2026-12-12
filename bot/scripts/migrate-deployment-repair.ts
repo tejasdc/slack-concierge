@@ -413,7 +413,7 @@ if (process.argv.includes('--pinned-copy')) {
       closeSync(openSync(marker, 'wx', 0o600));
       const folder = openSync(reservation, 'r');
       try { fsyncSync(folder); } finally { closeSync(folder); }
-    });
+    }, (phase, status) => console.error(JSON.stringify({ event: 'deployment_migration_copy_phase', phase, status, at: new Date().toISOString() })));
     console.error(JSON.stringify({ event: 'deployment_migration_copy_written', backup_path: backupPath, ...copy }));
     console.error(JSON.stringify({ event: 'deployment_migration_copy_retention', pruned: pruneAutomaticCopies() }));
     process.exit(0);
