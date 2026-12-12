@@ -8,10 +8,13 @@ import {join,resolve} from 'node:path';
 import {Database} from 'bun:sqlite';
 
 const AUTH='foreground-isolation-5804d389';
+// A refused wait names the line that waited and its budget: run 38183583 (Dec 12, 2026) failed with
+// the bare message after 41.9 s, and nothing said which of eleven waits had run out.
 const wait=async(check:()=>Promise<boolean>|boolean,ms=20_000)=>{
-  const deadline=Date.now()+ms;
+  const at=new Error().stack?.split('\n')[2]?.match(/:(\d+):\d+\)?$/)?.[1]??'unknown';
+  const started=Date.now(),deadline=started+ms;
   while(Date.now()<deadline){if(await check())return;await Bun.sleep(100);}
-  throw new Error('Composed fixture did not reach its expected state.');
+  throw new Error(`Composed fixture did not reach its expected state (wait at line ${at}, ${ms} ms budget, ${Date.now()-started} ms waited).`);
 };
 const hold=(entered:string,release:string)=>{
   writeFileSync(entered,String(process.pid),{mode:0o600});
