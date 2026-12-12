@@ -4,6 +4,7 @@ import {isLiveCommandTurn} from './claude-terminal-process';
 import {keepWorkingView} from './keep-working';
 import {readHeldMessageSnapshot} from './held-message-resolution-capability';
 import {attentionDeliveryFailure,parseAttentionDeliveryFailure,peerAttentionDeliveryFailure} from './attention-delivery-failure';
+import {parseSendRefusal,receiveSendRefusal} from './message-send-refusals';
 import {INBOX_LINEAGE_SQL} from './inbox-lineage-sql';
 import {HELD_RESOLUTION_SCOPE,parseHeldMessageResolution,heldMessageBinding,heldResolutionIsCurrent,heldResolutionProgress,type HeldMessageBinding} from './held-message-resolution';
 import {withContentReader,trustedContentReader,verifiedContentSource,contentReader,contentReaderHeaders,assertInputContent,inputContentVisible,inputIdContentVisible,assertMessageContent,messageContentVisible,evidenceContentVisible,assertOpaqueSession,opaqueSessionProtected,LabDisclosureError} from './lab-content-disclosure';
@@ -6006,6 +6007,22 @@ ${input.text}`;
       else if(request.method==='POST'&&parts[0]==='canvas-observations'&&parts.length===1) result=this.createCanvasObservation(body);
       else if(request.method==='POST'&&parts[0]==='sessions'&&parts.length===3&&parts[2]==='canvas-observations') result=this.appendCanvasObservation(parts[1]!,body);
       else if(request.method==='POST'&&parts[0]==='journal'&&parts[1]==='observations'&&parts.length===2) result=this.submitJournalObservation(body);
+      else if(request.method==='POST'&&parts.at(-1)==='message-send-refusals'&&(parts.length===1||parts.length===2&&parts[0]==='peers')) {
+        const peer=parts.length===2;
+        if(peer?(this.selfMachine==='cloud'||request.headers.get('x-concierge-verified-peer')!=='1'):
+          ['x-concierge-agent-principal','x-concierge-verified-peer','x-concierge-agent-source','x-concierge-agent-test-create']
+            .some(header=>request.headers.has(header)))
+          throw new SessionOwnerError('Send feedback requires the trusted service entrance.',403,'SERVICE_ONLY');
+        const refusal=parseSendRefusal(body);
+        if(!refusal)throw new SessionOwnerError('Invalid message send refusal evidence.',400,'SEND_REFUSAL_INVALID');
+        const [machine,session]=refusal.sourceSession.split(':');
+        if(!localSessionNumber(refusal.sourceSession)){
+          if(peer||this.selfMachine!=='cloud'||!this.peers?.names().includes(machine!))
+            throw new SessionOwnerError('The sending agent’s owner is unavailable.',503,'SEND_REFUSAL_OWNER_UNAVAILABLE');
+          const packet={...refusal,sourceSession:`concierge:${session}`};
+          result=await this.peers.client(machine!).request('POST','/sessions/v1/peers/message-send-refusals',packet,8_000);
+        }else result={receipt:receiveSendRefusal(refusal,admission=>this.admit(admission))};
+      }
       else if(request.method==='POST'&&parts[0]==='attention-delivery-failures'&&parts.length===1) {
         if(['x-concierge-agent-principal','x-concierge-verified-peer','x-concierge-agent-source','x-concierge-agent-test-create']
           .some(header=>request.headers.has(header)))

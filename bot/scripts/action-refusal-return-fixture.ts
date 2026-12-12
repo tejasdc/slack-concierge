@@ -1,6 +1,7 @@
 // A refused agent action that was accepted first comes back once to the exact agent that took it,
 // is never resent, and holds that agent's Stop until it is resolved (action-refusal-returns.ts).
 import assert from 'node:assert/strict';
+import {randomUUID} from 'node:crypto';
 import {mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -126,6 +127,24 @@ try {
   assert.ok(getAcceptedSessionInput(kept!));
   assert.equal((db.query('SELECT count(*) AS n FROM action_refusal_returns_pending').get() as any).n,0);
   assert.equal(refusalsOf(workerId).length,5);
+
+  // The private send owner can return exact feedback without sharing the message contents.
+  const sendEvidence={messageId:randomUUID(),actionId:randomUUID(),...pair,sourceSession:worker.id,code:'messages-native-failure'};
+  const postSendRefusal=(body:unknown,headers:Record<string,string>={},peer=false)=>owner.handleRequest(new Request(
+    `http://owner/sessions/v1/${peer?'peers/':''}message-send-refusals`,{method:'POST',headers:{'content-type':'application/json',...headers},body:JSON.stringify(body)}));
+  assert.equal((await postSendRefusal({...sendEvidence,text:'private words'})).status,400);
+  assert.equal((await postSendRefusal(sendEvidence,{'x-concierge-agent-source':'agent'})).status,403);
+  assert.equal((await postSendRefusal(sendEvidence,{},true)).status,403);
+  assert.deepEqual(await (await postSendRefusal({...sendEvidence,sourceSession:other.id})).json(),{receipt:null});
+  assert.deepEqual(await (await postSendRefusal({...sendEvidence,runId:randomUUID()})).json(),{receipt:null});
+  const sendReturn=await (await postSendRefusal(sendEvidence)).json() as {receipt:string};
+  assert.match(sendReturn.receipt,/^action-refused:/);
+  assert.deepEqual(await (await postSendRefusal(sendEvidence)).json(),sendReturn);
+  const sentRefusal=JSON.parse(getAcceptedSessionInput(sendReturn.receipt)!.payload_json).actionRefusal;
+  assert.match(sentRefusal.reason,/was submitted/);
+  assert.equal(sentRefusal.actionId,sendEvidence.actionId);
+  assert.equal(refusalsOf(workerId).length,6);
+  assert.equal(refusalsOf(otherId).length,0);
 
   // 3. A source that does not prove this session took the action in that run returns nothing.
   assert.equal(returnActionRefusal(owner.admit.bind(owner),{sessionId:workerId,source:{inputId:acting.inputId,runId:'wrong-run'},
