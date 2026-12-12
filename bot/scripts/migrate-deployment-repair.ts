@@ -332,6 +332,8 @@ const COPY_UNIT_PREFIX = 'concierge-ledger-copy-';
 // The pin is a checkpoint of the stopped ledger's log and two short transactions; a large log left
 // at the stop takes longer to copy into the main file.
 const PIN_WAIT_MS = 10 * 60_000;
+// The copy unit's page-cache allowance (see startPinnedCopy).
+const COPY_MEMORY_HIGH = '2G';
 function scratchState() {
   return realpathSync(stateDirectory!).startsWith(`${realpathSync(tmpdir())}/`);
 }
@@ -361,8 +363,14 @@ async function startPinnedCopy() {
   } else {
     // Low CPU and disk priority: it reads the whole ledger while Concierge serves. Not collected, so
     // a failed copy stays listed by systemctl --failed; a successful one unloads by itself.
+    // MemoryHigh: page cache a unit reads in is charged to that unit, so the cap makes the kernel
+    // reclaim the copy's own pages instead of the restarted owner's working set. On 2026-12-12 the
+    // copy read 30.6 GB of a 21.8 GB ledger in ten minutes after a restart while the owner re-read
+    // 19.1 GB (3.2 GB after a restart without a copy), 7.4 GB of it pages it had already loaded,
+    // and its loop waited 28 s on storage. The copy's own memory is small (SQLite's cache, zstd's
+    // four workers); re-reading its own pages costs disk reads, not owner stalls.
     const started = spawnSync('systemd-run', ['--unit', unit, '--no-block', '--property=Type=exec',
-      '--property=Nice=10', '--property=CPUWeight=20', '--property=IOWeight=20',
+      '--property=Nice=10', '--property=CPUWeight=20', '--property=IOWeight=20', `--property=MemoryHigh=${COPY_MEMORY_HIGH}`,
       `--setenv=CONCIERGE_STATE_DIR=${stateDirectory}`, `--setenv=CONCIERGE_SERVICE=${service}`,
       `--setenv=HOME=${process.env.HOME || '/root'}`, `--setenv=PATH=${process.env.PATH || '/usr/bin:/bin'}`, '--', ...command],
       { encoding: 'utf8' });

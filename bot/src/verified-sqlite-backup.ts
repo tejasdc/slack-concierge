@@ -218,7 +218,14 @@ export async function publishCompressedLedgerCopy(sourcePath: string, destinatio
       throw new Error(`Ledger file size ${pinned.size} is not its ${pageCount} pages of ${pageSize} bytes.`);
     onPinned(reservation);
 
+    // Phase times show which phase overlapped what on the live host; on 2026-12-12 only the
+    // unit's start and end were recorded, so the check and the stream could not be told apart.
+    const phase = (name: string, status: 'started' | 'completed') =>
+      console.error(JSON.stringify({ event: 'deployment_migration_copy_phase', phase: name, status, at: new Date().toISOString() }));
+    phase('integrity_check', 'started');
     checkSqliteBackup(reader);
+    phase('integrity_check', 'completed');
+    phase('stream', 'started');
     const hash = new Bun.CryptoHasher('sha256');
     // Four threads, not every core: the copy now streams while Concierge serves (2026-11-18 live
     // rate 237 MB/s was the ledger filesystem's read, not compression).
@@ -277,6 +284,7 @@ export async function publishCompressedLedgerCopy(sourcePath: string, destinatio
       if (stopped) throw stopped;
       throw error;
     } finally { closeSync(output); }
+    phase('stream', 'completed');
     const after = fileState(sourcePath);
     if (after.size !== pinned.size || after.modifiedNs !== pinned.modifiedNs || after.changedNs !== pinned.changedNs
       || after.inode !== pinned.inode || after.device !== pinned.device)
