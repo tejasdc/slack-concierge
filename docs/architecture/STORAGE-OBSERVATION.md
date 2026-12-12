@@ -369,6 +369,16 @@ were refused for an unbounded collection with nothing naming which statement. Th
 expose misuse; they do not prove rows visited by SQLite, so release growth fixtures and query
 plans remain required. The registry's limits belong to the owner and are shared by consumers.
 
+Growth fixtures run only the branches their data reaches, so the build also runs a static reach
+check (`bot/scripts/budgeted-read-reach.ts`). For each registered route it finds the owner's
+dispatch branch, follows every call into this codebase through the TypeScript checker, and fails
+on any SELECT `.all()`/`.values()` without a final LIMIT in reached code. Upkeep a read starts and
+does not wait for runs through `outsideStorageReadBudget`, which leaves the read's budget at
+runtime and is not followed by the check. A collection read that a budgeted page can never execute
+is marked `outside budgeted reads: <why>` on its line. The check also proves itself on the Dec 8
+failure: it places the unbounded share lookup from a311b74c back into the Inbox thread path and
+must find it there (thnkr.ing failure case `thinkering-inbox-thread-refused-unbounded-share-lookup`).
+
 Canonical requests record a normalized start and completion under one admission identity,
 including actual encoded JSON response bytes. A blocked or crashed request therefore leaves a
 start even when no completion can be logged. Concurrent calls to the same route retain separate
