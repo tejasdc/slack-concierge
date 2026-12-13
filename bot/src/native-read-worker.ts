@@ -289,7 +289,10 @@ const server=Bun.serve({unix:socket,idleTimeout:0,async fetch(request){
   // Captures and Lab (about 20 reads a day together) are logged on every read as well: the
   // 2026-11-20 review found both over 300 ms at p95, and one read in a hundred named nothing.
   // Both are presentation readers, whose pattern keeps the /sessions/v1 prefix.
-  const everyRead=route.pattern==='/sessions/v1/presentation/captures'||route.pattern==='/sessions/v1/lab';
+  // Attachment reads (a few hundred a day) too: on 2026-12-13 thnkr.ing saw a 290 ms first byte for
+  // an 11.7 MB file that reads here in 20-55 ms, and no record on this side could say which it was.
+  const everyRead=route.pattern==='/sessions/v1/presentation/captures'||route.pattern==='/sessions/v1/lab'
+    ||route.pattern==='/attachments/:id'||route.pattern==='/attachments/:id/content';
   const slowEveryRead=everyRead&&durationMs>=300;
   // Accounts reads (about 60 a day) are all logged with where their time went: the 2026-11-20
   // nightly review found its p95 over 300 ms twice running and nothing here could name the wait.
