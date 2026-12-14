@@ -251,6 +251,7 @@ const pricing:Record<string,{input:number;cacheWrite:number;cacheWrite1h:number;
   'claude-haiku-4-5':{input:1,cacheWrite:1.25,cacheWrite1h:2,cacheRead:.1,output:5},
   'claude-haiku-4-5-20251001':{input:1,cacheWrite:1.25,cacheWrite1h:2,cacheRead:.1,output:5},
   'gpt-6.2-sol':{input:2,cacheWrite:2.5,cacheWrite1h:0,cacheRead:.1,output:10},
+  'gpt-6.3-astra':{input:8,cacheWrite:10,cacheWrite1h:0,cacheRead:.4,output:40},
   'gpt-6.2-astra':{input:8,cacheWrite:10,cacheWrite1h:0,cacheRead:.4,output:40},
   'gpt-6.1-sol':{input:2,cacheWrite:2.5,cacheWrite1h:0,cacheRead:.1,output:10},
   'gpt-6-sol':{input:2,cacheWrite:2.5,cacheWrite1h:0,cacheRead:.2,output:10},

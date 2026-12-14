@@ -882,6 +882,13 @@ export async function runnerAccountReadings() {
 
 /** Closed vocabulary for the account operations exposed on the runner-machine relay. */
 let runtimeMaintenanceFlight:Promise<RuntimeMaintenanceState>|null=null;
+/**
+ * Loaded daemons whose shutdown-signal handling is proven identical: upstream's App Server
+ * `ShutdownSignal` / `shutdown_signal()` in codex-rs/app-server/src/lib.rs is byte-identical between
+ * rust-v0.166.0 and rust-v0.177.4 (SIGHUP graceful-only, SIGTERM forceable). Exact versions, not a range:
+ * 0.166.0 is loaded during the upgrade and 0.177.4 after it.
+ */
+export const RUNTIME_MAINTENANCE_SUPPORTED_VERSIONS=['codex-cli 0.166.0','codex-cli 0.177.4'] as const;
 async function runtimeMaintenanceSnapshot(){
   const listeners=controlSocketListeners(codexAppServerSocketPath());
   if(listeners.length>1)throw new Error('The control socket has multiple listeners; no daemon was selected.');
@@ -890,7 +897,7 @@ async function runtimeMaintenanceSnapshot(){
   const version=await runCommand(`/proc/${identity.pid}/exe`,['--version'],20_000);
   if(!isProcessIdentityAlive(identity))throw new Error('The exact listener generation changed during inspection.');
   const image=statSync(`/proc/${identity.pid}/root${LEDGER_IMAGE_PATH}`);
-  return {identity,masked:image.isCharacterDevice()&&image.rdev===0,supported:version.code===0&&version.output.trim()==='codex-cli 0.166.0'};
+  return {identity,masked:image.isCharacterDevice()&&image.rdev===0,supported:version.code===0&&(RUNTIME_MAINTENANCE_SUPPORTED_VERSIONS as readonly string[]).includes(version.output.trim())};
 }
 async function proveRuntimeMaintenanceReplacement(identity:import('./runtime-identity').ProcessIdentity){
   const probe=new CodexAppServerClient(undefined,undefined,{manageDaemon:false});try{
