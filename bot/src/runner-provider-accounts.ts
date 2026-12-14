@@ -897,7 +897,14 @@ async function runtimeMaintenanceSnapshot(){
   const version=await runCommand(`/proc/${identity.pid}/exe`,['--version'],20_000);
   if(!isProcessIdentityAlive(identity))throw new Error('The exact listener generation changed during inspection.');
   const image=statSync(`/proc/${identity.pid}/root${LEDGER_IMAGE_PATH}`);
-  return {identity,masked:image.isCharacterDevice()&&image.rdev===0,supported:version.code===0&&(RUNTIME_MAINTENANCE_SUPPORTED_VERSIONS as readonly string[]).includes(version.output.trim())};
+  const loaded=version.code===0?version.output.trim():'';
+  return {identity,masked:image.isCharacterDevice()&&image.rdev===0,supported:(RUNTIME_MAINTENANCE_SUPPORTED_VERSIONS as readonly string[]).includes(loaded),version:loaded};
+}
+/** The version a future managed launch would load: the staged standalone `current` package. */
+async function stagedCodexVersion(){
+  const staged=await runCommand(MANAGED_CODEX,['--version'],20_000);
+  if(staged.code!==0)throw new Error('The staged Codex executable did not report its version.');
+  return staged.output.trim();
 }
 async function proveRuntimeMaintenanceReplacement(identity:import('./runtime-identity').ProcessIdentity){
   const probe=new CodexAppServerClient(undefined,undefined,{manageDaemon:false});try{
@@ -964,6 +971,7 @@ async function runnerRuntimeMaintenance(params:Record<string,unknown>,botDir?:st
     start:async()=>{if(!codexUpdaterDisabled())throw new Error('Codex automatic updates must remain disabled.');
       const started=await startCodexDaemonInOwnScope();if(started.code!==0)throw new Error('The masked App Server start did not confirm success.');},
     prove:proveRuntimeMaintenanceReplacement,
+    stagedVersion:stagedCodexVersion,
   }).finally(()=>{runtimeMaintenanceFlight=null;if(!runtimeMaintenancePending())holdCodexDaemonAutoStart(false);});
   return runtimeMaintenanceFlight;
   } finally {runtimeMaintenanceReserved=false;}

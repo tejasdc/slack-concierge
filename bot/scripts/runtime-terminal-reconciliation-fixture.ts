@@ -117,7 +117,8 @@ mock.module('../src/runner-machine-calls',()=>({
 }));
 const spawn=spyOn(Bun,'spawn').mockImplementation(((command:any)=>{
   assert(Array.isArray(command));
-  assert(command[0]==='/usr/bin/git'||/^\/proc\/80000[12]\/exe$/.test(command[0]),`Unexpected process launch ${command[0]}`);
+  // The staged managed executable reports the same version the fixture daemons load.
+  assert(command[0]==='/usr/bin/git'||command[0]===daemon.MANAGED_CODEX||/^\/proc\/80000[12]\/exe$/.test(command[0]),`Unexpected process launch ${command[0]}`);
   return {stdout:new Blob([command[0]==='/usr/bin/git'?'':'codex-cli 0.166.0\n']).stream(),stderr:new Blob([]).stream(),exited:Promise.resolve(0),kill(){throw new Error('Unexpected kill');}};
 }) as any);
 const kill=spyOn(process,'kill').mockImplementation(((pid:number,signal:string)=>{assert.equal(pid,original.pid);assert.equal(signal,'SIGHUP');signals++;oldAlive=false;snapshot=null;return true;}) as any);

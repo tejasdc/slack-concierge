@@ -166,6 +166,12 @@ racing the snapshot is either refused or fully drained. There is no force deadli
 SIGHUP to the same exact generation is graceful-only too, so recovery after durable intent but
 before signal cannot accidentally invoke a forced second-signal path.
 
+A running listener counts as the finished replacement only when it is masked **and** its loaded
+executable reports the same `--version` as the staged managed executable. A masked daemon still on
+an older version is idle-checked and drained like any other generation, and a replacement that comes
+back on a different version is `uncertain`, never `applied`. Before this rule, on 2026-12-14, a
+masked 0.166.0 daemon was accepted as `applied` while 0.177.4 was staged, so the upgrade never loaded.
+
 After the original generation exits, the runner starts through the installed image mask, or
 reconciles a replacement already present. It proves the exact listener sees the inaccessible
 0:0 image device and `model/list` answers. The owner repeats the model read through a retained

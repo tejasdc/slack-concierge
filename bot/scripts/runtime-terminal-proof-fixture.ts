@@ -115,7 +115,9 @@ try{
     'progressRuntimeMaintenance','codexUpdaterDisabled','startCodexDaemonInOwnScope','sameRuntime','sameRuntimeMaintenanceBinding',oldBody+'\nreturn serveRunnerAccountCall;')
     (operations,null,null,false,()=>true,()=>{},()=>{},()=>({control_git_commit:'b'.repeat(40)}),join,async()=>({code:0}),
       ()=>[],()=>missing,()=>{throw new Error('unexpected old process identity read');},()=>false,()=>{},'/fixture-image',PrivateProofClient,
-      progressRuntimeMaintenance,()=>true,async()=>{oldStarts++;return {code:0};},sameRuntime,sameRuntimeMaintenanceBinding);
+      // The d08 receiver predates the staged-version input; supply it so its start control is unchanged.
+      (state:any,services:any)=>progressRuntimeMaintenance(state,{stagedVersion:async()=>'codex-cli 0.177.4',...services}),
+      ()=>true,async()=>{oldStarts++;return {code:0};},sameRuntime,sameRuntimeMaintenanceBinding);
   await assert.rejects(oldReceiver('accounts.codex.runtimeMaintenance.publish',{binding},{activeTurns:1,botDir:'/fixture/control/bot'}),/does not answer/);
   assert.equal(oldStarts,0,'publication-only intent remains inert after reconnecting to an old pending receiver');
   await oldReceiver('accounts.codex.runtimeMaintenance',{binding,persistOnly:true},{activeTurns:1,botDir:'/fixture/control/bot'});
