@@ -1890,6 +1890,16 @@ export class SessionCommunicationCoordinator {
             this.actor({input_id:sourceInputId,run_id:nativeRunId(actor.turn)});
             sourceMs=performance.now()-phaseStart;
             phaseStart=performance.now();phaseName='command';
+            // A machine without an Inbox (the Mac) carries the command to the machine that holds it,
+            // as the session's own run [decision: mac-sessions-have-parity].
+            const peers=this.dependencies.peers;
+            if(peers&&peers.self!=='cloud'&&!inboxSession()&&!sessionMetadata(getSessionById(actor.session)!).inbox){
+                const {source:_source,...body}=input;
+                const forwarded=peers.client('cloud').request('POST','/sessions/v1/peers/topics',
+                    {peer:peers.self,sessionId:`concierge:${actor.session}`,inputId:sourceInputId,runId:nativeRunId(actor.turn),body});
+                completed=true;phaseName='done';
+                return forwarded;
+            }
             const result=topicsCommand({sessionId:actor.session,turnId:actor.turn,inputId:sourceInputId,runId:nativeRunId(actor.turn)},input,listHead);
             if(input.action_id){this.healthyRechecks.clear();this.wake();}
             commandMs=performance.now()-phaseStart;
