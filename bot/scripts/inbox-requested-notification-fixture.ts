@@ -60,7 +60,9 @@ try{
  await communication.idle();const worker=run();
  const rings=()=>db.query("SELECT event_id,created_at,payload_json FROM session_owner_events WHERE kind='needs_you' AND json_extract(payload_json,'$.requestedNotification')=1 ORDER BY sequence")
    .all().map((row:any)=>({...JSON.parse(row.payload_json),eventId:row.event_id,createdAtUtc:row.created_at}));
- communication.post({source:router.source,action_id:'acknowledgement',thread:root,text:'I have sent this to the working agent.'});
+ // Dec 13: an undeclared post while his notify-me waits for dispatched work would land silently.
+ assert.throws(()=>communication.post({source:router.source,action_id:'undeclared',thread:root,text:'Do this now: open Sessions.'}),/retry with --notify.*--keep-working/s);
+ communication.post({source:router.source,action_id:'acknowledgement',thread:root,text:'I have sent this to the working agent.',keep_working:true});
  assert.equal(rings().length,0,'Router acknowledgement leaves pending dispatched result quiet');
  assert.equal(hasPendingThreadNotification(inboxId,root),true);
  const progress={source:worker.source,action_id:"progress",request_id:request.request_id,text:"Still investigating.",final:false};

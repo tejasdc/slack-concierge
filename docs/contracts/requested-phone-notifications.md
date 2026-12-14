@@ -52,6 +52,14 @@ the last settling reply among its exact linked dispatches. A fast child may
 finish even before routing has declared its outcome. An empty set of currently
 open dispatches does not seal routing.
 
+While that promise waits for dispatched work, a new `sessions post` in its topic
+must declare what it is: `--notify` (the answer he asked for, pushed now; the
+waiting promise still rings when the work settles) or `--keep-working` (an
+update, quiet). An undeclared post is refused. On 2026-12-13 the router posted
+the how-to he asked for ("just notify me how to do this while you build out
+every single thing … in the background") while his promise waited for the
+Canvas agent's build, and nothing reached him.
+
 A prompt answer (`--partial --answers-question`) is posted as soon as the agent
 can answer. Processing it never spends the outcome promise. Ordinary progress
 stays on the work receipt. A bodyless final uses the exact prompt post carried

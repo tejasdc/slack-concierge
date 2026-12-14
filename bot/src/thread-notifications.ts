@@ -279,6 +279,13 @@ export function settleThreadReplyNotification(sessionId:number,reply:SettlingRep
   })();
 }
 
+/** His notify-me in this topic is waiting for dispatched work, so a new post cannot spend it.
+ * On Dec 13 the router posted the how-to he asked for while the arm waited for the Canvas
+ * agent's build, and nothing rang; posting there must say whether it is the answer. */
+export function notificationHeldForDispatchedWork(sessionId:number,topicId:string):boolean {
+  return pendingInputs(sessionId,topicId).some(inputId=>dispatchesForInput(sessionId,topicId,inputId).work.length>0);
+}
+
 export function settleRouterNotification(sessionId:number,inputId:string,root:string,postId:string|null,eventId:string,runId:string|null) {
   const topicId=topic(sessionId,root);
   if(!topicId||!pendingInputs(sessionId,topicId).includes(inputId))return;

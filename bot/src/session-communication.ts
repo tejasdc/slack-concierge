@@ -88,7 +88,7 @@ import {endSignInDrills,startSignInDrill} from './signin-hold';
 import {cancelWatch,listWatches,registerWatch} from './watches';
 import {inspectWatchPair,reconcileWatchPair} from './watch-custody';
 import {boardCommand,type BoardActor,type BoardInput} from './commons-board-service';
-import {notifyAgentPost,messageAlreadyNotified} from './thread-notifications';
+import {notifyAgentPost,messageAlreadyNotified,notificationHeldForDispatchedWork} from './thread-notifications';
 import {acceptHandoff,handoffObligations,proposeHandoff,reconcileWithdrawnHandoffQueues,supersededAddress,supersededBy,withdrawHandoff,withdrawnSuccessor} from './session-handoff';
 import {askAsideOnce} from './session-asides';
 import {awaitingOutside} from './storage-observation';
@@ -1457,6 +1457,8 @@ export class SessionCommunicationCoordinator {
                 if(opening?.origin==='service'&&JSON.parse(opening.payload_json).alreadyPostedInThread===true)
                     throw new Error('The agent already posted this return in its named thread. Do not relay it from the Inbox; nothing was posted.');
             }
+            if(topicId&&!input.notify&&!input.keep_working&&notificationHeldForDispatchedWork(session.id,topicId))
+                throw new Error("Tejas asked to be notified in this thread, and that notification is waiting for the agent work sent from his message, so this post would not reach his phone. If this post is the answer he asked for, retry with --notify (it rings now; the waiting notification still rings when that work settles). If it is only an update, retry with --keep-working. Nothing was posted.");
             const messageId=`post:${saved.input.id}`;
             const receipt={messageId,thread:input.thread,inputId:rootInputId,...(attachments.length?{attachments}:{}),...(topicId?{topicId}:{})};
             const promisesAnswer=postPromisesAnswer(text);
