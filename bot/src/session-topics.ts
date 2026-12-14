@@ -67,6 +67,16 @@ const actorAddress=(actor:TopicActor)=>actor.address??`concierge:${actor.session
 /** A command's idempotency scope; a peer's input ids live in its own machine's namespace. */
 export const topicActorScope=(actor:TopicActor)=>`communication:${actor.address?`${actor.address}:`:''}${actor.inputId}`;
 /**
+ * The retained action's source link. It must name an input this machine holds (a foreign key), so a
+ * peer's action keeps its own machine's input and run inside the payload instead
+ * (first live check, 2026-12-14: "FOREIGN KEY constraint failed").
+ */
+export function topicActorRetention(actor:TopicActor,payload:unknown) {
+  if(!actor.address)return {payload,sourceInputId:actor.inputId,sourceRunId:actor.runId};
+  const peerSource={address:actor.address,inputId:actor.inputId,runId:actor.runId};
+  return {payload:payload&&typeof payload==='object'&&!Array.isArray(payload)?{...payload,peerSource}:{value:payload,peerSource}};
+}
+/**
  * Every end a question can reach, each moved by an explicit signal and recorded with its reason
  * (docs/plans/2026-09-23-attention-that-ends.md): `answered` by his mapped reply, `read` by his
  * own Read on a reading item, `superseded` by the replacement, `withdrawn`/`declined` by whoever
@@ -649,7 +659,7 @@ function agentMutation<T extends object>(actor:TopicActor,actionId:string,payloa
   try {
     const result=db.transaction(()=>{
       const saved=retainSessionInput({sessionId:actor.sessionId,scope:topicActorScope(actor),actionId,kind:'action',origin:'agent',
-        payload,sourceInputId:actor.inputId,sourceRunId:actor.runId,timing:retainTiming});
+        ...topicActorRetention(actor,payload),timing:retainTiming});
       retainMs=performance.now()-phaseStart;
       phaseStart=performance.now();phaseName='compute';
       if(saved.duplicate){duplicate=true;phaseName='commit';return {...(JSON.parse(saved.input.receipt_json??'{}').result??{}),duplicate:true};}
