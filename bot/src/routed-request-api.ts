@@ -211,7 +211,7 @@ export function requestApiHandler(_coordinator: RoutedRequestCoordinator | null,
         if (operation === 'topics') {
             await refuseFinishedTodoQuestions(input);
             const listHead=input.verb==='list'?await listReadHead(typeof input.cursor==='string'?input.cursor:null,request.signal):undefined;
-            return Response.json(sessions.topics(input,listHead));
+            return Response.json(await sessions.topics(input,listHead));
         }
         if (operation === 'context') return Response.json(await sessions.context(input));
         if (operation === 'ask') return Response.json(await sessions.ask(input), {status:202});

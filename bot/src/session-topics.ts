@@ -56,7 +56,16 @@ export const TOPIC_EVENT_KINDS=['topic','topic_route','topic_request','topic_que
 const MANAGEMENT_KINDS=['topic','topic_route','topic_request','topic_question','topic_answer'];
 
 export type TopicBy={kind:'agent'|'human'|'owner';sessionId?:string;inputId?:string;runId?:string};
-export type TopicActor={sessionId:number;turnId:number;inputId:string;runId:string};
+/**
+ * Who runs a topics command. A session on this machine is its own number. A session on another
+ * Concierge machine (`address`, such as `mac:486`) runs against this machine's Inbox through the
+ * authenticated peer channel: its command is retained and recorded on the Inbox session, credited
+ * to that address [decision: mac-sessions-have-parity].
+ */
+export type TopicActor={sessionId:number;turnId:number|null;inputId:string;runId:string;address?:string};
+const actorAddress=(actor:TopicActor)=>actor.address??`concierge:${actor.sessionId}`;
+/** A command's idempotency scope; a peer's input ids live in its own machine's namespace. */
+export const topicActorScope=(actor:TopicActor)=>`communication:${actor.address?`${actor.address}:`:''}${actor.inputId}`;
 /**
  * Every end a question can reach, each moved by an explicit signal and recorded with its reason
  * (docs/plans/2026-09-23-attention-that-ends.md): `answered` by his mapped reply, `read` by his
@@ -639,7 +648,7 @@ function agentMutation<T extends object>(actor:TopicActor,actionId:string,payloa
   let changeTopicId:string|null=null;
   try {
     const result=db.transaction(()=>{
-      const saved=retainSessionInput({sessionId:actor.sessionId,scope:`communication:${actor.inputId}`,actionId,kind:'action',origin:'agent',
+      const saved=retainSessionInput({sessionId:actor.sessionId,scope:topicActorScope(actor),actionId,kind:'action',origin:'agent',
         payload,sourceInputId:actor.inputId,sourceRunId:actor.runId,timing:retainTiming});
       retainMs=performance.now()-phaseStart;
       phaseStart=performance.now();phaseName='compute';
@@ -1922,18 +1931,16 @@ function assertInbox(session:SessionRow) {
   if(!sessionMetadata(session).inbox)throw new TopicError('Only the Inbox session owns topics.',403,'TOPIC_FORBIDDEN');
 }
 /** A worker may declare questions against a topic it actually holds a linked dispatch for. */
-function ownsLinkedDispatch(sessionId:number,topicId:string,declarations?:unknown) {
-  const address=`concierge:${sessionId}`;
+function ownsLinkedDispatch(address:string,topicId:string,declarations?:unknown) {
   for(const request of topicRequests(topicId))
     if(request.dispatches.some((dispatch:any)=>dispatch.targetSessionId===address))return true;
-  const commRows=db.query(`SELECT source_input_id,thread_root_input_id FROM session_communication_requests WHERE target_session_id=?`).all(sessionId) as {source_input_id:string|null;thread_root_input_id:string|null}[];
-  for(const row of commRows){
-    if(row.source_input_id&&(topicOfRoot(row.source_input_id)===topicId||topicOfRoot(rootOf(topicRow(topicId).sessionId,row.source_input_id)??row.source_input_id)===topicId))return true;
-    if(row.thread_root_input_id&&(topicOfRoot(row.thread_root_input_id)===topicId||topicOfRoot(rootOf(topicRow(topicId).sessionId,row.thread_root_input_id)??row.thread_root_input_id)===topicId))return true;
-  }
-  const peerRows=db.query(`SELECT source_input_id FROM session_peer_requests WHERE remote_session_id=?`).all(sessionId) as {source_input_id:string|null}[];
-  for(const row of peerRows){
-    if(row.source_input_id&&(topicOfRoot(row.source_input_id)===topicId||topicOfRoot(rootOf(topicRow(topicId).sessionId,row.source_input_id)??row.source_input_id)===topicId))return true;
+  const sessionId=localSessionNumber(address);
+  if(sessionId!==null){
+    const commRows=db.query(`SELECT source_input_id,thread_root_input_id FROM session_communication_requests WHERE target_session_id=?`).all(sessionId) as {source_input_id:string|null;thread_root_input_id:string|null}[];
+    for(const row of commRows){
+      if(row.source_input_id&&(topicOfRoot(row.source_input_id)===topicId||topicOfRoot(rootOf(topicRow(topicId).sessionId,row.source_input_id)??row.source_input_id)===topicId))return true;
+      if(row.thread_root_input_id&&(topicOfRoot(row.thread_root_input_id)===topicId||topicOfRoot(rootOf(topicRow(topicId).sessionId,row.thread_root_input_id)??row.thread_root_input_id)===topicId))return true;
+    }
   }
   if(Array.isArray(declarations)){
     const dispatches=new Set(topicRequests(topicId).flatMap((r:any)=>(r.dispatches??[]).map((d:any)=>String(d.requestId))));
@@ -1943,7 +1950,7 @@ function ownsLinkedDispatch(sessionId:number,topicId:string,declarations?:unknow
   }
   return false;
 }
-const byOf=(actor:TopicActor):TopicBy=>({kind:'agent',sessionId:`concierge:${actor.sessionId}`,inputId:actor.inputId,runId:actor.runId});
+const byOf=(actor:TopicActor):TopicBy=>({kind:'agent',sessionId:actorAddress(actor),inputId:actor.inputId,runId:actor.runId});
 
 function placementRoots(session:SessionRow,values:unknown,field='--root') {
   const roots=idList(values,field);
@@ -2637,6 +2644,28 @@ function followChange(topic:StoredTopic,verb:'follow'|'unfollow',named:unknown,b
     result:{topicId:topic.topicId,topic:next,followers}};
 }
 
+/**
+ * `sessions topics …` from a session on another Concierge machine, against this machine's Inbox.
+ * That machine has no Inbox of its own; on 2026-12-14 a Mac session answering a linked request
+ * from a server thread could post its answer but its question declaration was refused with "No
+ * Inbox session exists yet". Its own owner already admitted the live run; the authenticated peer
+ * channel names the machine, so the command runs here credited to `<peer>:<n>`, with the same
+ * authority a session on this machine has [decision: mac-sessions-have-parity].
+ */
+export function peerTopicsCommand(input:unknown) {
+  if(!input||typeof input!=='object'||Array.isArray(input))throw new TopicError('A peer topics command is required.');
+  const request=input as Record<string,unknown>;
+  if(Object.keys(request).some(key=>!['peer','sessionId','inputId','runId','body'].includes(key))
+    ||typeof request.peer!=='string'||!/^[a-z][a-z0-9-]{0,40}$/.test(request.peer)
+    ||typeof request.sessionId!=='string'||!/^concierge:[1-9][0-9]*$/.test(request.sessionId)
+    ||typeof request.inputId!=='string'||!request.inputId.trim()||request.inputId.length>500
+    ||typeof request.runId!=='string'||!request.runId.trim()||request.runId.length>200
+    ||!request.body||typeof request.body!=='object'||Array.isArray(request.body))throw new TopicError('Invalid peer topics command.');
+  const address=receiveSessionFromPeer(request.sessionId,request.peer);
+  if(localSessionNumber(address)!==null)throw new TopicError('A peer topics command names a session on its own machine.');
+  const inbox=inboxOrThrow();
+  return topicsCommand({sessionId:inbox.id,turnId:null,inputId:request.inputId,runId:request.runId,address},request.body);
+}
 export function topicsCommand(actor:TopicActor,body:any,listHead?:number) {
   if(typeof body?.verb==='string'&&body.verb.startsWith('area.'))return areasCommand(actor,{...body,verb:body.verb.slice(5)});
   const own=getSessionById(actor.sessionId);
@@ -2657,7 +2686,7 @@ export function topicsCommand(actor:TopicActor,body:any,listHead?:number) {
   };
   const guard=(topicId?:string)=>{
     if(inbox)return;
-    if(topicId&&['questions','read','items','detail'].includes(verb)&&ownsLinkedDispatch(actor.sessionId,topicId,body?.questions))return;
+    if(topicId&&['questions','read','items','detail'].includes(verb)&&ownsLinkedDispatch(actorAddress(actor),topicId,body?.questions))return;
     throw new TopicError('Only the Inbox session owns topics; a worker may declare questions against a topic it holds a dispatch for.',403,'TOPIC_FORBIDDEN');
   };
   switch(verb) {
@@ -2839,7 +2868,7 @@ export function topicsCommand(actor:TopicActor,body:any,listHead?:number) {
     }
     case 'follow':case 'unfollow':{
       return agentMutation(actor,actionId(),{kind:`topic-${verb}`,topicId:body?.topic_id,session:body?.session,reason:reason()},
-        ()=>followChange(topicFor(body?.topic_id),verb,body?.session,by,`concierge:${actor.sessionId}`,reason()),inboxOrThrow().id);
+        ()=>followChange(topicFor(body?.topic_id),verb,body?.session,by,actorAddress(actor),reason()),inboxOrThrow().id);
     }
     case 'pin':case 'unpin':{
       return agentMutation(actor,actionId(),{kind:`topic-${verb}`,topicId:body?.topic_id,reason:reason()},()=>{

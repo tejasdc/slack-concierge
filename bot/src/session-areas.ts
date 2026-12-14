@@ -2,7 +2,7 @@ import {randomUUID} from 'node:crypto';
 import {db,getSessionById} from './state';
 import {CURRENT_INBOX_ID_SQL} from './inbox-lineage-sql';
 import {recordSessionEvent,retainSessionInput,sessionMetadata} from './session-inputs';
-import type {TopicActor} from './session-topics';
+import {topicActorScope,type TopicActor} from './session-topics';
 
 export class AreaError extends Error {
   constructor(message:string,readonly status=400,readonly code='AREA_ERROR'){super(message);}
@@ -129,7 +129,7 @@ export function areasCommand(actor:TopicActor,body:any){
     payload={action:verb,left,right,origin,reason,at};result={left,right};
   } else throw new AreaError('Unknown area command.');
   return db.transaction(()=>{
-    const saved=retainSessionInput({sessionId:actor.sessionId,scope:`communication:${actor.inputId}`,actionId,
+    const saved=retainSessionInput({sessionId:actor.sessionId,scope:topicActorScope(actor),actionId,
       kind:'action',origin:'agent',payload:{kind:`area-${verb}`,...payload},sourceInputId:actor.inputId,sourceRunId:actor.runId});
     if(saved.duplicate)return {...JSON.parse(saved.input.receipt_json??'{}').result,duplicate:true};
     recordSessionEvent({eventId:`area-change:${saved.input.id}`,sessionId:actor.sessionId,inputId:saved.input.id,

@@ -124,7 +124,7 @@ import {workThread} from './session-fit';
 import {sessionMutuals,mutualLift} from './session-mutuals';
 import {commitWork,originInput} from './commit-work';
 import {isThreadHouse} from './thread-houses';
-import {appendAgentReportObservation,closeQuestionsAnsweredByTodosSoon,createTopicByHuman,fileServiceNotices,inboxAttention,inboxMarkThrough,openAgentReport,refreshRootMemo,replyTargets,topicEntries,topicHumanAction,verifiedHumanConversation,topicOfRoot,reopenThreadForHisMessage,TopicError,validateReviewSelection,peerSessionView} from './session-topics';
+import {appendAgentReportObservation,closeQuestionsAnsweredByTodosSoon,createTopicByHuman,fileServiceNotices,inboxAttention,inboxMarkThrough,openAgentReport,refreshRootMemo,replyTargets,peerTopicsCommand,topicEntries,topicHumanAction,verifiedHumanConversation,topicOfRoot,reopenThreadForHisMessage,TopicError,validateReviewSelection,peerSessionView} from './session-topics';
 import {containingProject,projectCoordinates,sessionProject,sessionProjects} from './session-projects';
 import {expandHome,isSensitiveWorkspacePath,readWorkspaceFile,WorkspaceFileError,type WorkspaceFile} from './workspace-files';
 import {PeerError} from './session-peers';
@@ -6165,6 +6165,12 @@ ${input.text}`;
         else if(request.method==='POST'&&parts[1]==='project-notices'&&parts.length===2&&this.projectSetup)result=this.projectSetup.acceptNotice(body);
         else if(request.method==='POST'&&parts[1]==='links'&&parts.length===2&&this.peerLinks)result=await this.peerLinks.receive(body);
         else if(request.method==='POST'&&parts[1]==='lab'&&parts.length===2&&this.selfMachine==='cloud')result=await peerLabRequest(body);
+        else if(request.method==='POST'&&parts[1]==='topics'&&parts.length===2&&this.selfMachine==='cloud'){
+          if(request.headers.get('x-concierge-verified-peer')!=='1')
+            throw new SessionOwnerError('Peer topics commands require an authenticated peer.',403,'PEER_UNAUTHORIZED');
+          peers.client(object(body).peer);
+          result=peerTopicsCommand(body);
+        }
         else if(parts[1]==='operations'&&this.projectSetup){
           if(request.method==='POST'&&parts.length===2)result=await this.projectSetup.receive(body);
           else if(request.method==='GET'&&parts.length===3)result=this.projectSetup.receipt(parts[2]!);

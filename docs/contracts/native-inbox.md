@@ -478,7 +478,13 @@ Only the Inbox session's admitted live run may change topics. A worker session m
 so it can declare questions against its own work; anything else is 403 `TOPIC_FORBIDDEN`.
 Every mutation is retained under scope `communication:<sourceInputId>` with its
 `--action-id`, exactly like `post` and `thread`: a duplicate returns the first receipt and
-a changed payload conflicts. `--expected-revision N` refuses with 409
+a changed payload conflicts. A session on a machine without an Inbox (the Mac) runs the
+same commands against the server's Inbox: its owner admits the live run, then carries the
+command over the authenticated peer channel (`POST /sessions/v1/peers/topics`), where it is
+retained on the Inbox session under scope `communication:<peer>:<n>:<sourceInputId>` and
+credited to `<peer>:<n>` (such as `mac:486`), with the same authority as a server session
+[decision: mac-sessions-have-parity]. Until 2026-12-14 the Mac answered such a call itself with
+"No Inbox session exists yet". `--expected-revision N` refuses with 409
 `TOPIC_REVISION_STALE` when the topic moved on. His own rename wins: an agent rename after
 a human one is refused with 409 `TOPIC_TITLE_HUMAN` unless `--reason` says `human-approved`.
 
