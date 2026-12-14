@@ -279,11 +279,20 @@ export function settleThreadReplyNotification(sessionId:number,reply:SettlingRep
   })();
 }
 
-/** His notify-me in this topic is waiting for dispatched work, so a new post cannot spend it.
- * On Dec 13 the router posted the how-to he asked for while the arm waited for the Canvas
- * agent's build, and nothing rang; posting there must say whether it is the answer. */
-export function notificationHeldForDispatchedWork(sessionId:number,topicId:string):boolean {
-  return pendingInputs(sessionId,topicId).some(inputId=>dispatchesForInput(sessionId,topicId,inputId).work.length>0);
+/** His notify-me requests in this thread that wait for still-open dispatched work. A post there
+ * must declare answer or update: on Dec 13 the router posted the how-to he asked for while the
+ * request waited for the Canvas agent's build, and nothing rang. A router-only answer needs no
+ * declaration because routing's outcome already spends the request on it. */
+export function unsentThreadNotifications(sessionId:number,topicId:string,root:string):string[] {
+  return pendingInputs(sessionId,topicId).filter(inputId=>inboxThreadRoot(sessionId,inputId)===root
+    &&dispatchesForInput(sessionId,topicId,inputId).work.some(dispatch=>dispatch!==null&&dispatch.outcome===null));
+}
+
+/** One notify-me, one notification: a post declared as his answer fulfils the waiting requests,
+ * so the later settling reply arrives quietly (ChatGPT Pro design critique, 2026-12-13). */
+export function fulfilThreadNotifications(sessionId:number,inputIds:readonly string[],postId:string):void {
+  for(const inputId of inputIds)db.query(`UPDATE inbox_thread_notifications SET consumed_by_message_id=?,consumed_at=CURRENT_TIMESTAMP
+    WHERE input_id=? AND inbox_session_id=? AND consumed_by_message_id IS NULL`).run(postId,inputId,sessionId);
 }
 
 export function settleRouterNotification(sessionId:number,inputId:string,root:string,postId:string|null,eventId:string,runId:string|null) {

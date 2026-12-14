@@ -88,7 +88,7 @@ import {endSignInDrills,startSignInDrill} from './signin-hold';
 import {cancelWatch,listWatches,registerWatch} from './watches';
 import {inspectWatchPair,reconcileWatchPair} from './watch-custody';
 import {boardCommand,type BoardActor,type BoardInput} from './commons-board-service';
-import {notifyAgentPost,messageAlreadyNotified,notificationHeldForDispatchedWork} from './thread-notifications';
+import {notifyAgentPost,messageAlreadyNotified,unsentThreadNotifications,fulfilThreadNotifications} from './thread-notifications';
 import {acceptHandoff,handoffObligations,proposeHandoff,reconcileWithdrawnHandoffQueues,supersededAddress,supersededBy,withdrawHandoff,withdrawnSuccessor} from './session-handoff';
 import {askAsideOnce} from './session-asides';
 import {awaitingOutside} from './storage-observation';
@@ -1457,8 +1457,10 @@ export class SessionCommunicationCoordinator {
                 if(opening?.origin==='service'&&JSON.parse(opening.payload_json).alreadyPostedInThread===true)
                     throw new Error('The agent already posted this return in its named thread. Do not relay it from the Inbox; nothing was posted.');
             }
-            if(topicId&&!input.notify&&!input.keep_working&&notificationHeldForDispatchedWork(session.id,topicId))
-                throw new Error("Tejas asked to be notified in this thread, and that notification is waiting for the agent work sent from his message, so this post would not reach his phone. If this post is the answer he asked for, retry with --notify (it rings now; the waiting notification still rings when that work settles). If it is only an update, retry with --keep-working. Nothing was posted.");
+            // Lab and service publications carry no flags and are never his requested answer.
+            const unsent=topicId&&!publication?unsentThreadNotifications(session.id,topicId,rootInputId):[];
+            if(unsent.length&&!input.notify&&!input.keep_working)
+                throw new Error("Tejas asked to be notified in this thread, and that notification is waiting for agent work sent from his message, so this post would not reach his phone. If this post is the answer he asked for, retry with --notify (it rings now and uses up his notify-me, so later work arrives quietly). If it is only an update, retry with --keep-working. Nothing was posted.");
             const messageId=`post:${saved.input.id}`;
             const receipt={messageId,thread:input.thread,inputId:rootInputId,...(attachments.length?{attachments}:{}),...(topicId?{topicId}:{})};
             const promisesAnswer=postPromisesAnswer(text);
@@ -1478,6 +1480,7 @@ export class SessionCommunicationCoordinator {
                 payload:{text,...(!namedTopic?{replyToMessage:{kind:'message',sessionId:`concierge:${session.id}`,messageId:input.thread}}:{}),
                     postedBy:saved.input.id,...(router?{}:{postedBySession:`concierge:${own.id}`}),postSource:{inputId:sourceInputId,runId:nativeRunId(actor.turn)},...(attachments.length?{attachments}:{})}});
             if(input.notify)notifyAgentPost(session.id,rootInputId,messageId,text,true,nativeRunId(actor.turn));
+            if(input.notify&&unsent.length)fulfilThreadNotifications(session.id,unsent,messageId);
             // Post and release: a deliberate reply ends the router's declared work on the
             // inputs it covers, unless it said it keeps working.
             if(!input.keep_working&&router)releaseFocusForPost(session,rootInputId,topicId);

@@ -171,6 +171,17 @@ try{
  assert.equal(communication.post({...notice,source:childRun.source,action_id:"child-notice"}).duplicate,true);
  const directRings=rings().slice(6);
  assert.deepEqual(directRings,[]);
+ // Dec 13: "just notify me how to do this while you build ... in the background". The router's
+ // declared answer rings once and fulfils the notify-me; the build's later final stays quiet.
+ const howTo=capture('Notify me how to do this while you build it in the background.');place(howTo);
+ await communication.ask({source:router.source,action_id:'dispatch-howto',address:target.session.address,thread:howTo,summary:'Build it',text:'Build it.',transcriptCorrections:[],requestedEffect:'work'});await communication.idle();
+ const ringsBeforeHowTo=rings().length;
+ assert.throws(()=>communication.post({source:router.source,action_id:'howto-undeclared',thread:howTo,text:'Do this now: open Sessions.'}),/retry with --notify/);
+ assert.equal(db.query('SELECT consumed_by_message_id FROM inbox_thread_notifications WHERE input_id=?').get(howTo).consumed_by_message_id,null,'A refused post leaves the notify-me waiting');
+ const howToPost=communication.post({source:router.source,action_id:'howto-answer',thread:howTo,text:'Do this now: open Sessions.',notify:true});
+ assert.equal(rings().length,ringsBeforeHowTo+1,'The declared answer rings once');
+ assert.equal(rings().at(-1).postId,howToPost.post.messageId);
+ assert.equal(db.query('SELECT consumed_by_message_id FROM inbox_thread_notifications WHERE input_id=?').get(howTo).consumed_by_message_id,howToPost.post.messageId,'The declared answer fulfils the notify-me');
  assert.throws(()=>communication.post({...notice,source:worker.source,action_id:"foreign-promise",promise_request:parent.request_id}),error=>/without a matching open Inbox request/.test(String(error))&&!String(error).includes(usableRequest));
  assert.equal(communication.inspect(parent.request_id).outcome,null);
  assert.equal(communication.inspect(child.request_id).outcome,null);
