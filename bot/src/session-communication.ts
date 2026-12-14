@@ -1480,7 +1480,7 @@ export class SessionCommunicationCoordinator {
                 payload:{text,...(!namedTopic?{replyToMessage:{kind:'message',sessionId:`concierge:${session.id}`,messageId:input.thread}}:{}),
                     postedBy:saved.input.id,...(router?{}:{postedBySession:`concierge:${own.id}`}),postSource:{inputId:sourceInputId,runId:nativeRunId(actor.turn)},...(attachments.length?{attachments}:{})}});
             if(input.notify)notifyAgentPost(session.id,rootInputId,messageId,text,true,nativeRunId(actor.turn));
-            if(input.notify&&unsent.length)fulfilThreadNotifications(session.id,unsent,messageId);
+            if(input.notify&&unsent.length&&messageAlreadyNotified(session.id,messageId))fulfilThreadNotifications(session.id,unsent,messageId);
             // Post and release: a deliberate reply ends the router's declared work on the
             // inputs it covers, unless it said it keeps working.
             if(!input.keep_working&&router)releaseFocusForPost(session,rootInputId,topicId);
