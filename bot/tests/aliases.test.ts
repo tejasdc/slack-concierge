@@ -28,7 +28,7 @@ describe("provider aliases", () => {
     expect(selectProviderForComparison({ sourceProvider: "claude-code" })).toEqual({
       alias: "cx",
       provider: "codex",
-      model: "gpt-6.2-astra",
+      model: "gpt-6.3-astra",
       reasoning_effort: "medium",
       source: "comparison_counterpart",
     });
@@ -71,7 +71,7 @@ describe("provider aliases", () => {
     expect(providerAliasFromText("@cx do it", { topLevel: true })).toMatchObject({
       alias: "cx",
       provider: "codex",
-      model: "gpt-6.2-astra",
+      model: "gpt-6.3-astra",
       reasoning_effort: "medium",
     });
     expect(providerAliasFromText("@cx-fast do it", { topLevel: true })).toMatchObject({
@@ -93,16 +93,16 @@ describe("provider aliases", () => {
 
   test("pins the Codex default model and effort in the alias table", () => {
     // The default must not depend on the host CLI's model_reasoning_effort.
-    expect(PROVIDER_ALIASES.cx).toEqual({ provider: "codex", model: "gpt-6.2-astra" });
+    expect(PROVIDER_ALIASES.cx).toEqual({ provider: "codex", model: "gpt-6.3-astra" });
     expect(resolveProviderAlias("cx")).toEqual({
       alias: "cx",
       provider: "codex",
-      model: "gpt-6.2-astra",
+      model: "gpt-6.3-astra",
       reasoning_effort: "medium",
     });
     expect(resolveProviderDefault("codex")).toMatchObject({
       alias: "cx",
-      model: "gpt-6.2-astra",
+      model: "gpt-6.3-astra",
       reasoning_effort: "medium",
     });
     // Nothing configured resolves to DEFAULT_PROVIDER_ALIAS, not to Codex.
@@ -139,7 +139,7 @@ describe("provider aliases", () => {
     });
     expect(stripProviderAliases("@cx-sol-xhigh run it")).toBe("run it");
     expect(resolveProviderDefault("cx-high")).toMatchObject({
-      alias: "cx", model: "gpt-6.2-astra", reasoning_effort: "high",
+      alias: "cx", model: "gpt-6.3-astra", reasoning_effort: "high",
     });
   });
 
@@ -364,7 +364,7 @@ describe("selectProviderForTurn", () => {
     // The Claude channel default must not leak across the override; the
     // overridden provider supplies its own alias-table default instead.
     expect(selection.selectedModel).not.toBe("claude-haiku-5-5");
-    expect(selection.selectedModel).toBe("gpt-6.2-astra");
+    expect(selection.selectedModel).toBe("gpt-6.3-astra");
     expect(selection.selectedReasoningEffort).toBe("medium");
   });
 });

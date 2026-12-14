@@ -116,8 +116,12 @@ for(const phrase of ['Use GPT-6.1 Sol','Use Sol 6.1','Use gpt-6.1-sol']){
   text=phrase;assert.equal(humanChoseThinkingModel('human',CURRENT_SOL_MODEL),false,phrase);
   assert.equal(humanChoseThinkingModel('human','gpt-6.1-sol'),true,phrase);
 }
-for(const phrase of ['Get Astra on this','Use GPT-6.2 Astra','Use Astra 6.2',`Use ${CURRENT_ASTRA_MODEL}`]){
+for(const phrase of ['Get Astra on this','Use GPT-6.3 Astra','Use Astra 6.3',`Use ${CURRENT_ASTRA_MODEL}`]){
   text=phrase;assert.equal(humanChoseTopModel('human',CURRENT_ASTRA_MODEL),true,phrase);
+}
+for(const phrase of ['Use GPT-6.2 Astra','Use Astra 6.2','Use gpt-6.2-astra']){
+  text=phrase;assert.equal(humanChoseTopModel('human',CURRENT_ASTRA_MODEL),false,phrase);
+  assert.equal(humanChoseTopModel('human','gpt-6.2-astra'),true,phrase);
 }
 for(const phrase of ['Use GPT-6 Astra','Use gpt-6-astra']){
   text=phrase;assert.equal(humanChoseTopModel('human',CURRENT_ASTRA_MODEL),false,phrase);

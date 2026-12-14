@@ -209,7 +209,7 @@ Model aliases:
 | `cc-api` | Claude Code on the [API-credit route](PROVIDER-USAGE.md#claude-api-credit-route) | `claude-opus-5-5` |
 | `cc-api-sonnet` | Claude Code on the API-credit route | `claude-sonnet-5-5` |
 | `cx`, `cx-sol` | Codex | `gpt-6.2-sol` |
-| `cx-astra` | Codex | `gpt-6.2-astra` |
+| `cx-astra` | Codex | `gpt-6.3-astra` |
 | `cx-terra`, `cx-medium` | Codex | `gpt-6.1-terra` |
 | `cx-luna`, `cx-fast` | Codex | `gpt-6-luna` |
 | `google` | Antigravity | `gemini-4-argon-medium` |
@@ -239,6 +239,8 @@ but no live turn ran because both accounts' weekly allowance was spent that day.
 spends the same cap; Concierge treats every `claude-fable-*` name as Fable. Sessions
 already bound to an older name keep it, keep their readable name, and keep their place
 in the Claude usage fallback chain.
+
+**The 2026-12-14 move.** Astra is GPT-6.3 Astra (released 2026-12-11); it needs Codex CLI 0.177.4 or newer (0.166.0 refuses it). `isAstraModel` is now a pattern over every Astra version (`gpt-<version>-astra`, no suffix), not a list, and the ledger queries use the same rule through one exported SQL predicate, so a retired `gpt-6.2-astra` or `gpt-6-astra` session stays gated and the next version needs no edit. Before this, the installed gate listed only 6.2 and 6, so a 6.3 start bypassed every Astra check. Sol, Terra and Luna did not move.
 
 **The 2026-11-18 move.** GPT-6.2 Astra and GPT-6.2 Sol (released 2026-11-17) replaced
 GPT-6 Astra and GPT-6.1 Sol after live turns on both ran on the server's Codex CLI
@@ -901,7 +903,7 @@ Model roles for both directions:
 | `cx`, `cx-sol` | `gpt-6.2-sol` | Substantial but well-scoped implementation, at the default `medium` effort. |
 | `cx-medium` | `gpt-6.1-terra` | Balanced quality, latency, and cost. |
 | `cx-fast` | `gpt-6-luna` | Mechanical edits, reproductions, and checking stated claims. |
-| `cx-astra` | `gpt-6.2-astra` | Read-only investigator after three reports or failed fixes and an unavailable or unhelpful ChatGPT Pro answer, or by Tejas's explicit choice. |
+| `cx-astra` | `gpt-6.3-astra` | Read-only investigator after three reports or failed fixes and an unavailable or unhelpful ChatGPT Pro answer, or by Tejas's explicit choice. |
 
 Concierge starts Claude helpers on Sonnet and Codex helpers on Luna by default;
 explicit child choices still win. Agent-created Fable/Astra sessions and handoffs

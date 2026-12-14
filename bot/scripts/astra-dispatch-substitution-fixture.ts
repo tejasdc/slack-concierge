@@ -95,7 +95,8 @@ try{
   // Every Astra id ever bound passes the one predicate, and a session still bound to the retired id stays gated.
   const {isAstraModel}=await import('../src/aliases');
   assert.equal(isAstraModel('gpt-6-astra'),true);
-  assert.equal(isAstraModel('gpt-6.2-astra'),true);
+  for(const id of ['gpt-6.2-astra','gpt-6.3-astra','gpt-7-astra'])assert.equal(isAstraModel(id),true,id);
+  for(const id of ['astra','gpt-6.3-astra-mini','gpt-6.2-sol','',null,undefined])assert.equal(isAstraModel(id as any),false,String(id));
   assert.equal(isAstraModel(SOL),false);
   const retired=start('agent',{});
   assert.equal(dispatchModelForTurn({sessionId:session.id,turnId:retired.turn,inputId:retired.input.id,model:'gpt-6-astra',

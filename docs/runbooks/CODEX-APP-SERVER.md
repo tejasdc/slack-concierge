@@ -32,6 +32,7 @@ a few seconds (503 `RUNNER_NOT_LISTENING`); that gap is not an outage
 
 - **Install channel:** standalone only. The redundant global npm package was removed on 2026-08-24. Do not add npm, Homebrew, or another parallel Codex installation on this host.
 - **Minimum version 0.166.0:** the history guard needs Codex to report each command's own folder to its pre-command hook, which Codex does from 0.166.0 (openai/codex #57198). Earlier versions report the session's folder, so a local-only amend in another repository was refused on 2026-11-12. The server staged 0.166.0 that day; the App Server picks it up at its next restart.
+- **Target version 0.177.4:** both machines move to it because GPT-6.3 Astra is served only to 0.177.4 or newer (0.166.0 refuses `gpt-6.3-astra`; a live `exec -m gpt-6.3-astra` on 0.177.4 answered, 2026-12-14). It is staged and activated through the same paths below. The project-trust acceptance check passed on it (`supportsTrust` true, no provider requests, project layer loaded on fresh and resumed runs, explicit untrusted refused), and upstream's pre-command hook still reports a local command's own folder.
 - **Discovery:** the interactive standalone CLI may check for and offer a new version. No repository-owned systemd timer checks for Codex releases.
 - **Staging:** accepting the standalone CLI prompt or manually running the official installer updates the versioned package tree and `current`. It does not activate the new App Server binary.
 - **Activation:** explicit source-bound `sessions codex-maintenance` from an independent outside CLI worker; see [runtime maintenance](#source-bound-runtime-maintenance). It closes admission, defers active shared work, uses the supported native graceful-only drain and reopens only after replacement/API proof. Ordinary deployment preserves the loaded daemon.
@@ -119,6 +120,8 @@ Repeat the topology and version checks, then stop. Do not run `daemon restart` m
 Use the source-bound operation below for the verified supported native runtime. Do not substitute the built-in updater or `daemon stop/restart`, whose forced deadline can interrupt accepted work.
 
 ## Source-bound runtime maintenance
+
+Runtime maintenance accepts exactly two loaded daemon versions, `codex-cli 0.166.0` and `codex-cli 0.177.4` (the exported set in `bot/src/runner-provider-accounts.ts`; exact match, not a range): 0.166.0 is loaded while the upgrade is staged and 0.177.4 after it. Upstream's [App Server shutdown-signal handling](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server/src/lib.rs) is byte-identical between rust-v0.166.0 and rust-v0.177.4 (SIGHUP graceful-only, SIGTERM forceable), so the same procedure applies to both. Any other version is refused as unsupported.
 
 Run from an independent `sessions ask --outside` worker, with that worker's own exact live source
 input/run, stable action and the full source commit that the installed runner must contain:

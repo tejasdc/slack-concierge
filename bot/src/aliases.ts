@@ -42,7 +42,12 @@ const CLAUDE_MODELS = {
   haiku: "claude-haiku-5-5",
 } as const;
 
-// Astra and Sol are on GPT-6.2 (released 2026-11-17; live turns on both succeeded on the
+// Astra is on GPT-6.3 (released 2026-12-11). Codex with a ChatGPT login serves it only to Codex CLI
+// 0.177.4 or newer: 0.166.0 refuses it as "not supported when using Codex with a ChatGPT
+// account", while 0.177.4 answered a live `exec -m gpt-6.3-astra` on 2026-12-14. Both machines move
+// to 0.177.4 through the staged runtime-maintenance path; no newer Sol, Terra or Luna exists.
+//
+// Sol is on GPT-6.2 (released 2026-11-17; live turns on both succeeded on the
 // server's Codex CLI 0.166.0 on 2026-11-18, and the rollouts show the served model was
 // exactly the requested one). Terra is on GPT-6.1 (released 2026-10-26; it needs Codex CLI
 // 0.159 or newer) and Luna stays on GPT-6.
@@ -56,20 +61,25 @@ const CLAUDE_MODELS = {
 // the CLI version first. It is still the true answer for `gpt-6-terra`, which no
 // version accepts.
 const CODEX_MODELS = {
-  astra: "gpt-6.2-astra",
+  astra: "gpt-6.3-astra",
   sol: "gpt-6.2-sol",
   terra: "gpt-6.1-terra",
   luna: "gpt-6-luna",
 } as const;
 
-/** Every Astra id ever bound, newest first. A session bound to a retired one keeps running on it and stays gated. */
-export const ASTRA_MODEL_IDS = [CODEX_MODELS.astra, "gpt-6-astra"] as const;
-/** The one question every Astra gate asks; a new Astra version is one edit to `CODEX_MODELS` and the list above. */
+/**
+ * The one question every Astra gate asks: any Astra of any version, current or retired, so a session
+ * bound to an older one stays gated and a future version needs no list edit. Suffixed ids
+ * ("gpt-6.3-astra-mini") are not Astra.
+ */
+const ASTRA_MODEL_PATTERN = /^gpt-\d+(?:\.\d+)*-astra$/;
 export function isAstraModel(model: string | null | undefined): boolean {
-  return !!model && (ASTRA_MODEL_IDS as readonly string[]).includes(model);
+  return !!model && ASTRA_MODEL_PATTERN.test(model);
 }
-/** The same list as a SQL `IN (...)` body; the ids are repository constants, never input. */
-export const ASTRA_MODEL_SQL_LIST = ASTRA_MODEL_IDS.map(id => `'${id}'`).join(",");
+/** The same rule as a SQL predicate on a column expression; the column is a repository constant, never input. */
+export function astraModelSqlPredicate(column: string): string {
+  return `(${column} GLOB 'gpt-[0-9]*-astra' AND ${column} NOT GLOB 'gpt-*[^0-9.]*-astra')`;
+}
 /** Current Astra and Sol ids, for the gate, its fallback and the launchers' refusal text. */
 export const CURRENT_ASTRA_MODEL: string = CODEX_MODELS.astra;
 export const CURRENT_SOL_MODEL: string = CODEX_MODELS.sol;
@@ -79,7 +89,7 @@ export const TOP_MODEL_CHOICES = [CLAUDE_MODELS.fable, CODEX_MODELS.astra] as co
 export type TopModelChoice = typeof TOP_MODEL_CHOICES[number];
 /** Exact current models whose explicit human choice exempts an implementation-edit prompt. */
 export const THINKING_MODEL_CHOICES = [CLAUDE_MODELS.opus,CLAUDE_MODELS.opus1m,CLAUDE_MODELS.fable,CODEX_MODELS.sol,CODEX_MODELS.astra,
-  'claude-opus-5','claude-fable-5-1','gpt-6.1-sol','gpt-6-astra','gpt-6-sol','gpt-5.6-sol'] as const;
+  'claude-opus-5','claude-fable-5-1','gpt-6.1-sol','gpt-6.2-astra','gpt-6-astra','gpt-6-sol','gpt-5.6-sol'] as const;
 /** Current helper defaults, read here so no launcher names a model of its own. */
 export const DEFAULT_CLAUDE_SUBAGENT_MODEL = CLAUDE_MODELS.sonnet;
 export const SMALLEST_CLAUDE_MODEL = CLAUDE_MODELS.haiku;
@@ -129,7 +139,7 @@ const MODEL_LABELS: Record<SelectableModel, string> = {
   "gpt-6.2-sol": "GPT-6.2 Sol",
   "gpt-6-luna": "GPT-6 Luna",
   "gpt-6.1-terra": "GPT-6.1 Terra",
-  "gpt-6.2-astra": "GPT-6.2 Astra",
+  "gpt-6.3-astra": "GPT-6.3 Astra",
   "gemini-3.8-flash-high": "Gemini 3.8 Flash (High)",
   "gemini-4-argon-high": "Gemini 4 Argon (High)",
   "gemini-4-argon-medium": "Gemini 4 Argon (Medium)",
@@ -153,6 +163,7 @@ const RETIRED_MODEL_LABELS: Record<string, string> = {
   "claude-haiku-4-5-20251001": "Claude Haiku 4.5",
   "gpt-6-sol": "GPT-6 Sol",
   "gpt-6.1-sol": "GPT-6.1 Sol",
+  "gpt-6.2-astra": "GPT-6.2 Astra",
   "gpt-6-astra": "GPT-6 Astra",
   "gpt-5.6-terra": "GPT-5.6 Terra",
 };
