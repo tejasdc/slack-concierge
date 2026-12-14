@@ -8,9 +8,24 @@ const binding={operationId:`runtime:${'a'.repeat(40)}`,sourceInputId:'input',sou
 const old={pid:11,startTicks:'111',bootId:'boot'},replacement={pid:12,startTicks:'112',bootId:'boot'};
 let live=true,nativeIdle=false,masked=false,starts=0,signals=0,proofs=0;
 let state:RuntimeMaintenanceState={binding,phase:'waiting'},durable=structuredClone(state);
-const services:RuntimeMaintenanceServices={persist(){durable=structuredClone(state);},snapshot:async()=>live?{identity:old,masked:false,supported:true}:masked?{identity:replacement,masked:true,supported:true}:null,
-  alive:identity=>identity.pid===old.pid&&live,nativeIdle:async()=>nativeIdle,
+const OLD='codex-cli 0.166.0',NEW='codex-cli 0.177.4';
+const services:RuntimeMaintenanceServices={persist(){durable=structuredClone(state);},snapshot:async()=>live?{identity:old,masked:false,supported:true,version:OLD}:masked?{identity:replacement,masked:true,supported:true,version:NEW}:null,
+  alive:identity=>identity.pid===old.pid&&live,nativeIdle:async()=>nativeIdle,stagedVersion:async()=>NEW,
   signal(identity){assert.deepEqual(identity,old);signals++;},start:async()=>{starts++;masked=true;},prove:async identity=>{assert.deepEqual(identity,replacement);proofs++;}};
+{
+  // 2026-12-14: a masked daemon still on the old version is not the upgraded replacement. It is
+  // idle-checked and drained like any other generation, and never recorded applied as it stands.
+  let oldAlive=true,drained=0,proved=0;const upgrade:RuntimeMaintenanceState={binding,phase:'waiting'};
+  const maskedOld={...services,persist(){},snapshot:async()=>oldAlive?{identity:old,masked:true,supported:true,version:OLD}:null,
+    alive:(identity:typeof old)=>identity.pid===old.pid&&oldAlive,nativeIdle:async()=>true,
+    signal(){drained++;},start:async()=>{},prove:async()=>{proved++;}};
+  await progressRuntimeMaintenance(upgrade,maskedOld);
+  assert.equal(upgrade.phase,'draining');assert.equal(drained,1);assert.equal(proved,0);assert.deepEqual(upgrade.original,old);
+  // A replacement that comes back on the wrong version is uncertain, never applied.
+  oldAlive=false;
+  await progressRuntimeMaintenance(upgrade,{...maskedOld,snapshot:async()=>({identity:replacement,masked:true,supported:true,version:OLD})});
+  assert.equal(upgrade.phase,'uncertain');assert.match(upgrade.detail??'',/not the staged codex-cli 0\.177\.4/);assert.equal(proved,0);
+}
 await progressRuntimeMaintenance(state,services);assert.equal(signals,0);assert.equal(state.phase,'waiting');
 nativeIdle=true;await progressRuntimeMaintenance(state,services);assert.equal(state.phase,'draining');assert.equal(signals,1);
 // A native turn racing the idle snapshot is drained by the native receiver, never force-stopped.
@@ -30,7 +45,7 @@ assert.equal(state.phase,'uncertain');const before=starts;
 await progressRuntimeMaintenance(state,services);assert.equal(state.phase,'applied');assert.equal(starts,before);
 // A reused PID/start tick mismatch never signals the unrelated replacement.
 live=false;masked=false;state={binding,phase:'draining',original:old};const beforeSignals=signals;
-await progressRuntimeMaintenance(state,{...services,snapshot:async()=>({identity:{...old,startTicks:'different'},masked:false,supported:true})});
+await progressRuntimeMaintenance(state,{...services,snapshot:async()=>({identity:{...old,startTicks:'different'},masked:false,supported:true,version:OLD})});
 assert.equal(state.phase,'uncertain');assert.equal(signals,beforeSignals);
 // Provider proof failure cannot be reported applied.
 masked=true;state={binding,phase:'starting',original:old};
