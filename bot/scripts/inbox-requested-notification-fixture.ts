@@ -60,7 +60,9 @@ try{
  await communication.idle();const worker=run();
  const rings=()=>db.query("SELECT event_id,created_at,payload_json FROM session_owner_events WHERE kind='needs_you' AND json_extract(payload_json,'$.requestedNotification')=1 ORDER BY sequence")
    .all().map((row:any)=>({...JSON.parse(row.payload_json),eventId:row.event_id,createdAtUtc:row.created_at}));
- communication.post({source:router.source,action_id:'acknowledgement',thread:root,text:'I have sent this to the working agent.'});
+ // Dec 13: an undeclared post while his notify-me waits for dispatched work would land silently.
+ assert.throws(()=>communication.post({source:router.source,action_id:'undeclared',thread:root,text:'Do this now: open Sessions.'}),/retry with --notify.*--keep-working/s);
+ communication.post({source:router.source,action_id:'acknowledgement',thread:root,text:'I have sent this to the working agent.',keep_working:true});
  assert.equal(rings().length,0,'Router acknowledgement leaves pending dispatched result quiet');
  assert.equal(hasPendingThreadNotification(inboxId,root),true);
  const progress={source:worker.source,action_id:"progress",request_id:request.request_id,text:"Still investigating.",final:false};
@@ -169,6 +171,17 @@ try{
  assert.equal(communication.post({...notice,source:childRun.source,action_id:"child-notice"}).duplicate,true);
  const directRings=rings().slice(6);
  assert.deepEqual(directRings,[]);
+ // Dec 13: "just notify me how to do this while you build ... in the background". The router's
+ // declared answer rings once and fulfils the notify-me; the build's later final stays quiet.
+ const howTo=capture('Notify me how to do this while you build it in the background.');place(howTo);
+ await communication.ask({source:router.source,action_id:'dispatch-howto',address:target.session.address,thread:howTo,summary:'Build it',text:'Build it.',transcriptCorrections:[],requestedEffect:'work'});await communication.idle();
+ const ringsBeforeHowTo=rings().length;
+ assert.throws(()=>communication.post({source:router.source,action_id:'howto-undeclared',thread:howTo,text:'Do this now: open Sessions.'}),/retry with --notify/);
+ assert.equal(db.query('SELECT consumed_by_message_id FROM inbox_thread_notifications WHERE input_id=?').get(howTo).consumed_by_message_id,null,'A refused post leaves the notify-me waiting');
+ const howToPost=communication.post({source:router.source,action_id:'howto-answer',thread:howTo,text:'Do this now: open Sessions.',notify:true});
+ assert.equal(rings().length,ringsBeforeHowTo+1,'The declared answer rings once');
+ assert.equal(rings().at(-1).postId,howToPost.post.messageId);
+ assert.equal(db.query('SELECT consumed_by_message_id FROM inbox_thread_notifications WHERE input_id=?').get(howTo).consumed_by_message_id,howToPost.post.messageId,'The declared answer fulfils the notify-me');
  assert.throws(()=>communication.post({...notice,source:worker.source,action_id:"foreign-promise",promise_request:parent.request_id}),error=>/without a matching open Inbox request/.test(String(error))&&!String(error).includes(usableRequest));
  assert.equal(communication.inspect(parent.request_id).outcome,null);
  assert.equal(communication.inspect(child.request_id).outcome,null);
