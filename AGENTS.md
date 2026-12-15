@@ -11,6 +11,11 @@ wording and Tejas's quoted reasons as dated evidence, not current operating auth
 
 ## Work and delivery
 
+- The signed Mac Messages reader supports an optional, exact direct-chat Tapback
+  metadata read through the existing Mac Messages request path. See
+  [Reading his texts](docs/runbooks/ROUTER-ACTIONS.md#reading-his-texts-mac)
+  for scope, coverage and release verification.
+
 - Tejas deprecated Slack as a product surface on September 15, 2026 (inputs
   `1789490232.840229` and `1789490293.092859`). Do not build Slack features,
   preserve Slack parity, run Slack-specific tests or sandboxes, or treat historical
