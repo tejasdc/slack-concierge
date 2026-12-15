@@ -150,11 +150,25 @@ case "${1:-}" in
     shift
     exec bun run "$BOT_DIR/scripts/router-agent-report.$ROUTER_SUFFIX" "$@"
     ;;
-  messages)
+  messages|messages-tapbacks)
     # His texts on the Mac, with login codes, reset texts and sign-in links withheld; agents may
     # not open the Messages database themselves.
+    message_action=$1
     shift
-    exec bun run "$BOT_DIR/scripts/messages-read.$ROUTER_SUFFIX" "$@"
+    message_reader="$BOT_DIR/scripts/messages-read.$ROUTER_SUFFIX"
+    if [ "$message_action" = messages-tapbacks ]; then set -- --tapbacks "$@"; fi
+    for message_arg in "$@"; do
+      [ "$message_arg" = --tapbacks ] || continue
+      # A run can retain an older helper even when the dispatcher has been updated.
+      # Never forward this flag to a reader that would ignore it and return a transcript.
+      if ! message_help=$(bun run "$message_reader" --help 2>/dev/null) ||
+        [[ "$message_help" != *'--tapbacks --chat-guid'* ]]; then
+        printf '%s\n' '{"error":"MESSAGES_TAPBACKS_UNAVAILABLE"}' >&2
+        exit 2
+      fi
+      break
+    done
+    exec bun run "$message_reader" "$@"
     ;;
   accounts)
     # Provider/account status, verdict, and scoped cache control. Single source of truth
@@ -171,7 +185,7 @@ case "${1:-}" in
     exit 2
     ;;
   *)
-    echo "usage: $0 {wait|post|resume|upload|audit|thread-of|resolve-upload|permalink|trigger|threads|sessions|external|projects|requirements|react|todo-add|test-capture|report|messages|accounts|channel-id|channels-list|help} <args>" >&2
+    echo "usage: $0 {wait|post|resume|upload|audit|thread-of|resolve-upload|permalink|trigger|threads|sessions|external|projects|requirements|react|todo-add|test-capture|report|messages|messages-tapbacks|accounts|channel-id|channels-list|help} <args>" >&2
     exit 2
     ;;
 esac
