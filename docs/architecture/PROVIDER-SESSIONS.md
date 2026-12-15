@@ -885,8 +885,14 @@ shipping guesses, research the platform, and get a second opinion without asking
 the session then codes from its findings itself. The big guns for second opinions,
 deep research and building expertise are ChatGPT Pro on Tejas's own subscription,
 reached with `sessions ask --provider chatgpt --effort pro` and the evidence attached
-as files, because it spends no Claude or Codex allowance (October 9, 2026
-[decision: chatgpt-pro-is-the-big-guns]). GPT-6.2 Sol remains the read-only
+as files (October 9, 2026 [decision: chatgpt-pro-is-the-big-guns]). It spends
+no Claude allowance. It is no longer free of Codex allowance: since OpenAI's
+December 2026 change, Plus, Pro and Business plans share one allowance between
+ChatGPT and Codex, and Pro-model answers count against it
+([OpenAI](https://help.openai.com/en/articles/20001625-understanding-chatgpt-and-codex-shared-usage-limits)).
+The server's ChatGPT browser is signed into the same OpenAI account as one of the
+two Codex accounts, so a Pro consultation spends that account's weekly allowance;
+see [shared ChatGPT and Codex allowance](PROVIDER-USAGE.md#shared-chatgpt-and-codex-allowance). GPT-6.2 Sol remains the read-only
 investigator when the second opinion must read the repository itself. GPT-6.2 Astra is
 brought in only when the same issue has come back three or more times and ChatGPT Pro
 is unavailable or its answer did not hold (Tejas, September 23, 2026, replacing his

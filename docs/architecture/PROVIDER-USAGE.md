@@ -487,6 +487,22 @@ the page watches that state. A press during a forced pass joins that same pass.
   `~/.codex`, because device login deletes that home's `auth.json` first, and OpenAI can
   revoke a stored token when another account signs into the same home
   ([openai/codex#31162](https://github.com/openai/codex/issues/31162)).
+
+### Shared ChatGPT and Codex allowance
+
+Since December 2026 OpenAI shares one usage allowance between ChatGPT and Codex on Plus, Pro
+and Business plans; Pro has a weekly window only, and higher-reasoning or advanced ChatGPT
+models count while Instant text chats do not
+([OpenAI help](https://help.openai.com/en/articles/20001625-understanding-chatgpt-and-codex-shared-usage-limits)).
+On 2026-12-15 the server's ChatGPT browser (the account behind every `--provider chatgpt`
+request) had the same account fingerprint as the personal Codex account, not the work one, and
+both Codex readings already showed the weekly-only Pro shape. Each Codex reading comes from
+OpenAI's per-account usage endpoint, which is that shared meter, so ChatGPT Pro consultations
+appear in the personal account's Codex reading and the automatic Codex account switch already
+weighs them. Concierge adds no separate ChatGPT count and no gate before a ChatGPT request:
+ChatGPT also has its own per-model limits that the Codex meter does not show, and a refused or
+downgraded Pro answer is already reported as a ChatGPT failure, never substituted. If the
+browser is signed into a different account, this sharing follows that account instead.
 - **Claude**: [claude-swap](https://github.com/realiti4/claude-swap) (`~/.local/bin/cswap`,
   installed with `uv tool install claude-swap`) holds each account and reads its usage
   without switching. Add an extra account by signing it into its own config folder,
