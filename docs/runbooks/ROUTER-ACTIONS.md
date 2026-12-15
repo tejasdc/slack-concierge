@@ -523,9 +523,11 @@ reports through the installed service-notice script, run as root with
 
 Use `messages --tapbacks --chat-guid <exact direct GUID> --from YYYY-MM-DD --before YYYY-MM-DD`
 for a metadata-only window. A server-native scheduled session uses its ordinary Mac
-Messages request with the authorized chat and date scope. Check that the installed
-reader advertises `--tapbacks` in `messages --help` before requesting metadata.
-Older readers ignore the option and could emit a transcript. The Mac runs the signed
+Messages request with the authorized chat and date scope. Scheduled callers use
+`messages-tapbacks --chat-guid … --from … --before …`. Older dispatchers reject
+that verb. The current dispatcher verifies support in the exact pinned reader
+before it forwards the metadata request. Use `messages --help` to check support
+before using the flag form in a run pinned to an older dispatcher. The Mac runs the signed
 reader and returns the scoped result privately through that request. The server
 receiver uses the existing reply protocol. Mac Concierge's launchd updater releases
 this option with the installed helper and keeps the existing Full Disk Access identity.

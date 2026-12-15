@@ -1,5 +1,8 @@
 import { Database } from 'bun:sqlite';
 import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { readTapbacks } from '../src/messages-tapbacks';
 
 {
@@ -51,6 +54,40 @@ import { readTapbacks } from '../src/messages-tapbacks';
   const reads = readTapbacks(db, 1, 0, 1, new Set(), 'm.date');
   assert.equal(reads.supported, false);
   assert.equal(reads.bySource.size, 0);
+}
+
+// One dispatcher can run against a different helper generation. An unsupported
+// option must never reach the older reader as a data read.
+const helpers = mkdtempSync(join(tmpdir(), 'messages-tapbacks-fixture-'));
+try {
+  const scripts = join(helpers, 'scripts');
+  mkdirSync(scripts);
+  writeFileSync(join(scripts, 'router-sessions.js'), '');
+  const reader = join(scripts, 'messages-read.js');
+  const dispatcher = join(import.meta.dir, '../../systemd/router-actions.sh');
+  const env = { ...process.env, CONCIERGE_ROUTER_BOT_DIR: helpers };
+  const run = (...args: string[]) => Bun.spawnSync(['bash', dispatcher, ...args], { env });
+  writeFileSync(reader, `
+    if (process.argv.includes('--help')) console.log('messages --chat-guid <guid>');
+    else console.log('fixture transcript');
+  `);
+  for (const mode of [['messages', '--tapbacks'], ['messages-tapbacks']]) {
+    const result = run(...mode, '--chat-guid', 'any;-;fixture', '--from', '2026-12-01', '--before', '2026-12-02');
+    assert.equal(result.exitCode, 2);
+    assert.equal(result.stdout.toString(), '');
+    assert.match(result.stderr.toString(), /MESSAGES_TAPBACKS_UNAVAILABLE/);
+  }
+  assert.equal(run('messages', '--days', '1').stdout.toString().trim(), 'fixture transcript');
+  writeFileSync(reader, `
+    if (process.argv.includes('--help')) console.log('messages --tapbacks --chat-guid <guid>');
+    else console.log(JSON.stringify(process.argv.slice(2)));
+  `);
+  const exactWindow = ['--chat-guid', 'any;-;fixture', '--from', '2026-12-01', '--before', '2026-12-02'];
+  const result = run('messages-tapbacks', ...exactWindow);
+  assert.equal(result.exitCode, 0);
+  assert.deepEqual(JSON.parse(result.stdout.toString()), ['--tapbacks', ...exactWindow]);
+} finally {
+  rmSync(helpers, { recursive: true, force: true });
 }
 
 console.log('Scoped Messages Tapback fixture passed');
