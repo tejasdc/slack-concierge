@@ -23,9 +23,11 @@ import { textWithholding } from '../src/text-code-withholding';
 import { recordMessagesRead } from '../src/messages-read-log';
 import { ledgerRows } from '../src/ledger-rows';
 import { attachmentRefusal, exportAttachment, listAttachments, messageWords } from '../src/messages-attachments';
+import { readTapbacks } from '../src/messages-tapbacks';
 
 const usage = 'usage: router-actions.sh messages [--with <number, address or chat name> | --chat-guid <exact conversation GUID>]'
   + ' [--days <n> | --all | --from YYYY-MM-DD --before YYYY-MM-DD] [--q <words>] [--limit <n, default 50, max 500>]'
+  + ' | --tapbacks --chat-guid <exact direct conversation GUID> --from YYYY-MM-DD --before YYYY-MM-DD [--limit <n>]'
   + ' | --attachment <attachment id from a read> --to <folder>. Without dates, word searches cover all local history and other reads cover seven days. Dates are UTC; before is exclusive.';
 
 function option(args: string[], name: string): string | undefined {
@@ -34,12 +36,18 @@ function option(args: string[], name: string): string | undefined {
 }
 
 const args = process.argv.slice(2);
+const tapbacks = args.includes('--tapbacks');
 if (args.includes('--help') || args.includes('-h')) { console.log(usage); process.exit(0); }
 if (process.platform !== 'darwin') {
   console.log(agentJson({ error: 'MESSAGES_NOT_ON_THIS_MACHINE', message: 'His texts live only on the Mac. Ask a Mac session, or read his own sent texts through thnkr.ing.' }));
   process.exit(2);
 }
 const attachmentToExport = option(args, '--attachment');
+if (tapbacks && (!args.includes('--chat-guid') || !args.includes('--from') || !args.includes('--before')
+    || args.some(arg => ['--with', '--q', '--days', '--all', '--attachment', '--to'].includes(arg)))) {
+  console.error(agentJson({ error: 'TAPBACKS_REQUIRE_EXACT_DIRECT_WINDOW', usage }));
+  process.exit(2);
+}
 if (args.includes('--attachment')) {
   const folder = option(args, '--to');
   if (!attachmentToExport || !folder) { console.error(agentJson({ error: 'INVALID_ATTACHMENT_EXPORT', usage })); process.exit(2); }
@@ -85,6 +93,7 @@ const now = Date.now() / 1000;
 const since = (historical ? fromTime! : now - days * 86_400) - APPLE_EPOCH;
 const until = (historical ? beforeTime! : now) - APPLE_EPOCH;
 const database = new Database(join(homedir(), 'Library', 'Messages', 'chat.db'), { readonly: true });
+if (tapbacks) database.exec('BEGIN'); // Source and reaction evidence must come from one snapshot.
 const selectedChat = selectedChatGuid ? database.query(`
   SELECT c.ROWID AS id FROM chat c
   WHERE c.guid = ?
@@ -92,6 +101,15 @@ const selectedChat = selectedChatGuid ? database.query(`
 if (selectedChatGuid && !selectedChat) {
   database.close();
   console.error(agentJson({ error: 'CHAT_NOT_FOUND', message: 'This Mac has no conversation with that exact chat GUID. Search by name or address, or check Messages on the iPhone or Photos for a saved image.' }));
+  process.exit(2);
+}
+const participant = tapbacks && selectedChat ? database.query<{ handle: string }, [number]>(`
+  SELECT MIN(h.id) AS handle FROM chat_handle_join j JOIN handle h ON h.ROWID = j.handle_id
+  WHERE j.chat_id = ? HAVING COUNT(DISTINCT h.ROWID) = 1
+`).get(selectedChat.id)?.handle : null;
+if (tapbacks && (!participant || !/^[^;]+;-;[^;]+$/.test(selectedChatGuid ?? ''))) {
+  database.close();
+  console.error(agentJson({ error: 'TAPBACKS_REQUIRE_EXACT_DIRECT_CHAT' }));
   process.exit(2);
 }
 // Legacy placeholders may carry zero or the minimum signed 64-bit date. Other
@@ -134,6 +152,7 @@ const iso = (seconds: number | null) => seconds === null ? null : new Date(secon
 // listed up to WITHHELD_LISTED, so a search is never cut short by codes and never silently.
 const WITHHELD_LISTED = 200;
 const shown: unknown[] = [];
+const metadata: { id: string | null; at: string | null; direction: 'incoming' | 'tejas' }[] = [];
 const shownChats = new Map<number, { chatGuid: string | null; chatId: string | null; chat: string | null }>();
 const withheld: unknown[] = [];
 const counts: Record<string, number> = {};
@@ -176,6 +195,7 @@ function* readBatches(): Generator<ReadRow[]> {
   let batch: ReadRow[] = [];
   for (const row of rows) {
     if (!matchesName(row)) continue;
+    if (tapbacks && !row.mine && row.handle !== participant) continue;
     hasLocalMessages = true;
     const words = messageWords(row.text, row.body);
     const sender = (row.mine ? null : row.handle) ?? row.chatId;
@@ -193,15 +213,16 @@ function* readBatches(): Generator<ReadRow[]> {
 }
 
 for (const batch of readBatches()) {
-  if (shown.length >= limit) {
+  if ((tapbacks ? metadata.length : shown.length) >= limit) {
     stoppedBefore = batch[0]!.row;
     break;
   }
-  const decisions = codeDecisions(batch);
+  // The metadata-only response never needs an allow decision for code-like texts.
+  const decisions = tapbacks ? undefined : codeDecisions(batch);
   for (const { row, words, kind } of batch) {
-    if (shown.length >= limit) { stoppedBefore = row; break; }
+    if ((tapbacks ? metadata.length : shown.length) >= limit) { stoppedBefore = row; break; }
     const when = iso(row.at);
-    const decision = kind ? decisions.get(row.id) : undefined;
+    const decision = kind ? decisions?.get(row.id) : undefined;
     // Shown only when thnkr.ing explicitly allowed it; no answer, or "not a key" for a text that looks
     // like one here, keeps it hidden.
     if (kind && decision?.key === true && decision.withhold === false) {
@@ -222,6 +243,10 @@ for (const batch of readBatches()) {
       withheldTotal++;
       continue;
     }
+    if (tapbacks) {
+      metadata.push({ id: row.messageGuid, at: when, direction: row.mine ? 'tejas' : 'incoming' });
+      continue;
+    }
     shown.push({ id: row.messageGuid, at: when, from: row.mine ? 'Tejas' : row.handle, chat: row.chat || null,
       chatGuid: row.chatGuid, text: words });
     if (row.chatRowId !== null) shownChats.set(row.chatRowId, { chatGuid: row.chatGuid, chatId: row.chatId, chat: row.chat || null });
@@ -230,8 +255,10 @@ for (const batch of readBatches()) {
   if (stoppedBefore) break;
 }
 // Only ordinary texts carry attachments; code texts, even shown ones, and automated senders never do.
-const attachments = listAttachments([...withAttachments.keys()]);
-for (const [id, entry] of withAttachments) if (attachments.has(id)) entry.attachments = attachments.get(id);
+if (!tapbacks) {
+  const attachments = listAttachments([...withAttachments.keys()]);
+  for (const [id, entry] of withAttachments) if (attachments.has(id)) entry.attachments = attachments.get(id);
+}
 const chats = [...shownChats].map(([id, chat]) => {
   const handles = database.query(`SELECT h.id AS address FROM chat_handle_join chj
     JOIN handle h ON h.ROWID = chj.handle_id WHERE chj.chat_id = ? ORDER BY h.id`).all(id) as { address: string }[];
@@ -255,6 +282,9 @@ for (const bounds of ledgerRows<MessageScope & { oldest: number | null; newest: 
   oldest = Math.min(oldest, bounds.oldest);
   newest = Math.max(newest, bounds.newest);
 }
+const reactionRead = tapbacks && selectedChat ? readTapbacks(database, selectedChat.id, since, until,
+  new Set(metadata.flatMap(message => message.direction === 'incoming' && message.id ? [message.id.toLowerCase()] : [])),
+  messageTime) : null;
 database.close();
 
 const oldestOnMac = Number.isFinite(oldest) ? iso(oldest) : null;
@@ -275,7 +305,7 @@ if (hasUndatedMessages && !oldestOnMac) {
     + ` ${fallback}`;
 } else if (!hasLocalMessages) {
   coverageNote = `${emptyWindow} ${fallback}`;
-} else if (!shown.length) {
+} else if (!(tapbacks ? metadata.length : shown.length)) {
   coverageNote = 'This Mac holds messages in the requested window. None matched the search and could be shown.';
 }
 
@@ -284,10 +314,29 @@ if (hasUndatedMessages && !oldestOnMac) {
   try { recordMessagesRead({ event: withheldTotal || Object.keys(codesShown).length ? 'messages_withheld' : 'messages_read',
     cwd: process.cwd(), with: withWhom, chatGuid: selectedChatGuid, q: query,
     from: historical ? from : null, before: historical ? before : null, days: historical || all ? null : days, all,
-    limit, shown: shown.length, withheld: counts, codesShown, codeRuleUnavailable: !!codeRuleUnavailable }); }
+    limit, shown: tapbacks ? metadata.length : shown.length, withheld: counts, codesShown,
+    ...(tapbacks ? { tapbacks: true } : {}), codeRuleUnavailable: !!codeRuleUnavailable }); }
   catch (error) { console.error(agentJson({ event: 'messages_read_log_failed', error: String(error) })); }
 }
-console.log(agentJson({
+const localHistory = { oldestOnMac, newestOnMac, hasMessagesInWindow: hasLocalMessages, hasUndatedMessages, note: coverageNote };
+const window = { days: historical || all ? null : days, all, from: historical ? from : null, before: historical ? before : null,
+  limit, newestFirst: true, truncated: stoppedBefore !== null, olderThanThisNotRead: stoppedBefore ? iso(stoppedBefore.at) : null };
+console.log(agentJson(reactionRead ? {
+  messages: metadata.map(message => ({
+    ...message,
+    tapbacks: [...(message.id ? reactionRead.bySource.get(message.id.toLowerCase())?.values() ?? [] : [])]
+      .map(reaction => ({ ...reaction, by: 'tejas', at: iso(reaction.at) })),
+  })),
+  withheldCount: withheldTotal,
+  localHistory,
+  window,
+  reactionCoverage: {
+    supported: reactionRead.supported,
+    unlinkedEvents: reactionRead.unlinked,
+    observedAt: iso(now),
+    note: 'Retained rows on this Mac only. An empty Tapback list establishes no supported observation. iCloud sync and missing events are unknown.',
+  },
+} : {
   messages: shown,
   chats,
   withheld,
@@ -301,7 +350,6 @@ console.log(agentJson({
     ? 'Login codes from ordinary sites, or sites on his allow list, are shown so agents can sign in for him; each carries codeShown with the site and rule.'
     : undefined,
   codeRuleUnavailable: codeRuleUnavailable ?? undefined,
-  localHistory: { oldestOnMac, newestOnMac, hasMessagesInWindow: hasLocalMessages, hasUndatedMessages, note: coverageNote },
-  window: { days: historical || all ? null : days, all, from: historical ? from : null, before: historical ? before : null,
-    limit, newestFirst: true, truncated: stoppedBefore !== null, olderThanThisNotRead: stoppedBefore ? iso(stoppedBefore.at) : null },
+  localHistory,
+  window,
 }, null, 1));

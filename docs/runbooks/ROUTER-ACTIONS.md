@@ -521,6 +521,26 @@ reports through the installed service-notice script, run as root with
 
 ## Reading his texts (Mac)
 
+Use `messages --tapbacks --chat-guid <exact direct GUID> --from YYYY-MM-DD --before YYYY-MM-DD`
+for a metadata-only window. A server-native scheduled session uses its ordinary Mac
+Messages request with the authorized chat and date scope. Check that the installed
+reader advertises `--tapbacks` in `messages --help` before requesting metadata.
+Older readers ignore the option and could emit a transcript. The Mac runs the signed
+reader and returns the scoped result privately through that request. The server
+receiver uses the existing reply protocol. Mac Concierge's launchd updater releases
+this option with the installed helper and keeps the existing Full Disk Access identity.
+
+The response lists source IDs, UTC times and message direction. It reconciles
+Tejas-authored reactions linked to visible incoming messages by native date and
+sequence within the window, separately for each target part. Love and Like are
+affirmative. Unsupported types and unavailable ordering are reported as unknown.
+An empty entry means no supported observation in the retained local data. The
+response includes source history bounds, limit, withheld count, and reaction coverage.
+It exposes neither addresses nor message bodies. Code-like messages are withheld
+from this metadata mode without requesting any disclosure from the server.
+
+The focused fixture is `bun run scripts/messages-tapbacks-fixture.ts` from `bot/`.
+
 `router-actions.sh messages` answers JSON with his local texts, received and sent,
 newest first. Select `--all` to read the Mac's whole retained history, `--days <n>` to
 look back from now, or `--from YYYY-MM-DD --before YYYY-MM-DD` for a date window.
