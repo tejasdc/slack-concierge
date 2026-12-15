@@ -239,10 +239,13 @@ export class ChatGptDispatchError extends ProviderDispatchError {
  * as a ChatGPT channel failure and as "the chatgpt account's work stopped" while four nearby runs,
  * three sent later, completed. CHATGPT_MODEL_MISMATCH stays a channel fault on purpose: Pro being
  * served by another model is the repair agent's to investigate.
+ * A thinking level ChatGPT no longer offers (CHATGPT_THINKING_UNAVAILABLE, nothing sent) is the same
+ * kind: that request's own choice, settled once with its list of offered levels; on 2026-12-15 one
+ * deliberate check raised both a channel notice and an account-wide retry notice.
  */
 export function chatGptQuestionOutcomeCode(error: unknown): string | null {
   if (!(error instanceof ChatGptDispatchError) || error.evidence.uncertain || error.evidence.code !== "CHATGPT_RUN_FAILED") return null;
-  return /^CHATGPT_ANSWER_UNFINISHED\b/.exec(error.evidence.message)?.[0] ?? null;
+  return /^CHATGPT_(?:ANSWER_UNFINISHED|THINKING_UNAVAILABLE)\b/.exec(error.evidence.message)?.[0] ?? null;
 }
 
 /** The reset instant Thinkering reports with CHATGPT_PRO_LIMIT_REACHED, or null. */
