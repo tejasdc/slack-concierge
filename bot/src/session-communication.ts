@@ -25,6 +25,14 @@ import {validCertain} from './agent-proposals';
 import { heldRequestNotice, inputHold, inputWaitDetail, readInputExecution, resolveSessionAddress, sessionAddress, SessionOwnerError, type SessionOwner } from './session-owner';
 import { retainedInboxCapture, inboxRequestThread, inboxSession, inboxThreadLink, inboxThreadRoot, messageRouteForSource, threadOwedByTurn, turnPostedInto } from './session-inbox';
 import {inboxRequestRoot,returnsToRequester,topicRouteAnchor} from './inbox-request-root';
+/** `--thread none`: the banked work belongs to no thread, even though the session banking it is serving one. */
+export const NO_BANKED_THREAD='none';
+/** The thread of the request a session is serving right now (its live input), or null when that input is no threaded request. */
+function servedRequestThread(inputId:string|undefined):string|null {
+    if(!inputId?.startsWith('request:'))return null;
+    const row=db.query('SELECT thread_root_input_id FROM session_communication_requests WHERE target_input_id=? AND thread_root_input_id IS NOT NULL LIMIT 1').get(inputId) as {thread_root_input_id:string}|null;
+    return row?.thread_root_input_id??null;
+}
 /** The same resolution and refusals as an Inbox ask's --thread, for banked work asked from another session; `topic:` ids resolve as a post's do. */
 function bankedWorkThread(thread:unknown):string {
     const inbox=inboxSession();
@@ -2626,6 +2634,17 @@ export class SessionCommunicationCoordinator {
         // returns are filed there whatever input started the turn that sent it.
         // Only the Inbox names a thread on an ordinary request. Banked work may name one from any session:
         // it waits days, so its answer needs a return address that is not the asker's own turn.
+        // Banking while serving a thread-named request inherits that thread, so the next hop's answer
+        // has somewhere to surface; `--thread none` opts out and an explicit thread wins.
+        if(input.thread===NO_BANKED_THREAD&&!(input.saved?.kind==='banked'))
+            throw new Error('--thread none only opts banked work out of the thread its session is serving. Nothing was sent.');
+        if(input.saved?.kind==='banked'&&!sessionMetadata(getSessionById(actor.session)!).inbox) {
+            if(input.thread===NO_BANKED_THREAD)input={...input,thread:undefined};
+            else if(input.thread===undefined) {
+                const served=servedRequestThread(actor.inputId);
+                if(served)input={...input,thread:served};
+            }
+        }
         const bankedForThread=!!input.saved&&input.saved.kind==='banked'&&input.thread!==undefined&&!sessionMetadata(getSessionById(actor.session)!).inbox;
         const threadRoot=input.implementation?null:routedFrom?.root??(bankedForThread?bankedWorkThread(input.thread):inboxRequestThread(getSessionById(actor.session)!,input.thread));
         if(input.address&&input.peer===undefined){

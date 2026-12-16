@@ -108,6 +108,27 @@ try {
   const returned=db.query("SELECT payload_json FROM session_inputs WHERE origin='service' AND request_id=? AND id LIKE 'return:%'").all(bankedId) as {payload_json:string}[];
   assert.equal(returned.length,1,'the requester gets one return');
   assert.equal(JSON.parse(returned[0]!.payload_json).alreadyPostedInThread,true,'marked as already posted in the thread');
+  // Inheritance: banking without a thread, while serving the thread-named request, keeps that thread.
+  const bankPlain=(source:typeof workerRun.source,action:string,extra:Record<string,unknown>={})=>communication.ask({source,action_id:action,provider:'codex',project:'fixture-project',
+    title:`Banked ${action}`,summary:`One-line banked item ${action}`,text:'Run the one-line experiment.',requestedEffect:'work',saved:{kind:'banked'},...extra} as never);
+  const inherited=await bankPlain(workerRun.source,'inherits');await communication.idle();
+  assert.equal(row(inherited.request_id as string).thread_root_input_id,rootId,'banking while serving a threaded request inherits its thread');
+  assert.equal(listed().filter(item=>item.savedWork.thread?.topicId===topicId).length,2,'the saved list shows the inherited thread beside the earlier waiting item');
+  // An explicit thread wins over the inherited one.
+  const other=await bankPlain(workerRun.source,'explicit',{thread:topicId});await communication.idle();
+  assert.equal(row(other.request_id as string).thread_root_input_id,rootId);
+  // --thread none opts out.
+  const optedOut=await bankPlain(workerRun.source,'opt-out',{thread:'none'});await communication.idle();
+  assert.equal(row(optedOut.request_id as string).thread_root_input_id,null,'--thread none banks with no thread');
+  await assert.rejects(()=>communication.ask({source:workerRun.source,action_id:'none-ordinary',provider:'codex',project:'fixture-project',title:'Not banked',summary:'x',text:'x',
+    requestedEffect:'work',thread:'none'}),/only opts banked work out/);
+  // A session serving no threaded request banks with no thread, as before.
+  const plain=await owner.create({clientActionId:randomUUID(),provider:'codex',purpose:'chat'});
+  await communication.ask({source:workerRun.source,action_id:'assign-plain',address:plain.session.address,summary:'Unthreaded work',text:'Do the work.',requestedEffect:'work'});
+  await communication.idle();
+  const plainRun=run();assert.equal(plainRun.sessionId,Number(plain.session.id.slice(10)));
+  const unthreaded=await bankPlain(plainRun.source,'unthreaded');await communication.idle();
+  assert.equal(row(unthreaded.request_id as string).thread_root_input_id,null,'serving no threaded request inherits nothing');
   assert.deepEqual(errors,[]);
   console.log('banked-thread-fixture: banked work names an Inbox thread, keeps it across the wait and a restart, shows it in the saved-work list, and its answer posts there with the requester told it is already posted.');
 } finally {
