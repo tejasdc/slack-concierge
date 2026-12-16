@@ -178,3 +178,26 @@ prepare it. The scratch-ledger fixture above never exercised the list. The list 
 threads of a whole page in two primary-key lookups (the requests, then their topic roots) and the
 contract names both tables beside the saved-work reader's other sources, so the list's database
 calls stay flat as it grows; its growth fixture now carries banked items with threads.
+
+## The next hop had no thread either: banking inherits the served thread
+
+On 2026-12-02 a banked job that had been given his bank thread banked its own follow-up, the two-week
+measurement of the context spelling model, and named no thread, because `sessions bank` only
+threaded what the caller named. When the measurement finished on 2026-12-16 with its verdict it had
+nowhere to post, and another session had to carry the text into the thread by hand. The verdict
+reached him only because an agent thought to ask: the fix above worked on good intentions for the
+next hop.
+
+A session that banks work while it is serving a request that names an Inbox thread now inherits that
+thread. It is resolved and refused exactly as an explicitly named one. `--thread <other>` still wins,
+and `--thread none` opts out for work that does not belong in the thread the session happens to be
+serving (chosen over a separate flag so the one `--thread` option answers where the answer goes, and
+refused on anything but banked work so it cannot silently mean something else). The thread comes from
+the request the session is serving at that moment, never from its history; a session serving no
+threaded request banks with no thread, as before. The default is inheritance because the failure of
+under-inheriting is a result nobody sees, while over-inheriting costs one extra post in a thread he
+is already reading, and the opt-out covers the unrelated case.
+
+`bot/scripts/banked-thread-fixture.ts` now also checks an inherited thread, an explicit thread
+winning, the opt-out, a refusal of `--thread none` on an ordinary ask, and a session serving an
+unthreaded request inheriting nothing.
