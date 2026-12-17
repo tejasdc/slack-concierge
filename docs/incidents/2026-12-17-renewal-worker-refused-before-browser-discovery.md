@@ -32,5 +32,5 @@ Use the browser tool's observed result when reporting a failure.
 
 - **Seed:** One admitted provider renewal and an ordinary request on the same Mac.
 - **Action:** Exercise Chrome connection discovery through the designated renewal worker and try it through the ordinary request.
-- **Expected:** The renewal reaches browser discovery under its admitted scope. The ordinary request remains refused. On a working Chrome connection the renewal can proceed through Accounts for the named account.
-- **Replayable offline:** Partly. A disposable run can verify the generated instructions and authorization boundary. The connection and sign-in require the installed Mac.
+- **Expected:** The renewal reaches Chrome discovery under its admitted scope. The ordinary request remains refused. With the expected Chrome connection established, Accounts verifies the named managed login on the Mac. One non-persistent Opus 1M prompt through the installed launcher returns successfully using that account. The worker restores the original browser account.
+- **Replayable offline:** Partly. A disposable run can verify the generated instructions and authorization boundary. Browser discovery, account verification and the launcher probe require the installed Mac.
