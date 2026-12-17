@@ -372,7 +372,12 @@ export function signInWorkerText(provider: RenewableProvider, account: string, l
       + `in Chrome on this Mac, open thnkr.ing Accounts, where ${account}'s row on the server now shows the waiting sign-in; ${approve}, within ten minutes of running the command. `
     : `In Chrome on this Mac, open thnkr.ing `
       + `Accounts, start ${account}'s ${name} sign-in for ${machine}${local ? " (the Mac's row in Accounts, not the server's)" : ""}, ${approve}. `;
-  return `Make ${machine}'s ${name} account ${account} ready for agent work. ${begin}Keep the link and the code out of every message, `
+  return `Make ${machine}'s ${name} account ${account} ready for agent work. `
+    + `This Concierge renewal uses the existing Mac tool guard's provider sign-in scope. Before creating a sign-in or opening a tab, `
+    + `use Codex Computer Use to list browser connections and look for the Chrome extension. Use the existing Default Chrome profile. `
+    + `The tool guard decides whether this request has access. If discovery is refused or fails, report what the tool returned. `
+    + `Only say the browser host is unavailable when the tool reports that result. `
+    + `${begin}Keep the link and the code out of every message, `
     + `file and reply. Before you switch ${site}'s account, note which account Chrome was signed in to there; when you finish or give up, `
     + `switch ${site} back to that account, because it is his own browser. If ${site} says it couldn't verify your browser, do not approve again: `
     + `switch back and reply failed with its exact words, and Concierge waits hours before asking again. `
