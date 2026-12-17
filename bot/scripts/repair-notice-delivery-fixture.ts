@@ -107,6 +107,9 @@ try {
   assert.equal(receipt(renewalKey).delivered_input_id,pausedId);
   assert.equal(getAcceptedSessionInput(pausedId)?.turn_id,null);
   assert.deepEqual(localRenewals,[SIGNIN_WORKER.address]);
+  const renewalRequest=db.query("SELECT text FROM session_external_requests WHERE agent_name='signin-renewal'").get() as {text:string};
+  assert.match(renewalRequest.text,/Before creating a sign-in or opening a tab, use Codex Computer Use to list browser connections/);
+  assert.match(renewalRequest.text,/The tool guard decides whether this request has access/);
   assert.equal(await owner.deliverRepairNotices(),0);
   assert.equal(getAcceptedSessionInput(pausedId)?.turn_id,null);
 

@@ -5,6 +5,10 @@ Accounts. A real server sign-in completed through this path on 2026-10-08; Apple
 Events did not work in the same session. No new Chrome-control permission was needed.
 The Mac tool guard now admits this only while Concierge's own provider sign-in repair
 request is the current work. An ordinary addressed request cannot claim that exception.
+Start an admitted renewal by listing browser connections in Codex Computer Use.
+Check for the existing Chrome extension before opening a task tab or creating a
+sign-in. Use the existing Default Chrome profile. Report a tool refusal or connection failure as
+observed. A visible Chrome window alone does not establish a connection.
 
 ## Ownership and invocation
 
