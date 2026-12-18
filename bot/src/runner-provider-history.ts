@@ -8,6 +8,7 @@ import {codexTranscriptTimestamps} from './provider-transcript-metadata';
 import {sharedCodexAppServerClient} from './codex-app-server-client';
 import {jsonLines} from './json-lines';
 import {archivedClaudeTranscript} from './claude-archive-resume';
+import {providerDisplayName} from './aliases';
 
 const MAX_TRANSCRIPT_CHUNK=256*1024;
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -36,7 +37,7 @@ function provider(value:unknown):Provider {
 }
 /** The refusal names the account and machine, so a reader sees whose folder is missing, not only that one is. */
 function homeUnavailable(kind:Provider,accountLabel:string):Error {
-  return new Error(`PROVIDER_ACCOUNT_HOME_UNAVAILABLE: this runner has no ${kind==='codex'?'Codex':'Claude'} folder recorded for ${accountLabel}`);
+  return new Error(`PROVIDER_ACCOUNT_HOME_UNAVAILABLE: this runner has no ${providerDisplayName(kind)??kind} folder recorded for ${accountLabel}`);
 }
 function sourceIdentity(info:{dev:number|bigint;ino:number|bigint;birthtimeMs:number;ctimeMs:number;mtimeMs:number}):string {
   return createHash('sha256').update(JSON.stringify([String(info.dev),String(info.ino),info.birthtimeMs,info.ctimeMs,info.mtimeMs])).digest('hex');
