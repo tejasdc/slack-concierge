@@ -723,6 +723,20 @@ export function runnerAccountHome(key: AccountProvider, accountLabel: string): s
 }
 
 /**
+ * The home whose transcripts belong to `accountLabel`, for reading only. A Claude account whose
+ * sign-in lapsed is no longer a launch home, but its conversations still live in its own folder.
+ * On 2026-12-17 hey@tejas.nyc's sign-in was cleared and every history read of its conversations
+ * (concierge:10618 and others) was refused as PROVIDER_ACCOUNT_HOME_UNAVAILABLE for a day.
+ * Launching, resuming, forking and restoring keep using `runnerAccountHome`.
+ */
+export function runnerAccountReadHome(key: AccountProvider, accountLabel: string): string | null {
+  const signedIn = runnerAccountHome(key, accountLabel);
+  if (signedIn || key !== "claude-code") return signedIn;
+  const recorded = claudeAccountFolders(accountLabel);
+  return recorded.length === 1 ? recorded[0]! : null;
+}
+
+/**
  * Enumerate credential-verified homes for this runner. Deduped by account label:
  * when the live root is signed into the same account as a per-account folder, the
  * per-account folder wins and the live root is NEVER returned as a second candidate.

@@ -862,6 +862,12 @@ file into its provider home without replacing an existing transcript, then recor
 state so a retry returns the first result. Neither owner paths nor arbitrary filesystem paths are
 accepted by these methods. Check with `bun bot/scripts/runner-provider-history-check.ts`.
 
+History reads (transcript stat and read, Codex timestamps, named authored-subject lookup) find a
+Claude account's folder by its recorded account even after its sign-in lapsed; launching,
+resuming, forking and restore keep requiring a signed-in home. A read whose account has no folder
+on the runner is refused as `PROVIDER_ACCOUNT_HOME_UNAVAILABLE: … for <account>`, naming it. On
+2026-12-17 hey@tejas.nyc's cleared sign-in made every history read of its conversations fail.
+
 Usage breakdown follows the same boundary. The runner scans its registered account homes into its
 own incremental cache. For a report, the owner sends a compressed, one-week snapshot of the
 session, turn, account and prompt-cache facts needed for attribution. The runner joins those facts

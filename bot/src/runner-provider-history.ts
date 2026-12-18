@@ -8,6 +8,7 @@ import {codexTranscriptTimestamps} from './provider-transcript-metadata';
 import {sharedCodexAppServerClient} from './codex-app-server-client';
 import {jsonLines} from './json-lines';
 import {archivedClaudeTranscript} from './claude-archive-resume';
+import {providerDisplayName} from './aliases';
 
 const MAX_TRANSCRIPT_CHUNK=256*1024;
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -33,6 +34,10 @@ function cwd(value:unknown):string {
 function provider(value:unknown):Provider {
   if(value!=='claude-code'&&value!=='codex')throw new Error('INVALID_PROVIDER_HISTORY_PROVIDER');
   return value;
+}
+/** The refusal names the account and machine, so a reader sees whose folder is missing, not only that one is. */
+function homeUnavailable(kind:Provider,accountLabel:string):Error {
+  return new Error(`PROVIDER_ACCOUNT_HOME_UNAVAILABLE: this runner has no ${providerDisplayName(kind)??kind} folder recorded for ${accountLabel}`);
 }
 function sourceIdentity(info:{dev:number|bigint;ino:number|bigint;birthtimeMs:number;ctimeMs:number;mtimeMs:number}):string {
   return createHash('sha256').update(JSON.stringify([String(info.dev),String(info.ino),info.birthtimeMs,info.ctimeMs,info.mtimeMs])).digest('hex');
@@ -115,11 +120,11 @@ async function authoredTimestamp(path:string,kind:Provider,threadId:string,subje
 }
 
 /** Exact provider-home operations used over the runner machine relay; no filesystem path leaves this process. */
-export async function serveProviderHistoryCall(method:string,params:any,resolveHome:HomeResolver,stateDir=process.env.CONCIERGE_RUNNER_STATE||join(homedir(),'.local/state/concierge-runner/state'),resolveHomes?:HomeListResolver):Promise<unknown>{
+export async function serveProviderHistoryCall(method:string,params:any,resolveHome:HomeResolver,stateDir=process.env.CONCIERGE_RUNNER_STATE||join(homedir(),'.local/state/concierge-runner/state'),resolveHomes?:HomeListResolver,resolveReadHome:HomeResolver=resolveHome):Promise<unknown>{
   if(method==='provider-history.claude.transcript.stat'){
     const accountLabel=account(params.account),sessionUuid=uuid(params.sessionUuid),project=cwd(params.cwd);
-    const home=resolveHome('claude-code',accountLabel);
-    if(!home)throw new Error('PROVIDER_ACCOUNT_HOME_UNAVAILABLE');
+    const home=resolveReadHome('claude-code',accountLabel);
+    if(!home)throw homeUnavailable('claude-code',accountLabel);
     const path=await claudeTranscript(home,sessionUuid,project);
     if(!path)return {sourceIdentity:null,size:null,mtimeMs:null};
     const info=await stat(path);
@@ -130,8 +135,8 @@ export async function serveProviderHistoryCall(method:string,params:any,resolveH
     const offset=params.offset,limit=params.maxBytes;
     if(!Number.isSafeInteger(offset)||offset<0||!Number.isSafeInteger(limit)||limit<1||limit>MAX_TRANSCRIPT_CHUNK)
       throw new Error('INVALID_PROVIDER_TRANSCRIPT_RANGE');
-    const home=resolveHome('claude-code',accountLabel);
-    if(!home)throw new Error('PROVIDER_ACCOUNT_HOME_UNAVAILABLE');
+    const home=resolveReadHome('claude-code',accountLabel);
+    if(!home)throw homeUnavailable('claude-code',accountLabel);
     const path=await claudeTranscript(home,sessionUuid,project);
     if(!path) return {sourceIdentity:null,snapshotSize:null,bytes:'',eof:true};
     const handle=await open(path,'r');
@@ -153,8 +158,8 @@ export async function serveProviderHistoryCall(method:string,params:any,resolveH
     const accountLabel=account(params.account),threadId=uuid(params.threadId);
     const identities=params.identities;
     if(!Array.isArray(identities)||identities.length>2_000||identities.some((value:any)=>!value||typeof value.turnId!=='string'||value.turnId.length>512||typeof value.itemId!=='string'||value.itemId.length>512))throw new Error('INVALID_PROVIDER_HISTORY_IDENTITIES');
-    const home=resolveHome('codex',accountLabel);
-    if(!home)throw new Error('PROVIDER_ACCOUNT_HOME_UNAVAILABLE');
+    const home=resolveReadHome('codex',accountLabel);
+    if(!home)throw homeUnavailable('codex',accountLabel);
     const request=(name:string,args:Record<string,unknown>)=>sharedCodexAppServerClient().request(name,args);
     const timestamps=await codexTranscriptTimestamps(threadId,request,home);
     return {threadId,timestamps:identities.flatMap(({turnId,itemId}:any)=>{
@@ -167,7 +172,7 @@ export async function serveProviderHistoryCall(method:string,params:any,resolveH
     if(typeof subject!=='string'||!subject.trim()||subject.length>20_000||!Number.isSafeInteger(beforeMs)||beforeMs<0)throw new Error('INVALID_AUTHORED_SUBJECT_REQUEST');
     let homes:{account:string;home:string}[];
     if(params.account===null){homes=resolveHomes?.(kind)??[];}
-    else {const label=account(params.account),home=resolveHome(kind,label);homes=home?[{account:label,home}]:[];}
+    else {const label=account(params.account),home=resolveReadHome(kind,label);homes=home?[{account:label,home}]:[];}
     const found=(await Promise.all(homes.map(async entry=>({account:entry.account,paths:await exactTranscriptInHome(kind,entry.home,nativeId)}))))
       .flatMap(entry=>entry.paths.map(path=>({account:entry.account,path})));
     if(params.account===null){
@@ -190,7 +195,7 @@ export async function serveProviderHistoryCall(method:string,params:any,resolveH
     const project=cwd(params.cwd),name=params.name;
     if(typeof name!=='string'||name.length>240||name.includes('/')||name.includes('\\'))throw new Error('INVALID_PROVIDER_RESTORE');
     const home=resolveHome(kind,accountLabel);
-    if(!home)throw new Error('PROVIDER_ACCOUNT_HOME_UNAVAILABLE');
+    if(!home)throw homeUnavailable(kind,accountLabel);
     let destination:string;
     if(kind==='claude-code'){
       if(name!==`${nativeId}.jsonl`)throw new Error('INVALID_PROVIDER_RESTORE_NAME');
