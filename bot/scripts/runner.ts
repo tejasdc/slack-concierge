@@ -32,7 +32,7 @@ import {serveRunnerMachineCalls} from '../src/runner-machine-calls';
 import {codexLeftoverProcesses,codexProcessStillRunning} from '../src/codex-leftover-processes';
 import {localWatchMachine,serveWatchCall} from '../src/watch-machine';
 import {rewriteRelayedCodexRequest,writeRunnerConnection,type RunnerMachine} from '../src/runner-machine';
-import {runnerAccountHome,runnerAccountHomes,runnerTranscriptHomes,runnerClaudeAccountEmail,findRunnerProviderSessionHome,runnerCodexRepairActive,serveRunnerAccountCall} from '../src/runner-provider-accounts';
+import {runnerAccountHome,runnerAccountReadHome,runnerAccountHomes,runnerTranscriptHomes,runnerClaudeAccountEmail,findRunnerProviderSessionHome,runnerCodexRepairActive,serveRunnerAccountCall} from '../src/runner-provider-accounts';
 import {serveProviderHistoryCall} from '../src/runner-provider-history';
 import {runnerTurnEnvironment} from '../src/runner-turn-environment';
 import {restoreArchivedClaudeTranscript} from '../src/claude-archive-resume';
@@ -647,7 +647,7 @@ function answerMachineCalls(id:string) {
     if(method==='ping')return true;
     if(method.startsWith('watch.'))return serveWatchCall(watchMachine,stateDir,method.slice('watch.'.length),params);
     if(method.startsWith('accounts.'))return serveRunnerAccountCall(method,params,{activeTurns:turns.size,botDir});
-    if(method.startsWith('provider-history.'))return serveProviderHistoryCall(method,params,runnerAccountHome,stateDir,runnerAccountHomes);
+    if(method.startsWith('provider-history.'))return serveProviderHistoryCall(method,params,runnerAccountHome,stateDir,runnerAccountHomes,runnerAccountReadHome);
     if(method.startsWith('provider-fork.'))return serveRunnerProviderForkCall(method,params,{
       resolveHome:runnerAccountHome,
       resolveProject:async(project,path)=>{

@@ -36,6 +36,13 @@ try{
   let changed=false;
   try{await call('provider-history.claude.transcript.read',{account,sessionUuid,cwd,offset:0,maxBytes:64,sourceIdentity:'0'.repeat(64),snapshotSize:metadata.size});}catch(error){changed=(error as Error).message==='PROVIDER_TRANSCRIPT_CHANGED';}
   if(!changed)throw new Error('changed source identity was accepted');
+  // A lapsed sign-in is no launch home, but its own folder still answers history reads (2026-12-17).
+  const lapsed=(method:string,params:any)=>serveProviderHistoryCall(method,params,(()=>null) as any,state,resolveHomes as any,resolveHome as any);
+  const lapsedStat=await lapsed('provider-history.claude.transcript.stat',{account,sessionUuid,cwd}) as any;
+  if(lapsedStat.sourceIdentity!==metadata.sourceIdentity)throw new Error('a signed-out account folder did not answer its history read');
+  let named='';
+  try{await call('provider-history.claude.transcript.stat',{account:'gone@example.test',sessionUuid,cwd});}catch(error){named=(error as Error).message;}
+  if(!named.startsWith('PROVIDER_ACCOUNT_HOME_UNAVAILABLE')||!named.includes('gone@example.test'))throw new Error('a missing account home refusal must name the account');
 
   const restoreId=randomUUID(),restoreUuid='0192a345-6789-7abc-8def-112233445566';
   const restored=Buffer.from(`${JSON.stringify({type:'user',uuid:'archive-1',sessionId:restoreUuid,message:{role:'user',content:'archived exact material'}})}\n`);
