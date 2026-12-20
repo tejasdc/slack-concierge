@@ -107,6 +107,8 @@ wording and Tejas's quoted reasons as dated evidence, not current operating auth
   session to change them. See [router actions](docs/runbooks/ROUTER-ACTIONS.md).
 - [Direct thread notices](docs/contracts/native-inbox.md) from a worker follow
   its open Inbox work and delegated request chain, preserving the posting agent.
+- A needs_you outcome or needs_decision reply is checked for a micro UI card and
+  counted per provider; see [micro UI questions](docs/architecture/MICRO-UI-QUESTIONS.md).
 - A request closes through an explicit reply command, never an agent's prose or
   silence. Follow the per-run `REQUEST_PROTOCOL` and `sessions --help`; they
   carry the live syntax and enforcement. The [request and return contract](docs/architecture/SESSION-OWNER.md#requests-and-returns)
