@@ -78,6 +78,91 @@ try{
     const found=(await sweep()).adopted.map(a=>a.claim.turn_id).includes(turnId);
     assert.equal(found,tries<PARKED_CODEX_FOLLOW_LIMIT,`try ${tries}`);
   }
+  // An exhausted acknowledged input is only a provider terminal observation. The peer renewal
+  // request must remain open and neither its original receipt nor its dispatch can be rewritten.
+  const {reconcileExhaustedCodexTerminal}=await import('../src/executions');
+  const {nativeRunId,recordSessionEvent}=await import('../src/session-inputs');
+  const {nativeInputClientMessageId}=await import('../src/native-result-identity');
+  const {SETTLED_EXECUTION_SQL}=await import('../src/state');
+  async function terminalFixture(name:string){
+    const {turnId,executionId}=await parkedCodexTurn(name);
+    const turn=db.query('SELECT session_id,accepted_input_id,dispatch_attempt FROM turns WHERE id=?').get(turnId) as any;
+    const session=db.query('SELECT binding_generation,agent_session_uuid FROM sessions WHERE id=?').get(turn.session_id) as any;
+    const requestId=`request-${name}`,providerTurnId=`provider-turn-${name}`,runId=nativeRunId(turnId);
+    const admission={provider:'codex',inputId:turn.accepted_input_id,runId,bindingGeneration:session.binding_generation};
+    db.query('UPDATE session_inputs SET request_id=?,receipt_json=? WHERE id=?').run(requestId,JSON.stringify({admission}),turn.accepted_input_id);
+    db.query(`INSERT INTO session_peer_deliveries(request_id,peer,origin_session_id,origin_input_id,origin_run_id,target_session_id,target_input_id,requested_effect,created_at_ms)
+      VALUES(?,?,?,?,?,?,?,?,?)`).run(requestId,'server','origin','origin-input','origin-run',turn.session_id,turn.accepted_input_id,'work',Date.now());
+    db.query(`UPDATE turns SET provider_turn_id=?,provider_started_at=CURRENT_TIMESTAMP,provider_input_acknowledged_at=CURRENT_TIMESTAMP WHERE id=?`).run(providerTurnId,turnId);
+    recordSessionEvent({eventId:`provider-turn-attempt:${turnId}:1`,sessionId:turn.session_id,inputId:turn.accepted_input_id,turnId,
+      kind:'provider_turn_attempt',payload:{provider:'codex',providerTurnId,dispatchAttempt:1}});
+    db.query('UPDATE executions SET adoptions=? WHERE execution_id=?').run(PARKED_CODEX_FOLLOW_LIMIT,executionId);
+    const item={turnId:providerTurnId,item:{type:'userMessage',id:`user-${name}`,clientId:nativeInputClientMessageId(turnId,1)}};
+    return {turnId,executionId,requestId,providerTurnId,threadId:session.agent_session_uuid,item,accepted:turn.accepted_input_id};
+  }
+  const exact=await terminalFixture('terminal-exact');
+  const methods:string[]=[];
+  function history(fixture:typeof exact,extra:any[]=[],change?:()=>void,incomplete=false){
+    return {connect:async()=>1,request:async(method:string,params:any)=>{
+      methods.push(method);assert.equal(params.threadId,fixture.threadId);
+      if(method==='thread/turns/list')return params.cursor
+        ?{data:[{id:fixture.providerTurnId,status:'interrupted'}],nextCursor:null}
+        :{data:[{id:'earlier',status:'completed'}],nextCursor:'next'};
+      if(method==='thread/queue/list')return {data:[],nextCursor:null};
+      if(method==='thread/read')return {thread:{id:fixture.threadId,status:{type:'notLoaded'}}};
+      assert.equal(method,'thread/items/list');assert.equal(params.turnId,fixture.providerTurnId);
+      if(change)change();
+      return {data:[fixture.item,...extra],nextCursor:incomplete?'repeated':null};
+    }} as any;
+  }
+  const receipt=db.query('SELECT receipt_json FROM session_inputs WHERE id=?').get(exact.accepted);
+  const submissions=db.query('SELECT count(*) AS n FROM turns').get();
+  assert.equal(await reconcileExhaustedCodexTerminal(exact.turnId,history(exact)),true);
+  assert.deepEqual(methods,['thread/turns/list','thread/turns/list','thread/items/list','thread/queue/list','thread/read']);
+  assert.deepEqual(db.query(`SELECT status,dispatch_attempt,provider_turn_id,(${SETTLED_EXECUTION_SQL}) AS settled FROM turns prerequisite WHERE id=?`).get(exact.turnId),
+    {status:'interrupted',dispatch_attempt:1,provider_turn_id:exact.providerTurnId,settled:0});
+  assert.deepEqual(db.query('SELECT closed_at_ms FROM session_peer_deliveries WHERE request_id=?').get(exact.requestId),{closed_at_ms:null});
+  assert.deepEqual(db.query('SELECT receipt_json FROM session_inputs WHERE id=?').get(exact.accepted),receipt);
+  assert.deepEqual(db.query('SELECT count(*) AS n FROM turns').get(),submissions);
+  assert.equal(await reconcileExhaustedCodexTerminal(exact.turnId,history(exact)),false,'repeated observation is a no-op');
+  assert.equal((db.query(`SELECT count(*) AS n FROM session_owner_events WHERE turn_id=? AND kind='codex_terminal_reconciliation'`).get(exact.turnId) as any).n,1);
+  for(const [name,extra] of [['assistant',{type:'agentMessage'}],['tool',{type:'commandExecution'}],['unknown',{type:'futureEffect'}] ] as const){
+    const fixture=await terminalFixture(`terminal-${name}`);
+    assert.equal(await reconcileExhaustedCodexTerminal(fixture.turnId,history(fixture,[{turnId:fixture.providerTurnId,item:extra}])),false);
+    assert.deepEqual(db.query('SELECT status FROM turns WHERE id=?').get(fixture.turnId),{status:'parked'});
+  }
+  const incomplete=await terminalFixture('terminal-incomplete');
+  await assert.rejects(reconcileExhaustedCodexTerminal(incomplete.turnId,history(incomplete,[],undefined,true)),/invalid cursor/);
+  assert.deepEqual(db.query('SELECT status FROM turns WHERE id=?').get(incomplete.turnId),{status:'parked'});
+  const raced=await terminalFixture('terminal-stop-race');
+  assert.equal(await reconcileExhaustedCodexTerminal(raced.turnId,history(raced,[],()=>db.query('UPDATE turns SET stop_requested_at=CURRENT_TIMESTAMP WHERE id=?').run(raced.turnId))),false);
+  assert.deepEqual(db.query('SELECT status FROM turns WHERE id=?').get(raced.turnId),{status:'parked'});
+  const wrongIdentity=await terminalFixture('terminal-wrong-client');
+  wrongIdentity.item.item.clientId='another-input';
+  assert.equal(await reconcileExhaustedCodexTerminal(wrongIdentity.turnId,history(wrongIdentity)),false);
+  const queued=await terminalFixture('terminal-native-queue'),queuedClient=history(queued);
+  const readQueued=queuedClient.request;
+  queuedClient.request=(method:string,params:any)=>method==='thread/queue/list'
+    ?Promise.resolve({data:[{id:'later-native-input'}],nextCursor:null}):readQueued(method,params);
+  assert.equal(await reconcileExhaustedCodexTerminal(queued.turnId,queuedClient),false);
+  const missingCursor=await terminalFixture('terminal-missing-cursor'),missingCursorClient=history(missingCursor);
+  const readMissing=missingCursorClient.request;
+  missingCursorClient.request=(method:string,params:any)=>method==='thread/items/list'
+    ?Promise.resolve({data:[missingCursor.item]}):readMissing(method,params);
+  await assert.rejects(reconcileExhaustedCodexTerminal(missingCursor.turnId,missingCursorClient),/no complete page/);
+  const newEffect=await terminalFixture('terminal-owner-effect');
+  const effectSource= db.query('SELECT session_id,native_run_id FROM turns WHERE id=?').get(newEffect.turnId) as any;
+  assert.equal(await reconcileExhaustedCodexTerminal(newEffect.turnId,history(newEffect,[],()=>retainSessionInput({
+    sessionId:effectSource.session_id,scope:'fixture-effect',actionId:'fixture-effect',kind:'action',origin:'agent',
+    sourceInputId:newEffect.accepted,sourceRunId:effectSource.native_run_id,payload:{kind:'effect'}}))),false);
+  for(const fixture of [wrongIdentity,queued,missingCursor,newEffect])
+    assert.deepEqual(db.query('SELECT status FROM turns WHERE id=?').get(fixture.turnId),{status:'parked'});
+  const proofLost=await terminalFixture('terminal-proof-rollback');
+  const {exhaustedCodexTerminalCandidate,settleExhaustedCodexTerminal}=await import('../src/state');
+  assert.throws(()=>settleExhaustedCodexTerminal(exhaustedCodexTerminalCandidate(proofLost.turnId,PARKED_CODEX_FOLLOW_LIMIT)!,
+    PARKED_CODEX_FOLLOW_LIMIT,()=>{}),/retain its exact owner proof/);
+  assert.deepEqual(db.query('SELECT status FROM turns WHERE id=?').get(proofLost.turnId),{status:'parked'});
+  console.log('terminal reconciliation fixture: only the exact empty interrupted attempt was recorded; peer request and receipt preserved, possible effects and incomplete history refused');
   console.log('parked codex follow fixture: parked Codex turns were taken back two per sweep and given up after a few tries');
 }finally{
   rmSync(scratch,{recursive:true,force:true});

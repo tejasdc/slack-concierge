@@ -249,7 +249,7 @@ import { legacyProgressChunks, progressActivityIdAfterChunks, type SlackAgentPro
 import { beginAgentProgressMessages, createProgressMessageClient, hasAgentProgressMessages, queueAgentProgressMessages, projectAgentProgressMessages } from "./agent-progress-messages";
 import { handleAgentSessionStop } from "./agent-session-stop";
 import { GHOST_TURN_INTERRUPT_AGE_MS, reconcileRecoverableTurns, sweepGhostRunningTurns } from "./turn-recovery";
-import { claimAdoptableExecutions, forgetTrackedHostedExecutionsOfTurn, hostedTurns, releaseSettledExecutionsAfterServing, watchHeldExecution, type Adoption } from "./executions";
+import { reconcileExhaustedCodexTerminals, claimAdoptableExecutions, forgetTrackedHostedExecutionsOfTurn, hostedTurns, releaseSettledExecutionsAfterServing, watchHeldExecution, type Adoption } from "./executions";
 import { beginRunnerTurnDrain } from "./runner-host-access";
 import { interruptOrphanedTurn, observeExecutionChanges } from "./state";
 import {recoverExhaustedClaudeWork} from './provider-exhaustion-recovery';
@@ -3845,10 +3845,11 @@ async function reconcilePriorInstanceTurns() {
     if (draining || parkedRecoveryActive) return;
     parkedRecoveryActive = true;
     void claimAdoptableExecutions({ instanceId, isOwnerAlive: isProcessIdentityAlive, onlyParked: true })
-      .then(found => {
+      .then(async found => {
         for (const adoption of found.adopted) runAdopted(adoption);
         for (const held of found.held) watchHeldExecution(held, { stopped: () => draining, adopt: runAdopted,
           interrupt: (turnId, reason) => { interruptOrphanedTurn(turnId, instanceId, reason); sessionTurnQueue?.wake(); } });
+        if(!draining)await reconcileExhaustedCodexTerminals();
       }).catch(error => log("error", "parked_execution_recovery_failed", errorFields(error)))
       .finally(() => { parkedRecoveryActive = false; });
   }, 60_000);

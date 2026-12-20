@@ -6,7 +6,12 @@
  * `turns.owner_instance_id` stays the coordinator's claim on the turn and nothing else.
  */
 import { rm } from "node:fs/promises";
-import { db, executionChanged, queuedTurnClaimRow, settleSupersededParkedTurn, type QueuedTurnClaimRow } from "./state";
+import { createHash } from "node:crypto";
+import { db, executionChanged, queuedTurnClaimRow, settleSupersededParkedTurn, exhaustedCodexTerminalCandidate, settleExhaustedCodexTerminal, getSessionById, type QueuedTurnClaimRow } from "./state";
+import { sharedCodexAppServerClient, codexRelayRunner, type CodexAppServerClientLike } from "./codex-app-server-client";
+import { readCodexNativePages } from "./codex-native-observations";
+import { nativeInputClientMessageId } from "./native-result-identity";
+import { providerRunnerForSession, recordSessionEvent, stablePayload } from "./session-inputs";
 import { log, errorFields } from "./log";
 import { unpinCodexThreadHooks } from "./hook-pins";
 import { watchHostsInUse } from "./watches";
@@ -276,6 +281,63 @@ export function claimExecutionTurn(execution: ExecutionRow, previousOwner: strin
 export const PARKED_CODEX_FOLLOW_WINDOW_MS = 24 * 60 * 60_000;
 export const PARKED_CODEX_FOLLOW_LIMIT = 3;
 export const PARKED_CODEX_PER_SWEEP = 2;
+
+/** Disposition of a released native execution after the same-turn follow budget is spent.
+ * This uses only stock history observation; no thread resume or provider dispatch occurs. */
+export async function reconcileExhaustedCodexTerminal(turnId:number,client:CodexAppServerClientLike):Promise<boolean> {
+  const candidate=exhaustedCodexTerminalCandidate(turnId,PARKED_CODEX_FOLLOW_LIMIT);
+  if(!candidate)return false;
+  const session=getSessionById(candidate.sessionId)!;
+  const runner=providerRunnerForSession(session);
+  if(runner.status==='bound'&&runner.runner!==codexRelayRunner())return false;
+  const generation=await client.connect();
+  const options={expectedConnectionGeneration:generation,requestTimeoutMs:10_000};
+  const turns=await readCodexNativePages(client,'thread/turns/list',{threadId:candidate.threadId,itemsView:'notLoaded'},options);
+  // The target must still be the last native turn, with every earlier turn terminal.
+  if(turns.length===0||turns.at(-1)?.id!==candidate.providerTurnId||turns.at(-1)?.status!=='interrupted'
+    ||turns.some(turn=>typeof turn?.id!=='string'||!['completed','failed','interrupted'].includes(turn.status))
+    ||new Set(turns.map(turn=>turn.id)).size!==turns.length)return false;
+  const items=await readCodexNativePages(client,'thread/items/list',{threadId:candidate.threadId,turnId:candidate.providerTurnId},options);
+  const entry=items[0],item=entry?.item;
+  if(items.length!==1||entry?.turnId!==candidate.providerTurnId||item?.type!=='userMessage'
+    ||typeof item.id!=='string'||!item.id||item.clientId!==nativeInputClientMessageId(turnId,candidate.dispatchAttempt))return false;
+  const queue=await client.request('thread/queue/list',{threadId:candidate.threadId,cursor:null,limit:100},options);
+  const thread=(await client.request('thread/read',{threadId:candidate.threadId,includeTurns:false},options))?.thread;
+  if(!Array.isArray(queue?.data)||queue.data.length!==0||queue.nextCursor!==null
+    ||thread?.id!==candidate.threadId||!['idle','notLoaded'].includes(thread.status?.type))return false;
+  // Re-read the same native connection before the synchronous owner transaction; any owner
+  // admission, Stop, new effect, binding change or custody change during the read refuses it.
+  if(await client.connect()!==generation)return false;
+  const current=getSessionById(candidate.sessionId);
+  if(!current||JSON.stringify(providerRunnerForSession(current))!==JSON.stringify(runner))return false;
+  const {receiptJson,...identity}=candidate;
+  const receiptSha256=createHash('sha256').update(receiptJson).digest('hex');
+  const historySha256=createHash('sha256').update(stablePayload({turns,items,queue,thread})).digest('hex');
+  return settleExhaustedCodexTerminal(candidate,PARKED_CODEX_FOLLOW_LIMIT,()=>recordSessionEvent({
+    eventId:`codex-terminal-reconciliation:${turnId}:${candidate.dispatchAttempt}`,sessionId:candidate.sessionId,
+    inputId:candidate.inputId,turnId,kind:'codex_terminal_reconciliation',payload:{...identity,receiptSha256,historySha256,
+      provider:'codex',status:'interrupted',userItemId:item.id,clientId:item.clientId,itemCount:1,
+      nativeTurnCount:turns.length,threadStatus:thread.status.type,queuedSubmissionCount:0,observedAt:new Date().toISOString()}}));
+}
+
+// Fair, bounded observation on the existing parked recovery sweep. The provider may be absent or
+// history incomplete, so a failed read leaves the same custody eligible for a later observation.
+let lastExhaustedCodexTurn=0;
+export async function reconcileExhaustedCodexTerminals() {
+  const candidates=db.query(`SELECT turn.id AS turnId FROM executions execution JOIN turns turn ON turn.id=execution.turn_id
+    WHERE execution.supervisor='codex-daemon' AND execution.state='released' AND execution.adoptions>=?
+      AND turn.status='parked' AND turn.dispatch_failure_class='parked_ambiguous'
+      AND turn.stop_requested_at IS NULL AND turn.dispatch_attempt=execution.dispatch_attempt
+      AND turn.provider_input_acknowledged_at IS NOT NULL
+    ORDER BY turn.id<=?,turn.id LIMIT ?`).all(PARKED_CODEX_FOLLOW_LIMIT,lastExhaustedCodexTurn,PARKED_CODEX_PER_SWEEP) as {turnId:number}[];
+  for(const candidate of candidates){
+    lastExhaustedCodexTurn=candidate.turnId;
+    try {
+      if(await reconcileExhaustedCodexTerminal(candidate.turnId,sharedCodexAppServerClient()))
+        log('info','codex_exhausted_terminal_reconciled',{turn_id:candidate.turnId});
+    } catch(error) {log('warn','codex_exhausted_terminal_unconfirmed',{turn_id:candidate.turnId,...errorFields(error)});}
+  }
+}
 
 export type HeldExecution = { execution: ExecutionRow; reason: "unresponsive" | "protocol" };
 

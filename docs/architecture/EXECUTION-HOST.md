@@ -149,6 +149,18 @@ Taking back:
    thread history, and a turn that history never shows is retried as never sent
    ([failure record](../incidents/2026-11-12-codex-connection-loss-parked-unsent-turns.md)). A superseded parked host is signalled to stop; after its provider
    exits, the older turn is marked interrupted and the later turn stays in place.
+   Once all three follows are spent, the same owner sweep may observe a released, acknowledged,
+   single-attempt native Codex work request whose outcome is still parked. The owner reads the
+   exact bound thread and complete paginated turn and item history without resuming the thread.
+   Only an interrupted latest turn with the exact input client identity as its sole item, an empty
+   native queue and an idle or unloaded thread qualifies. It refuses missing or repeated cursors,
+   any other item, conflicting receipt, retained action, artifact or steering evidence, a Stop,
+   another live execution, a later admission or a changed binding. The owner revalidates the same
+   receipt and guards inside an immediate transaction and records the terminal evidence alongside
+   the interrupted turn. The original acknowledgement, attempt and released execution remain in
+   custody. The interrupted status leaves the original peer or local work request open for explicit
+   disposition. The sweep neither resumes a provider thread nor authorizes another dispatch;
+   failed observation leaves the original park. See the [failure record](../incidents/2026-12-19-exhausted-mac-renewal-terminal-custody.md).
    A recovered closing answer advances attention again even if the parking notice was already
    read; the answer is a new arrival in his thread.
    If an older turn was superseded, its Inbox request remains open. The Inbox recovery path

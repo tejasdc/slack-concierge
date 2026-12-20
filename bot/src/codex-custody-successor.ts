@@ -12,6 +12,7 @@ import {requireCustodyReader,assertInstalledCustodyController} from './codex-cus
 import {sessionInputInstructions} from './session-input-context';
 import {isWritingSession,WRITING_SESSION_STANDING} from './session-roles';
 import type {CodexAppServerClientLike} from './codex-app-server-client';
+import {readCodexNativePages as pages} from "./codex-native-observations";
 import {proveCodexInputNeverAcknowledged} from './codex-unacknowledged-proof';
 import {ledgerDurable} from './ledger-durability-barrier';
 import {custodyConnection} from './codex-custody-connection';
@@ -100,19 +101,6 @@ function assertExcluded(sessionId:number) {
     ||db.query(`SELECT 1 FROM turn_steering_messages s JOIN turns t ON t.id=s.turn_id
       WHERE t.session_id=? AND s.status IN ('sending','ambiguous') LIMIT 1`).get(sessionId))
     fail('A predecessor execution or relevant effect remains unresolved.');
-}
-
-async function pages(client:CodexAppServerClientLike,method:string,params:Record<string,unknown>):Promise<any[]> {
-  const all:any[]=[],seen=new Set<string>();let cursor:string|null=null;
-  do {
-    const page=await client.request(method,{...params,cursor,limit:100,sortDirection:'asc'});
-    if(!Array.isArray(page?.data))fail('Native observation returned no complete page.');
-    all.push(...page.data);
-    cursor=page.nextCursor??null;
-    if(cursor!==null&&(typeof cursor!=='string'||seen.has(cursor)))fail('Native observation repeated an invalid cursor.');
-    if(cursor)seen.add(cursor);
-  }while(cursor);
-  return all;
 }
 
 async function reconcileSelected(client:CodexAppServerClientLike,facts:ReturnType<typeof selectedFacts>) {

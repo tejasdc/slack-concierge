@@ -4591,6 +4591,88 @@ export function parkRunningTurnAfterProviderFailure(input: {
   })();
 }
 
+/** The exact single acknowledged attempt eligible for observation after native following is exhausted. */
+export function exhaustedCodexTerminalCandidate(turnId:number,followLimit:number) {
+  const row=db.query(`SELECT turn.id AS turnId,turn.session_id AS sessionId,turn.native_run_id AS runId,
+      accepted.id AS inputId,accepted.request_id AS requestId,turn.provider_turn_id AS providerTurnId,
+      accepted.receipt_json AS receiptJson,session.agent_session_uuid AS threadId,session.binding_generation AS bindingGeneration,
+      json_type(session.native_metadata_json,'$.providerRunner') AS runnerPinType,json_extract(session.native_metadata_json,'$.providerRunner') AS runnerPin,
+      execution.execution_id AS executionId,execution.adoptions,turn.dispatch_attempt AS dispatchAttempt
+    FROM turns turn JOIN sessions session ON session.id=turn.session_id
+    JOIN session_inputs accepted ON accepted.id=turn.accepted_input_id AND accepted.turn_id=turn.id AND accepted.session_id=session.id
+    JOIN executions execution ON execution.turn_id=turn.id AND execution.session_id=session.id AND execution.dispatch_attempt=turn.dispatch_attempt
+    WHERE turn.id=? AND turn.turn_kind='native' AND turn.status='parked' AND turn.dispatch_failure_class='parked_ambiguous'
+      AND turn.owner_instance_id IS NULL AND turn.stop_requested_at IS NULL AND turn.dispatch_attempt=1
+      AND turn.native_run_id IS NOT NULL AND turn.provider_turn_id IS NOT NULL AND turn.provider_input_acknowledged_at IS NOT NULL
+      AND turn.provider_admission_intended_at IS NOT NULL AND turn.provider_started_at IS NOT NULL AND turn.outbound_text IS NULL
+      AND session.provider_id='codex' AND session.agent_session_uuid IS NOT NULL AND session.status IN ('idle','error')
+      AND json_extract(session.native_metadata_json,'$.outside') IS NOT 1
+      AND json_extract(session.native_metadata_json,'$.suspended') IS NOT 1
+      AND json_extract(session.native_metadata_json,'$.interactionPolicy') IS NOT 'consultation-only'
+      AND accepted.steering_id IS NULL AND accepted.request_id IS NOT NULL
+      AND json_extract(accepted.receipt_json,'$.admission.provider')='codex'
+      AND json_extract(accepted.receipt_json,'$.admission.inputId')=accepted.id
+      AND json_extract(accepted.receipt_json,'$.admission.runId')=turn.native_run_id
+      AND json_extract(accepted.receipt_json,'$.admission.bindingGeneration')=session.binding_generation
+      AND EXISTS (SELECT 1 FROM session_owner_events attempt WHERE attempt.event_id='provider-turn-attempt:'||turn.id||':'||turn.dispatch_attempt
+        AND attempt.turn_id=turn.id AND attempt.session_id=session.id
+        AND attempt.input_id=accepted.id AND attempt.kind='provider_turn_attempt'
+        AND json_extract(attempt.payload_json,'$.provider')='codex'
+        AND json_extract(attempt.payload_json,'$.dispatchAttempt')=turn.dispatch_attempt
+        AND json_extract(attempt.payload_json,'$.providerTurnId')=turn.provider_turn_id)
+      AND NOT EXISTS (SELECT 1 FROM session_owner_events attempt WHERE attempt.turn_id=turn.id AND attempt.kind='provider_turn_attempt'
+        AND attempt.event_id<>'provider-turn-attempt:'||turn.id||':'||turn.dispatch_attempt)
+      AND execution.provider='codex' AND execution.supervisor='codex-daemon' AND execution.state='released' AND execution.adoptions>=?
+      AND NOT EXISTS (SELECT 1 FROM executions other WHERE other.turn_id=turn.id AND other.execution_id<>execution.execution_id)
+      AND NOT EXISTS (SELECT 1 FROM executions active WHERE active.session_id=session.id AND active.state IN ('intended','live','exited'))
+      AND NOT EXISTS (SELECT 1 FROM turns other WHERE other.session_id=session.id AND other.id<>turn.id AND other.status IN ('running','delivering'))
+      AND NOT EXISTS (SELECT 1 FROM turns later WHERE later.session_id=session.id AND later.id>turn.id
+        AND (later.provider_admission_intended_at IS NOT NULL OR later.provider_started_at IS NOT NULL
+          OR later.provider_turn_id IS NOT NULL OR later.provider_input_acknowledged_at IS NOT NULL))
+      AND NOT EXISTS (SELECT 1 FROM turn_steering_messages steering WHERE steering.turn_id=turn.id)
+      AND NOT EXISTS (SELECT 1 FROM session_owner_events event WHERE event.turn_id=turn.id
+        AND (event.kind='result' OR (event.kind='message' AND json_extract(event.payload_json,'$.message.role') IS NOT 'user')))
+      AND NOT EXISTS (SELECT 1 FROM session_inputs effect WHERE effect.source_input_id=accepted.id)
+      AND NOT EXISTS (SELECT 1 FROM turn_artifact_deliveries artifact WHERE artifact.turn_id=turn.id)
+      AND NOT EXISTS (SELECT 1 FROM codex_custody_successors custody WHERE custody.canonical_input_id=accepted.id OR custody.placement_input_id=accepted.id)
+      AND NOT EXISTS (SELECT 1 FROM provider_recovery_inputs recovery WHERE recovery.source_turn_id=turn.id)
+      AND NOT EXISTS (SELECT 1 FROM session_handoffs handoff WHERE handoff.predecessor_session_id=session.id AND handoff.state IN ('proposed','accepted'))
+      AND (EXISTS (SELECT 1 FROM session_peer_deliveries request WHERE request.request_id=accepted.request_id
+        AND request.target_input_id=accepted.id AND request.target_session_id=session.id AND request.closed_at_ms IS NULL AND request.requested_effect='work'
+        AND NOT EXISTS (SELECT 1 FROM session_peer_replies reply WHERE reply.request_id=request.request_id AND reply.kind='final'))
+        OR EXISTS (SELECT 1 FROM session_communication_requests request WHERE request.request_id=accepted.request_id
+          AND request.target_input_id=accepted.id AND request.target_session_id=session.id AND request.outcome IS NULL
+          AND json_extract(request.payload_json,'$.requestedEffect')='work'))`)
+    .get(turnId,followLimit) as {turnId:number;sessionId:number;runId:string;inputId:string;requestId:string;providerTurnId:string;
+      threadId:string;bindingGeneration:number;executionId:string;adoptions:number;dispatchAttempt:number;receiptJson:string;
+      runnerPinType:string|null;runnerPin:string|null}|null;
+  if(!row)return null;
+  const batch=getTurnArtifactBatch(turnId);
+  if(batch&&(!['collecting','abandoned'].includes(batch.status)||!artifactReservationIsEmpty(batch.directory_path)))return null;
+  return row;
+}
+
+/** Retire only the parked execution. An interrupted provider is not a request disposition. */
+export function settleExhaustedCodexTerminal(input:NonNullable<ReturnType<typeof exhaustedCodexTerminalCandidate>>,followLimit:number,recordProof:()=>void):boolean {
+  return db.transaction(()=>{
+    const current=exhaustedCodexTerminalCandidate(input.turnId,followLimit);
+    if(!current||JSON.stringify(current)!==JSON.stringify(input))return false;
+    const reason='Codex history confirms this exact acknowledged turn was interrupted before any assistant or tool output. The work request remains open for its explicit disposition.';
+    const changed=db.query(`UPDATE turns SET status='interrupted',dispatch_failure_class=NULL,agent_text=?,delivery_status='not_available',
+      delivery_error=?,ended_at=COALESCE(ended_at,CURRENT_TIMESTAMP) WHERE id=? AND status='parked' AND dispatch_failure_class='parked_ambiguous'`)
+      .run(reason,reason,input.turnId).changes===1;
+    if(!changed)return false;
+    recordProof();
+    if(!db.query(`SELECT 1 FROM session_owner_events WHERE event_id=? AND kind='codex_terminal_reconciliation'
+      AND turn_id=? AND input_id=? AND session_id=?`).get(`codex-terminal-reconciliation:${input.turnId}:${input.dispatchAttempt}`,
+        input.turnId,input.inputId,input.sessionId))throw new Error('Terminal reconciliation must retain its exact owner proof.');
+    if(getTurnArtifactBatch(input.turnId)?.status==='collecting')abandonTurnArtifactBatch(input.turnId,reason);
+    queueTurnReactionCleanup(input.turnId);
+    turnFactChanged(input.turnId,'terminal');
+    return true;
+  }).immediate();
+}
+
 /** An abandoned old run is terminal only after its host has recorded the provider's exit. */
 export function settleSupersededParkedTurn(turnId: number): boolean {
   return db.transaction(() => {

@@ -32,7 +32,7 @@ import {providerAccountUsage} from './provider-account-usage';
 import {startBackgroundJobWatch} from './background-waits';
 import {startUpdateWaitWatch} from './update-wait-notices';
 import {startMachineWatchWorker,wakeWatchWorker} from './watches';
-import {claimAdoptableExecutions,forgetTrackedHostedExecutionsOfTurn,hostedTurns,releaseSettledExecutionsAfterServing,watchHeldExecution,type Adoption} from './executions';
+import {reconcileExhaustedCodexTerminals,claimAdoptableExecutions,forgetTrackedHostedExecutionsOfTurn,hostedTurns,releaseSettledExecutionsAfterServing,watchHeldExecution,type Adoption} from './executions';
 import {interruptOrphanedTurn,failUnacknowledgedClaudeParkedTurns} from './state';
 import {recoverExhaustedClaudeWork} from './provider-exhaustion-recovery';
 import {moveStandingRolesOffSpentProviders} from './standing-role-provider-failover';
@@ -116,10 +116,11 @@ export async function startSessionRuntime() {
     if(draining||parkedRecoveryActive)return;
     parkedRecoveryActive=true;
     void claimAdoptableExecutions({instanceId,isOwnerAlive:isProcessIdentityAlive,onlyParked:true})
-      .then(found=>{
+      .then(async found=>{
         for(const adoption of found.adopted)runAdopted(adoption);
         for(const held of found.held)watchHeldExecution(held,{stopped:()=>draining,adopt:runAdopted,
           interrupt:(turnId,reason)=>{interruptOrphanedTurn(turnId,instanceId,reason);queue.wake();}});
+        if(!draining)await reconcileExhaustedCodexTerminals();
       }).catch(error=>log('error','parked_execution_recovery_failed',errorFields(error)))
       .finally(()=>{parkedRecoveryActive=false;});
   },60_000);
