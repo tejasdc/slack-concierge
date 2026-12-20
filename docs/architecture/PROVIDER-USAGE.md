@@ -442,6 +442,11 @@ longer only a display: every reading is kept (`provider_usage_readings`), foreca
 Readings tighten to every minute once a window on the account in use is more than about
 halfway spent, because two samples cannot draw a line through a five-hour window;
 `startProviderUsageWatch` owns that cadence and both runtime compositions start it.
+The upkeep that follows each reading (held-work moves, exhausted-work recovery, notices,
+briefings and the rest) runs through `runReadingUpkeep`, one named pass per owner task, so
+owner reads interleave between passes instead of waiting for their sum; a pass over 100 ms
+logs `usage_upkeep_pass_slow`. Run back to back they held the loop up to 1.4 s and delayed a
+2 ms status read by 436 ms on 2026-12-19.
 
 Three minutes, not the original thirty: half an hour was chosen when these numbers only
 decorated a dialog, and a five-hour window can go from comfortable to spent inside one pass,

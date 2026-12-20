@@ -348,7 +348,7 @@ import {
   sandboxSlackIdentityMiddleware,
 } from "./sandbox-slack-identity";
 import {SessionExecutionHost} from './session-execution-host';
-import {scheduleProviderAccountUsageRefresh, startProviderUsageWatch, USAGE_REFRESH_MS} from './provider-account-usage';
+import {runReadingUpkeep, scheduleProviderAccountUsageRefresh, startProviderUsageWatch, USAGE_REFRESH_MS} from './provider-account-usage';
 import {watchAuthHeldCredentials} from './provider-activation';
 import {refreshUsageBreakdownIfStale} from './usage-breakdown';
 import {briefRunningSessions,noticeTurnContinuation,publishExpiringResetNotices,publishUsageForecastNotices} from './provider-usage-notice';
@@ -4045,7 +4045,24 @@ async function reconcilePriorInstanceTurns() {
 // watch cannot start competing reads of the same accounts. Each reading is followed by the
 // forecast check, which is what turns a number on a screen into a warning before the wall.
 function startServingProviderUsageWatch() {
-  startProviderUsageWatch({ stopped: () => draining, urgent: bankedUpkeep.hasActiveUnattendedBanked, onReading: () => { sessionExecutionHost.checkContradictedClaudeHold(); bankedUpkeep.onReading(); void keepThreadsCurrent((admission) => sessionExecutionHost.owner.admit(admission), (requestId, replacedBy) => sessionCommunication?.withdrawSupersededAttempt(requestId, replacedBy) ?? false).catch(error => log('error','inbox_recovery_pass_failed',errorFields(error))); reconcileCoveredTasteRequest(); recoverOctoberBudgetPauses(); recoverExhaustedClaudeWork(); moveStandingRolesOffSpentProviders(); moveHeldWork(); wakeDeferredQuestions(Date.now(), (admission) => sessionExecutionHost.owner.admit(admission)); void closeQuestionsAnsweredByTodos((admission) => sessionExecutionHost.owner.admit(admission)).catch(() => {}); sessionExecutionHost.owner.settleProposalsSoon(); publishUsageForecastNotices(recordOwnerEvent); publishExpiringResetNotices(recordOwnerEvent); refreshUsageBreakdownIfStale(); briefRunningSessions(admission => sessionExecutionHost.owner.admit(admission)); { const refusals = retryPendingActionRefusals(admission => sessionExecutionHost.owner.admit(admission)); if (refusals.returned.length || refusals.dropped.length) log(refusals.dropped.length ? 'warn' : 'info', 'action_refusal_returns_retried', { returned: refusals.returned, dropped: refusals.dropped }); } } });
+  startProviderUsageWatch({ stopped: () => draining, urgent: bankedUpkeep.hasActiveUnattendedBanked, onReading: () => { void runReadingUpkeep([
+    ['contradicted-claude-hold', () => sessionExecutionHost.checkContradictedClaudeHold()],
+    ['banked', () => bankedUpkeep.onReading()],
+    ['threads-current', () => void keepThreadsCurrent((admission) => sessionExecutionHost.owner.admit(admission), (requestId, replacedBy) => sessionCommunication?.withdrawSupersededAttempt(requestId, replacedBy) ?? false).catch(error => log('error','inbox_recovery_pass_failed',errorFields(error)))],
+    ['taste-request', () => reconcileCoveredTasteRequest()],
+    ['october-budget-pauses', () => recoverOctoberBudgetPauses()],
+    ['exhausted-claude-work', () => recoverExhaustedClaudeWork()],
+    ['standing-roles', () => moveStandingRolesOffSpentProviders()],
+    ['held-work', () => moveHeldWork()],
+    ['deferred-questions', () => wakeDeferredQuestions(Date.now(), (admission) => sessionExecutionHost.owner.admit(admission))],
+    ['todo-questions', () => void closeQuestionsAnsweredByTodos((admission) => sessionExecutionHost.owner.admit(admission)).catch(() => {})],
+    ['proposals', () => sessionExecutionHost.owner.settleProposalsSoon()],
+    ['forecast-notices', () => publishUsageForecastNotices(recordOwnerEvent)],
+    ['reset-notices', () => publishExpiringResetNotices(recordOwnerEvent)],
+    ['usage-breakdown', () => refreshUsageBreakdownIfStale()],
+    ['brief-running', () => briefRunningSessions(admission => sessionExecutionHost.owner.admit(admission))],
+    ['action-refusals', () => { const refusals = retryPendingActionRefusals(admission => sessionExecutionHost.owner.admit(admission)); if (refusals.returned.length || refusals.dropped.length) log(refusals.dropped.length ? 'warn' : 'info', 'action_refusal_returns_retried', { returned: refusals.returned, dropped: refusals.dropped }); }],
+  ]); } });
 }
 const stopBackgroundJobWatch = startBackgroundJobWatch(admission => sessionExecutionHost.owner.admit(admission));
 const stopUpdateWaitWatch = startUpdateWaitWatch({admit: admission => sessionExecutionHost.owner.admit(admission), stateDir: process.env.CONCIERGE_STATE_DIR!});
