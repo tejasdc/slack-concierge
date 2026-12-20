@@ -36,6 +36,8 @@ informational final whose dispatch owns an `asked` question, or is linked to a t
 source is his own message, is filed like any other answer: one reading item he reads, which keeps
 the thread open until he has read it. Unlinked research stays quiet.
 
+Follow-up the same day: the router could still end an unread answer with `topics question settle` (answered, withdrawn, declined, deferred). That command now refuses an open reading item; only his Read, or `topics acknowledge` citing his message, ends it, and `superseded` needs the newer reading that replaces it.
+
 ## Acceptance scenario
 
 - **Seed:** an Inbox thread rooted in his question, a thread request sourced from it, an
