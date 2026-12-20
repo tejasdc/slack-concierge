@@ -3580,6 +3580,20 @@ export function wakeDeferredQuestions(now=Date.now(),admit?:(input:{sessionId:nu
 /* ------------------------------------------------------------------ agents' answers in threads */
 
 /**
+ * Whether this dispatch carries something he asked: the router recorded a question he asked for
+ * it, or it is linked to a thread request that came from his own message.
+ */
+function dispatchAnswersHim(dispatchRequestId:string):boolean {
+  if(db.query(`SELECT 1 FROM inbox_questions WHERE kind='asked' AND json_extract(owner_json,'$.dispatchRequestId')=? LIMIT 1`).get(dispatchRequestId))return true;
+  for(const row of db.query('SELECT * FROM inbox_requests WHERE dispatches_json LIKE ?').all(`%${dispatchRequestId}%`) as any[]) {
+    const request=toStoredRequest(row);
+    if(!request.dispatches.some((dispatch:any)=>dispatch?.requestId===dispatchRequestId))continue;
+    if(request.sources.some(source=>{const input=getAcceptedSessionInput(source.inputId);return !!input&&humanAuthored(input);}))return true;
+  }
+  return false;
+}
+
+/**
  * An agent's answer goes into the thread it was asked for, and what it means for him is filed there
  * by the owner, with no router turn: the post (`postForwardedThreadAnswer`), then for a final answer
  * one item in Needs you with its notification — a question when the agent needs his decision, a
@@ -3615,7 +3629,11 @@ export function postAgentAnswer(answer:Parameters<typeof postForwardedThreadAnsw
   const postText=db.query('SELECT payload_json FROM session_owner_events WHERE event_id=?').get(post) as {payload_json:string}|null;
   const filedText=postText?String(JSON.parse(postText.payload_json).text??answer.text):answer.text;
   const disposition=answer.stalled?'failed':answer.informational?'completed':answer.workDisposition;
-  const quiet=answer.informational?'Information-only answer posted in the thread; no separate alert.':
+  // "Information only" limits what the answering agent may do, not whether he reads the answer.
+  // An informational answer to his own question is filed for him like any other result; only
+  // routine research nobody asked him about stays quiet (the Pixel 11 Pro answer of 2026-12-20
+  // was posted, filed nowhere, and its thread closed on it the same second).
+  const quiet=answer.informational&&!dispatchAnswersHim(answer.requestId)?'Information-only answer posted in the thread; no separate alert.':
     answer.workDisposition==='completed'&&typeof answer.quiet==='string'&&answer.quiet.trim()?answer.quiet.trim():null;
   // Filing closes the request before it files his item for this answer; the thread is judged once,
   // after both, below, so it never closes and reopens around one answer.
