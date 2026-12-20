@@ -126,7 +126,8 @@ wording and Tejas's quoted reasons as dated evidence, not current operating auth
   documented in [the Codex recovery runbook](docs/runbooks/CODEX-NATIVE-RECOVERY-ACCEPTANCE.md).
 - Exhausted native Codex same-turn follows may record an exact, effect-free terminal interruption
   through the existing owner sweep. The [execution host](docs/architecture/EXECUTION-HOST.md) owns
-  the proof and preserves the open work request and original provider admission.
+  the proof and preserves the original provider admission. Only a proven interruption of the pinned
+  Mac-local renewal may settle its external request as an owner reconciliation; ordinary work requests remain open.
 - Empty, unacknowledged service report-backs use a separate exact-input recovery with durable
   deduplication and immutable result history; see [router actions](docs/runbooks/ROUTER-ACTIONS.md#exact-codex-report-back-recovery)
   and [the incident evidence](docs/runbooks/CODEX-EMPTY-REPORT-BACK-RECOVERY-EVIDENCE.md).

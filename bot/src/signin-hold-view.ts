@@ -54,6 +54,9 @@ export const SIGNIN_HOLD_SCHEMA=`
   );
 `;
 
+/** The Mac session authorized to run provider sign-in in the saved browser. */
+export const SIGNIN_WORKER = { peer: "mac", address: "session:WzIsMTAwLDFd" } as const;
+
 /** The request one renewal notice becomes; the Mac's answer is found again by this name. */
 export function signInWorkerActionId(key:string):string {
   return key.replace(/[^A-Za-z0-9_-]/g,'-').slice(0,100);

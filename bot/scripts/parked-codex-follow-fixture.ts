@@ -162,6 +162,101 @@ try{
   assert.throws(()=>settleExhaustedCodexTerminal(exhaustedCodexTerminalCandidate(proofLost.turnId,PARKED_CODEX_FOLLOW_LIMIT)!,
     PARKED_CODEX_FOLLOW_LIMIT,()=>{}),/retain its exact owner proof/);
   assert.deepEqual(db.query('SELECT status FROM turns WHERE id=?').get(proofLost.turnId),{status:'parked'});
+  // Real-shaped local Mac renewal: create the exact pinned worker, owner notice and externalAsk
+  // through the normal owner API. Only the App Server observations are substituted.
+  const {SessionOwner,sessionAddress}=await import('../src/session-owner');
+  const {SessionCommunicationCoordinator}=await import('../src/session-communication');
+  const {recordRepairNotice,markRepairNoticesDelivered}=await import('../src/repair-notices');
+  const {SIGNIN_WORKER,signInWorkerActionId,needSignInRenewal}=await import('../src/signin-renewal');
+  db.query('UPDATE sqlite_sequence SET seq=99 WHERE name=\'sessions\'').run();
+  const worker=createNativeSession('codex',{title:'Fixture pinned Mac renewal worker'});
+  assert.equal(sessionAddress(worker),SIGNIN_WORKER.address);
+  db.query('UPDATE sessions SET agent_session_uuid=? WHERE id=?').run('local-renewal-thread',worker.id);
+  const repairAgent=createNativeSession('codex',{title:'Fixture repair notice recipient'});
+  const owner=new SessionOwner({available:()=>true,wake:()=>{},steer:()=>false,stop:async()=>false},scratch);
+  const communication=new SessionCommunicationCoordinator({owner,isOwnerAlive:()=>true,arm:()=>()=>{},onError:error=>{throw error;}});
+  owner.communication=communication;communication.start();
+  function localAsk(account:string){
+    const noticeKey=`claude-signin:${account}:${Date.now()-31*60_000}`;
+    recordRepairNotice(db,{key:noticeKey,kind:'claude_signin_expired',text:'Fixture renewal notice'});
+    const noticeInput=retainSessionInput({sessionId:repairAgent.id,scope:'service:repair-notice',actionId:noticeKey,kind:'input',origin:'service',payload:{text:'Fixture renewal notice'}}).input;
+    markRepairNoticesDelivered(db,[noticeKey],noticeInput.id);
+    db.query('UPDATE repair_notices SET created_at_ms=? WHERE key=?').run(Date.now()-31*60_000,noticeKey);
+    const request=communication.externalAsk({name:'signin-renewal',address:SIGNIN_WORKER.address,action_id:signInWorkerActionId(noticeKey),
+      text:`Make this Mac account ${account} ready`,requestedEffect:'work'});
+    return {request,noticeKey,noticeInputId:noticeInput.id,claim:claimNextQueuedTurn(OWNER)!};
+  }
+  async function localPark(account:string,withPartial=false){
+    const {request,noticeKey,noticeInputId,claim}=localAsk(account),turnId=claim.turn_id,executionId=`terminal-local-${turnId}`;
+    assert.equal(claim.accepted_input_id,request.target_input_id);
+    const runId=nativeRunId(turnId),providerTurnId=`local-native-${turnId}`,threadId='local-renewal-thread';
+    db.query('UPDATE session_inputs SET receipt_json=? WHERE id=?').run(JSON.stringify({admission:{provider:'codex',inputId:request.target_input_id,runId,bindingGeneration:1}}),request.target_input_id);
+    db.query(`UPDATE turns SET provider_admission_intended_at=CURRENT_TIMESTAMP,provider_started_at=CURRENT_TIMESTAMP,
+      provider_input_acknowledged_at=CURRENT_TIMESTAMP,provider_turn_id=? WHERE id=?`).run(providerTurnId,turnId);
+    recordSessionEvent({eventId:`provider-turn-attempt:${turnId}:1`,sessionId:worker.id,inputId:request.target_input_id,turnId,
+      kind:'provider_turn_attempt',payload:{provider:'codex',providerTurnId,dispatchAttempt:1}});
+    retainExecutionIntent({executionId,turnId,dispatchAttempt:1,sessionId:worker.id,provider:'codex',directory:'',coordinatorInstanceId:OWNER,supervisor:'codex-daemon',processor:{run:{}}});
+    if(withPartial)await communication.reply({request_id:request.request_id,text:'Fixture worker progress',
+      source:{input_id:request.target_input_id,run_id:runId},action_id:'fixture-partial',final:false});
+    assert.equal(parkRunningTurnAfterProviderFailure({turnId,ownerInstanceId:OWNER,dispatchAttempt:1,failureClass:'parked_ambiguous',error:'connection lost'}),true);
+    await releaseExecution(db.query('SELECT * FROM executions WHERE execution_id=?').get(executionId) as any);
+    db.query('UPDATE executions SET adoptions=? WHERE execution_id=?').run(PARKED_CODEX_FOLLOW_LIMIT,executionId);
+    return {turnId,executionId,requestId:request.request_id,providerTurnId,threadId,accepted:request.target_input_id,noticeKey,noticeInputId,
+      item:{turnId:providerTurnId,item:{type:'userMessage',id:`user-${turnId}`,clientId:nativeInputClientMessageId(turnId,1)}}};
+  }
+  async function onMac<T>(work:()=>Promise<T>):Promise<T>{
+    const platform=Object.getOwnPropertyDescriptor(process,'platform')!;
+    Object.defineProperty(process,'platform',{...platform,value:'darwin'});
+    try{return await work();}finally{Object.defineProperty(process,'platform',platform);}
+  }
+  try {
+    const account='local-renewal@example.test',local=await localPark(account);
+    assert.equal(needSignInRenewal('claude-code',account,'still signed out'),false,'open exact external work holds renewal');
+    const withoutClient={...local,item:{...local.item,item:{...local.item.item,clientId:undefined}}};
+    assert.equal(await onMac(()=>reconcileExhaustedCodexTerminal(local.turnId,history(withoutClient as any))),false);
+    assert.equal(communication.externalGet('signin-renewal',local.requestId).outcome,null);
+    // Missing owner notice refuses the same provider proof; restore it for the positive case.
+    db.query('UPDATE repair_notices SET delivered_input_id=NULL WHERE key=?').run(local.noticeKey);
+    assert.equal(await onMac(()=>reconcileExhaustedCodexTerminal(local.turnId,history(local))),false);
+    db.query('UPDATE repair_notices SET delivered_input_id=? WHERE key=?').run(local.noticeInputId,local.noticeKey);
+    await onMac(async()=>{
+      assert.throws(()=>settleExhaustedCodexTerminal(exhaustedCodexTerminalCandidate(local.turnId,PARKED_CODEX_FOLLOW_LIMIT)!,
+        PARKED_CODEX_FOLLOW_LIMIT,()=>{}),/retain its exact owner proof/);
+    });
+    assert.equal(communication.externalGet('signin-renewal',local.requestId).outcome,null);
+    assert.deepEqual(db.query('SELECT status FROM turns WHERE id=?').get(local.turnId),{status:'parked'});
+    const localReceipt=db.query('SELECT receipt_json FROM session_inputs WHERE id=?').get(local.accepted);
+    assert.equal(await onMac(()=>reconcileExhaustedCodexTerminal(local.turnId,history(local))),true);
+    const disposition=communication.externalGet('signin-renewal',local.requestId);
+    assert.equal(disposition.outcome,'interrupted_before_effect');assert.equal(disposition.result.actor,'owner');
+    assert.equal(disposition.result.proofEventId,`codex-terminal-reconciliation:${local.turnId}:1`);
+    assert.deepEqual(disposition.events,[],'no fabricated worker reply');
+    assert.deepEqual(db.query('SELECT receipt_json FROM session_inputs WHERE id=?').get(local.accepted),localReceipt);
+    assert.equal(needSignInRenewal('claude-code',account,'still signed out'),true,'normal owner can record renewal after episode expires');
+    assert.equal(await onMac(()=>reconcileExhaustedCodexTerminal(local.turnId,history(local))),false);
+    // Mark the new fixture-only notice resolved to isolate the next case.
+    db.query('UPDATE repair_notices SET resolved_at_ms=? WHERE key<>? AND key LIKE ?').run(Date.now(),local.noticeKey,`claude-signin:${account}:%`);
+    // A real worker failure response is kept as browser obstacle evidence. Owner reconciliation
+    // must not masquerade as either a new browser failure or evidence the browser got past it.
+    const failed=localAsk('browser-host@example.test');
+    const failRun=nativeRunId(failed.claim.turn_id);
+    assert.equal(failed.claim.accepted_input_id,failed.request.target_input_id);
+    db.query(`UPDATE turns SET provider_admission_intended_at=CURRENT_TIMESTAMP,provider_started_at=CURRENT_TIMESTAMP,provider_input_acknowledged_at=CURRENT_TIMESTAMP WHERE id=?`).run(failed.claim.turn_id);
+    await communication.reply({request_id:failed.request.request_id,text:'PREAUTH_BROWSER_UNAVAILABLE: The browser access host is unavailable.',
+      source:{input_id:failed.request.target_input_id,run_id:failRun},action_id:'fixture-browser-host-failed',final:true,workDisposition:'failed'});
+    db.query(`UPDATE turns SET status='done',owner_instance_id=NULL WHERE id=?`).run(failed.claim.turn_id);
+    db.query(`UPDATE sessions SET status='idle' WHERE id=?`).run(worker.id);
+    const next=await localPark('another-renewal@example.test');
+    assert.equal(await onMac(()=>reconcileExhaustedCodexTerminal(next.turnId,history(next))),true);
+    assert.equal(needSignInRenewal('claude-code','another-renewal@example.test','still signed out'),false,'actual browser-host cooldown survives owner disposition');
+    assert.equal(communication.externalGet('signin-renewal',failed.request.request_id).outcome,'failed');
+    assert.equal((db.query(`SELECT count(*) AS n FROM session_external_replies WHERE request_id=? AND final=1`).get(failed.request.request_id) as any).n,1);
+    const partial=await localPark('worker-reply@example.test',true);
+    assert.equal(await onMac(()=>reconcileExhaustedCodexTerminal(partial.turnId,history(partial))),false);
+    const partialReceipt=communication.externalGet('signin-renewal',partial.requestId);
+    assert.equal(partialReceipt.outcome,null);assert.equal(partialReceipt.events.length,1);assert.equal(partialReceipt.events[0].final,false);
+    console.log('local renewal fixture: actual externalAsk, exact owner notice, terminal disposition, no worker reply or browser cooldown change');
+  }finally{await communication.stop();}
   console.log('terminal reconciliation fixture: only the exact empty interrupted attempt was recorded; peer request and receipt preserved, possible effects and incomplete history refused');
   console.log('parked codex follow fixture: parked Codex turns were taken back two per sweep and given up after a few tries');
 }finally{

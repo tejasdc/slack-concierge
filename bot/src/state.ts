@@ -4,7 +4,9 @@ import { ensureApiCreditSpendTable } from "./claude-api-route";
 import {renumberWaitingStarts,START_ORDER_SQL,decideStart,deferStart,ensureStartPaceTables,recordStart,slotWaitingStarts,startIsExempt,startPaceConfig,type StartPaceConfig} from './start-pace';
 import { initializeSessionOwnerSchema } from "./session-schema";
 import {threadOnlyReturnInputSql} from './inbox-request-root';
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { SIGNIN_WORKER, signInWorkerActionId } from "./signin-hold-view";
+import { sessionAddress } from "./session-address";
 import { lstatSync, readdirSync } from "node:fs";
 import { db, initializeLedgerSchema, schemaVersionAtOpen } from "./state-database";
 import { initializeRouterSearchIndex, projectRouterSearchSource, refreshRouterSearchTurnIdentity } from "./router-search-index";
@@ -4642,22 +4644,56 @@ export function exhaustedCodexTerminalCandidate(turnId:number,followLimit:number
         AND NOT EXISTS (SELECT 1 FROM session_peer_replies reply WHERE reply.request_id=request.request_id AND reply.kind='final'))
         OR EXISTS (SELECT 1 FROM session_communication_requests request WHERE request.request_id=accepted.request_id
           AND request.target_input_id=accepted.id AND request.target_session_id=session.id AND request.outcome IS NULL
-          AND json_extract(request.payload_json,'$.requestedEffect')='work'))`)
+          AND json_extract(request.payload_json,'$.requestedEffect')='work')
+        OR EXISTS (SELECT 1 FROM session_external_requests request WHERE request.request_id=accepted.request_id
+          AND request.target_input_id=accepted.id AND request.target_session_id=session.id AND request.outcome IS NULL
+          AND request.agent_name='signin-renewal' AND request.requested_effect='work'
+          AND NOT EXISTS (SELECT 1 FROM session_external_replies reply WHERE reply.request_id=request.request_id)))`)
     .get(turnId,followLimit) as {turnId:number;sessionId:number;runId:string;inputId:string;requestId:string;providerTurnId:string;
       threadId:string;bindingGeneration:number;executionId:string;adoptions:number;dispatchAttempt:number;receiptJson:string;
       runnerPinType:string|null;runnerPin:string|null}|null;
   if(!row)return null;
+  const external=db.query(`SELECT request.agent_name,request.action_id,request.target_session_id,request.target_input_id,
+      request.requested_effect,request.text,request.payload_hash,request.outcome,request.status,
+      accepted.scope,accepted.action_id AS input_action,accepted.origin,accepted.kind,accepted.source_input_id,accepted.source_run_id,accepted.payload_json
+    FROM session_external_requests request JOIN session_inputs accepted ON accepted.id=request.target_input_id
+    WHERE request.request_id=?`).get(row.requestId) as {agent_name:string;action_id:string;target_session_id:number;target_input_id:string;
+      requested_effect:string;text:string;payload_hash:string;outcome:string|null;status:string;scope:string;input_action:string;origin:string;kind:string;
+      source_input_id:string|null;source_run_id:string|null;payload_json:string}|null;
+  let localRenewal:{actionId:string;noticeKey:string;noticeInputId:string;payloadHash:string}|null=null;
+  if(external){
+    // Use the same retained owner notice/action identity as the browser guard, and the pinned
+    // worker binding itself. A merely similarly named outside request cannot clear renewal custody.
+    if(process.platform!=='darwin'||sessionAddress({id:row.sessionId,binding_generation:row.bindingGeneration})!==SIGNIN_WORKER.address
+      ||external.agent_name!=='signin-renewal'||external.outcome!==null||external.status==='settled'||external.requested_effect!=='work'
+      ||external.target_session_id!==row.sessionId||external.target_input_id!==row.inputId||row.inputId!==`request:${row.requestId}`
+      ||external.scope!=='external:signin-renewal'||external.origin!=='agent'||external.kind!=='input'
+      ||external.input_action!==external.action_id||external.source_input_id!==null||external.source_run_id!==null
+      ||external.payload_hash!==createHash('sha256').update(JSON.stringify([SIGNIN_WORKER.address,external.text,'work'])).digest('hex')
+      ||db.query('SELECT 1 FROM session_external_replies WHERE request_id=?').get(row.requestId))return null;
+    const payload=JSON.parse(external.payload_json);
+    if(payload.requestedEffect!=='work'||typeof payload.text!=='string'||!payload.text.endsWith(`\n\n${external.text}`))return null;
+    const notices=(db.query(`SELECT notice.key,notice.kind,notice.delivered_input_id FROM repair_notices notice
+      JOIN session_inputs delivered ON delivered.id=notice.delivered_input_id
+      WHERE notice.kind IN ('claude_signin_expired','codex_signin_expired')
+        AND delivered.scope='service:repair-notice' AND delivered.origin='service' AND delivered.kind='input'`).all() as {key:string;kind:string;delivered_input_id:string}[])
+      .filter(notice=>signInWorkerActionId(notice.key)===external.action_id
+        &&notice.key.startsWith(notice.kind==='claude_signin_expired'?'claude-signin:':'codex-signin:'));
+    if(notices.length!==1)return null;
+    localRenewal={actionId:external.action_id,noticeKey:notices[0]!.key,noticeInputId:notices[0]!.delivered_input_id,payloadHash:external.payload_hash};
+  }
   const batch=getTurnArtifactBatch(turnId);
   if(batch&&(!['collecting','abandoned'].includes(batch.status)||!artifactReservationIsEmpty(batch.directory_path)))return null;
-  return row;
+  return {...row,localRenewal};
 }
 
-/** Retire only the parked execution. An interrupted provider is not a request disposition. */
+/** Retire the parked execution, and only for the exact local owner renewal, release its request hold. */
 export function settleExhaustedCodexTerminal(input:NonNullable<ReturnType<typeof exhaustedCodexTerminalCandidate>>,followLimit:number,recordProof:()=>void):boolean {
   return db.transaction(()=>{
     const current=exhaustedCodexTerminalCandidate(input.turnId,followLimit);
     if(!current||JSON.stringify(current)!==JSON.stringify(input))return false;
-    const reason='Codex history confirms this exact acknowledged turn was interrupted before any assistant or tool output. The work request remains open for its explicit disposition.';
+    const reason='Codex history confirms this exact acknowledged turn was interrupted before any assistant or tool output.'
+      +(input.localRenewal?' Concierge reconciled the interrupted renewal before any browser effect.':' The work request remains open for its explicit disposition.');
     const changed=db.query(`UPDATE turns SET status='interrupted',dispatch_failure_class=NULL,agent_text=?,delivery_status='not_available',
       delivery_error=?,ended_at=COALESCE(ended_at,CURRENT_TIMESTAMP) WHERE id=? AND status='parked' AND dispatch_failure_class='parked_ambiguous'`)
       .run(reason,reason,input.turnId).changes===1;
@@ -4666,6 +4702,17 @@ export function settleExhaustedCodexTerminal(input:NonNullable<ReturnType<typeof
     if(!db.query(`SELECT 1 FROM session_owner_events WHERE event_id=? AND kind='codex_terminal_reconciliation'
       AND turn_id=? AND input_id=? AND session_id=?`).get(`codex-terminal-reconciliation:${input.turnId}:${input.dispatchAttempt}`,
         input.turnId,input.inputId,input.sessionId))throw new Error('Terminal reconciliation must retain its exact owner proof.');
+    if(input.localRenewal){
+      const disposition={actor:'owner',disposition:'interrupted_before_effect',reason,settledAtMs:Date.now(),requestId:input.requestId,
+        targetInputId:input.inputId,runId:input.runId,turnId:input.turnId,providerTurnId:input.providerTurnId,
+        actionId:input.localRenewal.actionId,noticeKey:input.localRenewal.noticeKey,noticeInputId:input.localRenewal.noticeInputId,
+        proofEventId:`codex-terminal-reconciliation:${input.turnId}:${input.dispatchAttempt}`};
+      const settled=db.query(`UPDATE session_external_requests SET status='settled',outcome='interrupted_before_effect',result_json=?
+        WHERE request_id=? AND agent_name='signin-renewal' AND action_id=? AND target_input_id=? AND target_session_id=?
+          AND outcome IS NULL AND NOT EXISTS (SELECT 1 FROM session_external_replies WHERE request_id=?)`).run(
+          JSON.stringify(disposition),input.requestId,input.localRenewal.actionId,input.inputId,input.sessionId,input.requestId).changes;
+      if(settled!==1)throw new Error('The exact local renewal request changed before owner disposition.');
+    }
     if(getTurnArtifactBatch(input.turnId)?.status==='collecting')abandonTurnArtifactBatch(input.turnId,reason);
     queueTurnReactionCleanup(input.turnId);
     turnFactChanged(input.turnId,'terminal');

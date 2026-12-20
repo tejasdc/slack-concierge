@@ -158,8 +158,14 @@ Taking back:
    another live execution, a later admission or a changed binding. The owner revalidates the same
    receipt and guards inside an immediate transaction and records the terminal evidence alongside
    the interrupted turn. The original acknowledgement, attempt and released execution remain in
-   custody. The interrupted status leaves the original peer or local work request open for explicit
-   disposition. The sweep neither resumes a provider thread nor authorizes another dispatch;
+   custody. The interrupted status leaves ordinary peer or local work requests open for explicit
+   disposition. A Mac-local outside-agent renewal is a distinct owner obligation: its exact accepted
+   external request must name the pinned browser worker and match an already delivered owner renewal
+   notice and its action. The same transaction records its `interrupted_before_effect` disposition
+   with the owner as actor and the proof event as evidence. No worker reply or browser failure is
+   synthesized. Its open-request hold ends, while actual browser failures, existing notice episode
+   timing and account cooldowns continue to govern the next ordinary renewal. The sweep neither
+   resumes a provider thread nor authorizes another dispatch;
    failed observation leaves the original park. See the [failure record](../incidents/2026-12-19-exhausted-mac-renewal-terminal-custody.md).
    A recovered closing answer advances attention again even if the parking notice was already
    read; the answer is a new arrival in his thread.

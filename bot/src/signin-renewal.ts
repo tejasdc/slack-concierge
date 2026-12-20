@@ -3,7 +3,7 @@ import { log } from "./log";
 import { ensureTable, recordRepairNotice } from "./repair-notices";
 import { claudeAccountFolders } from "./account-home-resolver";
 import { CLAUDE_TOKEN_NOTICE_MS, usableClaudeToken } from "./claude-token-login";
-import { signInWorkerActionId } from "./signin-hold-view";
+import { signInWorkerActionId, SIGNIN_WORKER } from "./signin-hold-view";
 import { isRenewalWindowUnavailable, preauthFailure, readRenewalDesktop, renewalDiagnosticInstructions } from "./signin-renewal-diagnostic";
 import { macClaudeHomeSignIn } from "./claude-account-facts";
 import { readClaudeHomeProvenAt } from "./provider-account-selection";
@@ -27,7 +27,7 @@ export type RenewableProvider = "claude-code" | "codex";
 export const SIGNIN_RENEWAL_KINDS: Readonly<Record<RenewableProvider, string>> =
   { "claude-code": "claude_signin_expired", codex: "codex_signin_expired" };
 /** The Mac session that runs his Chrome for this, chosen by that session itself (request b0ae7ffd). */
-export const SIGNIN_WORKER = { peer: "mac", address: "session:WzIsMTAwLDFd" } as const;
+export { SIGNIN_WORKER };
 const PREFIX: Readonly<Record<RenewableProvider, string>> = { "claude-code": "claude-signin:", codex: "codex-signin:" };
 const UNLOCK_RETRY_SUFFIX="-after-unlock";
 const NAME: Readonly<Record<RenewableProvider, string>> = { "claude-code": "Claude", codex: "Codex" };

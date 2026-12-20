@@ -714,7 +714,7 @@ export class SessionCommunicationCoordinator {
             :JSON.stringify([actor.source.channel_id,actor.source.message_ts,input.action_id]);
         const prior=db.query('SELECT * FROM session_external_replies WHERE action_key=?').get(key) as any;
         if(prior)return this.externalGet(request.agent_name,request.request_id);
-        if(request.outcome)throw new Error('This outside request already has a final reply.');
+        if(request.outcome)throw new Error('This outside request already has a final disposition.');
         const sourceInputId=actor.inputId??this.peerActor(actor).inputId;
         const attachments=this.retainAttachments(sourceInputId,input.action_id,'reply-file',input);
         const payload={text:input.text,...(input.reply_body!==undefined?{replyBody:input.reply_body}:{}),final:input.final,responding_session_id:`concierge:${actor.session}`,
@@ -723,13 +723,16 @@ export class SessionCommunicationCoordinator {
             ...(input.evidence?{evidence:input.evidence}:{}),...(diagnostic?{renewalDiagnostic:diagnostic}:{})};
         const eventId=randomUUID();
         db.transaction(()=>{
+            if(!db.query('SELECT 1 FROM session_external_requests WHERE request_id=? AND outcome IS NULL').get(request.request_id))
+                throw new Error('This outside request already has a final disposition.');
             if(input.final)requireChatGptTaskDisposition({kind:'external_request',id:request.request_id},input.workDisposition,input.openChatGptIds);
             db.query('INSERT INTO session_external_replies(event_id,request_id,action_key,payload_json,final,created_at_ms) VALUES(?,?,?,?,?,?)')
                 .run(eventId,request.request_id,key,JSON.stringify(payload),input.final?1:0,this.now());
             if(input.final){
                 const outcome=input.workDisposition==='failed'?'failed':input.workDisposition==='needs_decision'?'decision_needed':'answered';
-                db.query("UPDATE session_external_requests SET status='settled',outcome=?,result_json=? WHERE request_id=?")
-                    .run(outcome,JSON.stringify({...payload,event_id:eventId}),request.request_id);
+                const settled=db.query("UPDATE session_external_requests SET status='settled',outcome=?,result_json=? WHERE request_id=? AND outcome IS NULL")
+                    .run(outcome,JSON.stringify({...payload,event_id:eventId}),request.request_id).changes;
+                if(settled!==1)throw new Error('The outside request changed before its final reply was retained.');
             }
             const operation=retainSessionInput({sessionId:actor.session,scope:`communication:${sourceInputId}`,actionId:input.action_id,kind:'reply',origin:'agent',
                 payload:{...payload,sourceInputId,sourceRunId:nativeRunId(actor.turn)},sourceInputId,sourceRunId:nativeRunId(actor.turn),requestId:request.request_id}).input;
