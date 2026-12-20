@@ -12,6 +12,7 @@ import { lookupExecutions, readRoutedRequest, RETIRED_SLACK_ROUTING, type Routed
 import type { SessionCommunicationCoordinator } from './session-communication';
 import type {SessionOwner} from './session-owner';
 import {unopenableLinksWithReader} from './workspace-files';
+import {withMicroUiQuestionCheck} from './micro-ui-questions';
 import {usageBreakdown} from './usage-breakdown';
 import {startPresentationWorker} from './presentation-worker-supervisor';
 import {log,logSinkCounters} from './log';
@@ -201,7 +202,7 @@ export function requestApiHandler(_coordinator: RoutedRequestCoordinator | null,
         if (operation === 'move') return Response.json(await sessions.move(input));
         if (operation === 'repair-home') return Response.json(await sessions.repairHome(input));
         if (operation === 'post') return Response.json(await withLinkCheck(sessions.post(input),input,owner));
-        if (operation === 'outcome') {await sessions.prepareHeldResolutionCompletion(input);return Response.json(sessions.outcome(await withTodoState(input)));}
+        if (operation === 'outcome') {await sessions.prepareHeldResolutionCompletion(input);return Response.json(await withMicroUiQuestionCheck(sessions.outcome(await withTodoState(input)),input));}
         if (operation === 'answer') return Response.json(sessions.handleChatGptAnswer(input));
         if (operation === 'legacy-link') return Response.json(sessions.classifyLegacyChatGpt(input));
         if (operation === 'chatgpt-recover') return Response.json(await sessions.recoverChatGptNeverSent(input));
@@ -218,7 +219,7 @@ export function requestApiHandler(_coordinator: RoutedRequestCoordinator | null,
         if (operation === 'reply-notification') return Response.json(sessions.reconcileReplyNotification(input));
         if (operation === 'reply') {
           await sessions.prepareHeldResolutionCompletion(input);
-          const deliver=async(child:any,grouped=false)=>withLinkCheck(await sessions.reply(await withRequirementState(await withTodoState(child),sessions),grouped),child,owner);
+          const deliver=async(child:any,grouped=false)=>withMicroUiQuestionCheck(await withLinkCheck(await sessions.reply(await withRequirementState(await withTodoState(child),sessions),grouped),child,owner),child);
           if (input.also !== undefined) {
             // Enrichment is read separately at each child, as it was for separate router calls.
             const {requirements_state:_requirements,todo_checked:_todo,...command}=input;
