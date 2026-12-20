@@ -58,6 +58,12 @@ try{
  assert.ok(db.query("SELECT 1 FROM session_owner_events WHERE kind='needs_you' AND json_extract(payload_json,'$.questionId')=?").get(reading[0].id),
   'The answer takes the thread’s notification slot');
  assert.equal(readTopic(topicId).requests.find((r:any)=>r.id===obligation.requestId)?.state??'closed','closed','His request still closes on the answer');
+ // Whoever settles, an answer waiting for him ends only when he reads it.
+ for(const state of ['answered','withdrawn','declined','deferred'])
+  assert.throws(()=>topicsCommand(router.actor,{verb:'question.settle',action_id:`settle-${state}`,question_id:reading[0].id,state,reason:'Router tidy-up'}),/ends only when he reads it/);
+ assert.throws(()=>topicsCommand(router.actor,{verb:'question.settle',action_id:'settle-superseded',question_id:reading[0].id,state:'superseded',reason:'No replacement'}),/newer reading/);
+ assert.equal(toRead(topicId).length,1,'A refused settle leaves the answer unread');
+ assert.equal(topicState(topicId),'open');
 
  // Routine research nobody asked him about stays quiet, as before.
  const note=capture('Synthetic note that the router researches on its own.');

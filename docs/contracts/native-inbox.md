@@ -1021,7 +1021,7 @@ a work final: one reading item he reads, which holds the thread open until he ha
 research nobody asked him about stays quiet. On 2026-12-20 his Pixel 11 Pro question went out as
 an information-only request; its answer was posted, filed nowhere, and the thread closed itself on
 it the same second, so he never saw it
-(`docs/incidents/2026-12-20-informational-answer-to-his-question-filed-nowhere.md`). Progress remains quiet. A named-thread request does not wake its requester
+(`docs/incidents/2026-12-20-informational-answer-to-his-question-filed-nowhere.md`). Whoever settles, an open reading item ends only with his Read or a `topics acknowledge` citing his message; `topics question settle` refuses it (`READING_ENDS_WITH_HIS_READ`) except as `superseded` by a named newer reading. Progress remains quiet. A named-thread request does not wake its requester
 unless it explicitly chose a requester return. The request receipt still retains the full brief,
 all progress, the final disposition and stall evidence. The `<topic>` block lists direct posts as
 `agentAnswers` when the router is next asked to act; it does not read the worker's session.

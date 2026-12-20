@@ -3082,6 +3082,13 @@ export function topicsCommand(actor:TopicActor,body:any,listHead?:number) {
       return agentMutation(actor,actionId(),{kind:'topic-question-settle',questionId:body?.question_id,state,
         answer:body?.answer??null,replacement:body?.replacement??null,reason:why},()=>{
         const question=questionRow(text(body?.question_id,'question id',200));
+        // An answer waiting for him ends only with his Read (or `topics acknowledge` citing his
+        // message), whoever settles: on 2026-12-20 he never saw his Pixel 11 Pro answer, and he
+        // asked that an answer stay unread until he reads it. A replacement reading keeps it.
+        if(question.kind==='reading'&&OPEN_QUESTION_STATES.includes(question.state)&&state!=='superseded')
+          throw new TopicError('An answer waiting for him to read ends only when he reads it. Use topics acknowledge with his message when he said he read it, or supersede it with a newer reading.',409,'READING_ENDS_WITH_HIS_READ');
+        if(question.kind==='reading'&&state==='superseded'&&typeof body?.replacement!=='string')
+          throw new TopicError('Supersede a reading only with the newer reading that replaces it (--replacement).',409,'READING_ENDS_WITH_HIS_READ');
         const topic=topicFor(question.topicId);
         const at=nowIso();
         const answerInput=body?.answer?getAcceptedSessionInput(String(body.answer)):null;
