@@ -26,7 +26,7 @@ export type MicroUiQuestionState='asks'|'tell-only'|'invalid'|'missing'|'uncheck
 export type MicroUiQuestionCheck={state:MicroUiQuestionState;kinds:string[];errors:string[]};
 
 const SOCKET=process.env.THINKERING_SESSION_CAPABILITY_SOCKET||'/run/thinkering/session-capabilities.sock';
-const LOCAL_MS=3_000,MAC_MS=8_000,LIMIT=1_048_576,CATALOGUE_MS=10*60_000;
+const LOCAL_MS=3_000,MAC_MS=8_000,LIMIT=1_048_576,CATALOGUE_MS=10*60_000,MOST_BLOCKS=4;
 export const MICRO_UI_CATALOGUE_COMMAND=`curl -s --unix-socket ${SOCKET} http://x/micro-ui/catalogue`;
 
 /** The kinds that fit each reason only he can answer; the catalogue has the fields of each. */
@@ -76,6 +76,8 @@ function overSsh(path:string,method:'GET'|'POST',body?:string):Promise<Answer>{
       if(code!==0)return reject(new Error(`exit ${code}`));
       const text=Buffer.concat(chunks).toString('utf8');const cut=text.lastIndexOf('\n');
       resolve({status:Number(text.slice(cut+1))||0,body:text.slice(0,cut)});});
+    // ssh may exit before reading its input (host down): a broken pipe is that call's failure, never the process's.
+    child.stdin.once('error',()=>{});
     child.stdin.end(body??'');
   });
 }
@@ -103,13 +105,16 @@ export async function checkMicroUiQuestion(text:string,read:typeof thinkering=th
   const kinds:string[]=[],errors:string[]=[];
   try{
     const asking=read===thinkering?await askingKinds():null;
-    for(const block of blocks){
+    // One question needs one card; a few more are read so a stray example does not hide the real one.
+    for(const block of blocks.slice(0,MOST_BLOCKS)){
+      // Broken JSON is the commonest mistake; it is judged here, before thnkr.ing's parser would refuse it.
+      try{JSON.parse(block);}catch(error){errors.push(`not JSON: ${error instanceof Error?error.message:'unreadable'}`);continue;}
       const answer=await read('/micro-ui/check','POST',block);
       if(answer.status===200){
         const kind=String((JSON.parse(answer.body) as {kind?:unknown}).kind??'');
         kinds.push(kind);
         if(!asking||asking.has(kind))return {state:'asks',kinds,errors};
-      }else if(answer.status===422){
+      }else if(answer.status===422||answer.status===400||answer.status===413){
         const found=(JSON.parse(answer.body) as {errors?:unknown}).errors;
         errors.push(...(Array.isArray(found)?found.map(String):['invalid']));
       }else throw new Error(`check status ${answer.status}`);
