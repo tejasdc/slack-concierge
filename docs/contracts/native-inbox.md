@@ -1015,7 +1015,13 @@ or later router post on that root. The prompt's `<topic>` block names it as `unr
 Since 2026-10-14 every request naming an Inbox thread posts each fresh reply there directly,
 whether the request is work or informational. Work finals keep their existing attention filing;
 informational finals close their linked request quietly unless the asking human input explicitly
-requested a result. Progress remains quiet. A named-thread request does not wake its requester
+requested a result. An informational final that answers something of his — its dispatch owns an
+`asked` question, or is linked to a thread request whose source is his own message — is filed like
+a work final: one reading item he reads, which holds the thread open until he has read it. Only
+research nobody asked him about stays quiet. On 2026-12-20 his Pixel 11 Pro question went out as
+an information-only request; its answer was posted, filed nowhere, and the thread closed itself on
+it the same second, so he never saw it
+(`docs/incidents/2026-12-20-informational-answer-to-his-question-filed-nowhere.md`). Progress remains quiet. A named-thread request does not wake its requester
 unless it explicitly chose a requester return. The request receipt still retains the full brief,
 all progress, the final disposition and stall evidence. The `<topic>` block lists direct posts as
 `agentAnswers` when the router is next asked to act; it does not read the worker's session.
