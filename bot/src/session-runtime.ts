@@ -15,7 +15,7 @@ import {peerSettings} from './session-peers';
 import {createSessionPeerServices} from './session-peer-services';
 import {GHOST_TURN_INTERRUPT_AGE_MS,reconcileRecoverableTurns,sweepGhostRunningTurns} from './turn-recovery';
 import {recordSessionEvent,recoverProviderRefusalContinuations,retainSlackInput,sessionMetadata} from './session-inputs';
-import {startProviderUsageWatch} from './provider-account-usage';
+import {runReadingUpkeep,startProviderUsageWatch} from './provider-account-usage';
 import {watchAuthHeldCredentials} from './provider-activation';
 import {refreshUsageBreakdownIfStale} from './usage-breakdown';
 import {briefRunningSessions,noticeTurnContinuation,publishExpiringResetNotices,publishUsageForecastNotices} from './provider-usage-notice';
@@ -151,8 +151,17 @@ export async function startSessionRuntime() {
   // Account usage is read here too. It used to be read on a timer only in the Slack-enabled
   // composition, so this runtime spent the same accounts while never watching them.
   const stopUsageWatch=startProviderUsageWatch({stopped:()=>draining,urgent:banked.hasActiveUnattendedBanked,
-    onReading:()=>{host.checkContradictedClaudeHold();void keepThreadsCurrent(admission=>host.owner.admit(admission),(requestId,replacedBy)=>communication.withdrawSupersededAttempt(requestId,replacedBy)).catch(error=>log('error','inbox_recovery_pass_failed',errorFields(error)));
-      banked.onReading();reconcileCoveredTasteRequest();recoverOctoberBudgetPauses();recoverExhaustedClaudeWork();moveStandingRolesOffSpentProviders();moveHeldWork();wakeDeferredQuestions(Date.now(),admission=>host.owner.admit(admission));void closeQuestionsAnsweredByTodos(admission=>host.owner.admit(admission)).catch(()=>{});host.owner.settleProposalsSoon();queue.wake();publishUsageForecastNotices(recordSessionEvent);publishExpiringResetNotices(recordSessionEvent);refreshUsageBreakdownIfStale();briefRunningSessions(admission=>host.owner.admit(admission));}});
+    onReading:()=>{void runReadingUpkeep([
+      ['contradicted-claude-hold',()=>host.checkContradictedClaudeHold()],
+      ['threads-current',()=>void keepThreadsCurrent(admission=>host.owner.admit(admission),(requestId,replacedBy)=>communication.withdrawSupersededAttempt(requestId,replacedBy)).catch(error=>log('error','inbox_recovery_pass_failed',errorFields(error)))],
+      ['banked',()=>banked.onReading()],['taste-request',()=>reconcileCoveredTasteRequest()],['october-budget-pauses',()=>recoverOctoberBudgetPauses()],
+      ['exhausted-claude-work',()=>recoverExhaustedClaudeWork()],['standing-roles',()=>moveStandingRolesOffSpentProviders()],['held-work',()=>moveHeldWork()],
+      ['deferred-questions',()=>wakeDeferredQuestions(Date.now(),admission=>host.owner.admit(admission))],
+      ['todo-questions',()=>void closeQuestionsAnsweredByTodos(admission=>host.owner.admit(admission)).catch(()=>{})],
+      ['proposals',()=>host.owner.settleProposalsSoon()],['queue',()=>queue.wake()],['forecast-notices',()=>publishUsageForecastNotices(recordSessionEvent)],
+      ['reset-notices',()=>publishExpiringResetNotices(recordSessionEvent)],['usage-breakdown',()=>refreshUsageBreakdownIfStale()],
+      ['brief-running',()=>briefRunningSessions(admission=>host.owner.admit(admission))],
+    ]);}});
   const stopBackgroundJobWatch=startBackgroundJobWatch(admission=>host.owner.admit(admission));
   const stopUpdateWaitWatch=startUpdateWaitWatch({admit:admission=>host.owner.admit(admission),stateDir:process.env.CONCIERGE_STATE_DIR!});
   const stopWatchWorker=startMachineWatchWorker(admission=>host.owner.admit(admission),()=>draining);

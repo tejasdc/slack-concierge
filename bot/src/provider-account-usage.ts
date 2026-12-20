@@ -621,6 +621,27 @@ export function scheduleProviderAccountUsageRefreshAfterCurrent(): Promise<void>
  * the native-only runtime — the Mac — read account usage only when a credential changed,
  * and never on a timer at all, while spending the same account.
  */
+/**
+ * The upkeep that follows a usage reading, one pass per owner task. Run back to back these passes
+ * held the owner loop for their sum (p50 253 ms, max 1,371 ms across 540 readings on Dec 19), so a
+ * status read arriving mid-tick waited 436 ms behind a 2 ms handler. Each pass still runs once per
+ * reading, in the same order; reads now interleave between passes. A slow pass names itself.
+ */
+let upkeepRunning = false;
+export async function runReadingUpkeep(passes: readonly (readonly [string, () => unknown])[]): Promise<void> {
+  if (upkeepRunning) return;
+  upkeepRunning = true;
+  try {
+    for (const [name, pass] of passes) {
+      const started = performance.now();
+      try { pass(); } catch (error) { log('error', 'usage_upkeep_pass_failed', { pass: name, error: String(error) }); }
+      const ms = Math.round(performance.now() - started);
+      if (ms >= 100) log('warn', 'usage_upkeep_pass_slow', { pass: name, ms });
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
+  } finally { upkeepRunning = false; }
+}
+
 export function startProviderUsageWatch(options: { stopped: () => boolean; onReading?: () => void; urgent?: () => boolean }) {
   let timer: ReturnType<typeof setTimeout> | null = null;
   const tick = async () => {
