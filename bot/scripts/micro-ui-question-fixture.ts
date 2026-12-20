@@ -30,6 +30,9 @@ assert(missing.state==='missing'&&missingWarning?.includes('reconnect')&&missing
 const invalid=await checkMicroUiQuestion('```ui\n{"kind":"nope","id":"x"}\n```',reader({}));
 assert(invalid.state==='invalid'&&microUiQuestionWarning(invalid,'secret')?.includes('unknown kind'),'an invalid card names its problem');
 
+const broken=await checkMicroUiQuestion('```ui\n{kind: choice\n```',async()=>{throw new Error('must not be called');});
+assert(broken.state==='invalid'&&broken.errors[0]?.startsWith('not JSON'),'broken JSON is invalid, not unchecked');
+
 const down=await checkMicroUiQuestion(question,async()=>{throw new Error('connect ENOENT');});
 assert(down.state==='unchecked'&&microUiQuestionWarning(down)===null,'thnkr.ing unreachable never blames the agent');
 
