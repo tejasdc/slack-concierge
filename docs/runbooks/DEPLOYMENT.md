@@ -1799,6 +1799,11 @@ shared stack's current top, which can belong to another worktree.
   deleting this repository's main. Source: a session amended a pushed commit and force-pushed it
   on 2026-09-23, and nine deployments chased the vanished commit; Tejas: "Why are we like, you
   know, force pushing … add changes and just, like, not remove changes."
+  The pre-command hook must answer inside the providers' 20 s hook limit, because Claude Code
+  runs the command when a hook times out. It checks the command text first (a force push is
+  refused without touching the repository) and asks the repository with a fixed number of git
+  processes whatever its branch count; on 2026-12-21 one process per branch over thnkr.ing's
+  1,927 branches took 19-25 s and three commands, a force push among them, ran unchecked.
   The same pre-command hook, when it refuses nothing, names a website's runbook to an agent about
   to open that site in a browser (`agent-browser open|goto|navigate`, or an MCP navigate call):
   `bot/src/site-runbook-notice.ts` asks the `website-runbooks` skill's `site-runbook --json`
