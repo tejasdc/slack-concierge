@@ -273,6 +273,13 @@ export function initializeSessionOwnerSchema(db: Database, schemaVersionAtOpen: 
           updated_at_ms INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS session_inputs_turn ON session_inputs(turn_id);
+        -- Startup attention recovery starts from the two eligible populations, without reading
+        -- every accepted input and its potentially large payload (27.7 s on 2026-12-20).
+        CREATE INDEX IF NOT EXISTS turns_attention_recovery ON turns(id,dispatch_attempt)
+          WHERE turn_kind='native' AND status IN ('error','parked','interrupted','delivery_parked');
+        CREATE INDEX IF NOT EXISTS session_inputs_attention_unbound ON session_inputs(id)
+          WHERE turn_id IS NULL AND steering_id IS NULL AND kind IN ('create','input','consultation','fork')
+            AND json_extract(receipt_json,'$.state') IN ('failed','uncertain');
         -- A source-scoped retry checks its exact source and action at HTTP admission.
         -- The common surface action already uses the UNIQUE(scope, action_id) index.
         CREATE INDEX IF NOT EXISTS session_inputs_source_action ON session_inputs(source_input_id,action_id)
