@@ -398,6 +398,9 @@ export function signInWorkerText(provider: RenewableProvider, account: string, l
     + `use Codex Computer Use to list browser connections and look for the Chrome extension. Use the existing Default Chrome profile. `
     + `The tool guard decides whether this request has access. If discovery is refused or fails, report what the tool returned. `
     + `Only say the browser host is unavailable when the tool reports that result. `
+    // 2026-12-20: Chrome was simply not running, and three renewals failed as "host unavailable".
+    + `If it reports the browser host unavailable and Chrome is not running (\`pgrep -x "Google Chrome"\` finds nothing), start it without taking focus `
+    + `(\`open -g -a "Google Chrome"\`), wait ten seconds and list browser connections once more before giving up. `
     + `${begin}Keep the link and the code out of every message, `
     + `file and reply. Before you switch ${site}'s account, note which account Chrome was signed in to there; when you finish or give up, `
     + `switch ${site} back to that account, because it is his own browser. If ${site} says it couldn't verify your browser, do not approve again: `
