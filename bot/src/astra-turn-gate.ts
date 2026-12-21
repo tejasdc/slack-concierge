@@ -6,7 +6,7 @@ import {escalationReason} from './model-escalation';
 import {CURRENT_ASTRA_MODEL,CURRENT_SOL_MODEL,isAstraModel} from './aliases';
 import {labInvocationSelection} from './lab-invocation-facts';
 import {ProviderCapabilityUnavailableError} from './provider-policy';
-import {standingJudgmentRole,STANDING_JUDGMENT_MODEL_REASON} from './standing-agents';
+import {standingAgentForCwd,standingJudgmentRole,STANDING_JUDGMENT_MODEL_REASON} from './standing-agents';
 
 export const ASTRA_MODEL=CURRENT_ASTRA_MODEL;
 export const ASTRA_FALLBACK_MODEL=CURRENT_SOL_MODEL;
@@ -89,10 +89,12 @@ export function astraAllowedForTurn(input:{sessionId:number;turnId:number;accept
         ...(serviceContinuation?{serviceContinuation:true}:{})}});
     return {allowed:true,basis:serviceContinuation?'service-continuation':'human'};
   }
-  // A bound standing judgment agent runs every turn on the top model, whoever wakes it
-  // [decision: standing-judgment-uses-top-model]. Only the owner's exclusive role binding,
-  // which checks the role's folder, writes this field.
-  const standingRole=typeof metadata.standingRole==='string'?metadata.standingRole:null;
+  // A standing judgment agent runs every turn on the top model, whoever wakes it
+  // [decision: standing-judgment-uses-top-model]: the session bound to the role (only the owner's
+  // folder-checked binding writes that field) and any session working in the role's folder, which
+  // is the same rule the owner used to admit its start.
+  const standingRole=(typeof metadata.standingRole==='string'&&standingJudgmentRole(metadata.standingRole)?metadata.standingRole:null)
+    ??standingAgentForCwd(process.env.CONCIERGE_WORKSPACE_ROOT||'/root/workspace',metadata.cwd)?.role??null;
   if(accepted&&standingJudgmentRole(standingRole)){
     recordSessionEvent({eventId:`model-continuation:${input.turnId}:${dispatchAttempt}`,sessionId:input.sessionId,inputId:accepted.id,turnId:input.turnId,
       kind:'model_escalation',payload:{model,reason:STANDING_JUDGMENT_MODEL_REASON,sourceInputId:accepted.id,continuation:true,standingRole}});

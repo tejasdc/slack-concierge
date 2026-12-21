@@ -9,6 +9,7 @@ const scratch=mkdtempSync(join(tmpdir(),'concierge-astra-dispatch-'));
 process.env.CONCIERGE_STATE_DIR=scratch;
 process.env.CONCIERGE_CAPTURE_STATE_DIR=join(scratch,'capture');
 process.env.CONCIERGE_TEST_MODE='1';
+process.env.CONCIERGE_WORKSPACE_ROOT=scratch;
 process.env.CONCIERGE_TEST_AUTHORIZATION=IMPLEMENTATION_EDIT_GATE_TEST_AUTHORIZATION;
 const [{db,claimNextQueuedTurn},{createNativeSession,retainSessionInput,enqueueSessionInput,sessionMetadata},{SessionOwner},{SessionCommunicationCoordinator},{dispatchModelForTurn},{astraDenialStatus},{runCodexTurn}]=await Promise.all([
   import('../src/state'),import('../src/session-inputs'),import('../src/session-owner'),import('../src/session-communication'),
@@ -209,6 +210,10 @@ try{
   };
   const steward=schedule('steward-astra',stewardFolder);
   assert.equal(fireTwice(steward),ASTRA,'the steward’s second nightly firing stays on Astra');
+  // A session started in the steward's folder without holding the role stays on Astra for an agent's later turn too.
+  const later=retainSessionInput({id:'steward-folder-later',sessionId:steward.session_id,scope:'fixture',actionId:'steward-folder-later',kind:'input',origin:'agent',payload:{text:'A process question.'}}).input;
+  assert.equal(dispatchModelForTurn({sessionId:steward.session_id,turnId:enqueueSessionInput(later.id).turn_id!,inputId:later.id,model:ASTRA,providerSessionId:'',dispatchAttempt:1}),ASTRA,
+    'an agent turn in the judgment folder stays on Astra');
   const reasoned=schedule('reasoned-astra',folder('reasoned-project'),{escalationReason:'Three reports of the same issue and ChatGPT Pro was unavailable.'});
   assert.equal(fireTwice(reasoned),ASTRA,'a schedule admitted with a reason keeps that authority on every firing');
   const bound=(role:string)=>{
