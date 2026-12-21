@@ -25,7 +25,7 @@ export const STANDING_AGENTS = [
   {role:'thinkering-nightly-review',project:'agents/thinkering-nightly-review',description:'Review Thinkering each night.',wake:'Its repeating nightly schedule.'},
   {role:'taste-mining',project:'agents/taste-mining',description:'Turn Tejas’s feedback into his taste profile.',wake:'Its repeating schedule.'},
   {role:'ai-provider-watch',project:'agents/ai-provider-watch',description:'Watch Anthropic and OpenAI changes and suggest what to adopt.',wake:'Its repeating schedule.'},
-  {role:'agent-instructions-upkeep',project:'agents/agent-instructions-upkeep',description:'Keep agent instructions useful: route new rules and failure lessons to their owners.',wake:'Its nightly schedule.'},
+  {role:'agent-instructions-upkeep',project:'agents/agent-instructions-upkeep',description:'Document maintainer: make every change to agent instructions (global and project AGENTS.md, skills) and keep them a good index.',wake:'Instruction changes other sessions hand it, and its nightly review.'},
   {role:'workspace-organizer',project:'agents/workspace-organizer',description:'Choose placement for new persistent workspace projects and review the layout.',wake:'A project placement consultation or its recurring review.'},
 ] as const;
 
