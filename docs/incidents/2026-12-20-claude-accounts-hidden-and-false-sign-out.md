@@ -36,13 +36,19 @@ both paid, were absent. His third report of accounts vanishing (Nov 24, Nov 26).
   episode while the held turn still waited. Each retry then failed into a new episode, which told
   him again after five minutes: episodes 3, 5, 7 and 10 in 35 minutes.
 
+- **Renewal never asked for (confirmed).** Once listed, all three signed-out accounts (two Claude,
+  Codex's tejas@chann.app) were refused renewal as "renewal_open": an earlier request to the Mac's
+  sign-in worker had never been answered, and an open request held every later renewal back
+  with no time limit.
+
 ## Fix
 
 The home check links a shared entry a home merely lacks on any read; only a differing entry the
 home holds disqualifies it. The runner's reading lists every account folder with a recorded
 address and a readable, emptied login as signed out; an unreadable login is unknown, and a folder
 list that cannot be read fails the reading so the previous one is kept. A sign-in episode stays
-open while any work it holds still waits; only that work's own success closes it.
+open while any work it holds still waits; only that work's own success closes it. An unanswered renewal request
+stops holding others back after six hours.
 
 ## Acceptance scenario
 

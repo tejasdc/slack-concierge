@@ -54,7 +54,10 @@ no other account's renewal reaches the Mac either until six hours pass. Any late
 renewal answered other than with a pre-authentication failure proves the Mac usable
 and ends that hold. A provider rejection holds only its own account. One renewal
 is with the Mac at a time: an open request or undelivered notice for any account
-blocks every other, so two sign-ins never run together. Each failure is dated from
+blocks every other, so two sign-ins never run together. A request still unanswered after
+six hours (the failed-renewal window) stops holding the others back and is logged once as
+unanswered; each skipped renewal is logged with its reason. On 2026-12-20 one unanswered
+request had kept three signed-out accounts from ever being renewed. Each failure is dated from
 when its answer arrived, however long the request waited for the Mac, and every
 failed renewal counts
 ([failure record](../incidents/2026-11-12-queued-renewal-failure-hidden-from-hold.md)). The November 7 first failure used a complete no-action attestation

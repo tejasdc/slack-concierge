@@ -125,6 +125,12 @@ function recentFailures(prefix: string, windowMs: number): RenewalFailure[] {
 /** Every renewal the Mac's browser agent is asked to do, whatever the provider or account. */
 const WORKER_NOTICE_PATTERNS = Object.values(PREFIX).map(prefix => `${prefix}%`);
 const WORKER_ACTION_PREFIXES = Object.values(PREFIX).map(prefix => signInWorkerActionId(prefix));
+const unansweredSaid = new Set<string>();
+function unansweredRenewal(actionId: string, createdAtMs: number): void {
+  if (unansweredSaid.has(actionId)) return;
+  unansweredSaid.add(actionId);
+  log("warn", "signin_renewal_request_unanswered", { action_id: actionId, age_minutes: Math.round((Date.now() - createdAtMs) / 60_000) });
+}
 function workerFailures():RenewalFailure[] {
   // Two windows back, so failures straddling a window still hold six hours from the second.
   return WORKER_ACTION_PREFIXES.flatMap(prefix => recentFailures(prefix,2*AFTER_UNFINISHED_MS))
@@ -181,10 +187,15 @@ function workerHold(actionPrefix: string, desktopReadyAfter?:number): { hold: st
   if (unsentSignInRenewals(now).length) return held("notice_unsent");
   for (const prefix of WORKER_ACTION_PREFIXES) {
     const [from, to] = actionRange(prefix);
-    const open = db.query(`SELECT 1 FROM session_peer_requests WHERE outcome IS NULL AND action_id>=? AND action_id<?
-      UNION ALL SELECT 1 FROM session_external_requests WHERE agent_name='signin-renewal' AND outcome IS NULL AND action_id>=? AND action_id<? LIMIT 1`)
-      .get(from, to, from, to);
-    if (open) return held("renewal_open");
+    // An unanswered renewal holds new ones back only for the window a failed one does. Before
+    // 2026-12-20 nothing expired it, so one request the Mac never answered kept every later
+    // sign-in (hey@tejas.nyc, tejastej.dc@gmail.com, Codex's tejas@chann.app) from being asked for.
+    const open = db.query(`SELECT action_id, created_at_ms FROM session_peer_requests WHERE outcome IS NULL AND action_id>=? AND action_id<?
+      UNION ALL SELECT action_id, created_at_ms FROM session_external_requests WHERE agent_name='signin-renewal' AND outcome IS NULL AND action_id>=? AND action_id<?
+      ORDER BY created_at_ms DESC LIMIT 1`)
+      .get(from, to, from, to) as { action_id: string; created_at_ms: number } | null;
+    if (open && now - open.created_at_ms < AFTER_UNFINISHED_MS) return held(`renewal_open:${open.action_id}`);
+    if (open) unansweredRenewal(open.action_id, open.created_at_ms);
   }
   return { hold: null, retry: !!latest };
 }
