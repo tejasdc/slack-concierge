@@ -1169,7 +1169,7 @@ export class SessionExecutionHost {
     if(this.codexSwitching||runningCodexTurns()!==0)return;
     const target=codexAccountWithRoomWhileInUseIsSpent();
     if(!target||Date.now()-(this.codexMoveFailedAt.get(target.label)??0)<15*60_000)return;
-    log('info','codex_account_move_started',{reason:target.inUseSignedOut?'in_use_account_signed_out':'in_use_account_spent'});
+    log('info','codex_account_move_started',{reason:target.inUseSignedOut?'in_use_account_cannot_work':'in_use_account_spent'});
     const result=await this.putCodexAccountInUse(target.source).catch(error=>({status:'failed' as const,detail:String((error as Error)?.message??error)}));
     if(result.status==='completed')log('info','codex_account_moved',{released:'resumedTurnIds' in result?result.resumedTurnIds?.length??0:0});
     else {
@@ -2584,29 +2584,34 @@ export class SessionExecutionHost {
 function codexAccountWithRoomWhileInUseIsSpent():{label:string;source:string;inUseSignedOut:boolean}|null{
   const usage=storedUsage('codex');
   const inUse=currentAccount('codex')?.label??(providerRunnerTarget('codex')?usage?.accounts.find(item=>item.current)?.label:null);
-  if(!inUse||!usage)return null;
-  const current=usage.accounts.find(account=>account.label===inUse);
+  if(!usage)return null;
+  // No account in use at all (the machine's own Codex login is the signed-out one, so its identity
+  // cannot be confirmed) can take no work either; seen 2026-12-20 after the move below shipped.
+  const noneInUse=!inUse&&!usage.accounts.some(account=>account.current);
+  if(!inUse&&!noneInUse)return null;
+  const current=inUse?usage.accounts.find(account=>account.label===inUse):undefined;
   const availability=accountAvailability('codex');
   const selected=availability.find(account=>account.account===inUse);
   // A signed-out account in use can take no work either: on 2026-12-20 Codex sat on a signed-out
   // account while the other kept account had its whole week, because only a spent account moved.
   // A signed-out account has no readable allowance, so it has no availability entry either.
-  if(!current||current.signedOut!==true&&(!selected||current.windows.every(window=>window.usedPercent<100)))return null;
+  if(!noneInUse&&(!current||current.signedOut!==true&&(!selected||current.windows.every(window=>window.usedPercent<100))))return null;
+  const inUseCannotWork=noneInUse||current?.signedOut===true;
   const used=(account:{windows:readonly {usedPercent:number}[]})=>Math.max(...account.windows.map(window=>window.usedPercent));
   const available=new Set(availability.filter(account=>account.hasRoom).map(account=>account.account));
-  const includedRoom=(account:typeof current)=>account.windows.length>0&&account.windows.every(window=>window.usedPercent<100);
+  const includedRoom=(account:(typeof usage.accounts)[number])=>account.windows.length>0&&account.windows.every(window=>window.usedPercent<100);
   const room=usage.accounts.filter(account=>account.label!==inUse&&available.has(account.label)&&!account.signedOut
     &&(includedRoom(account)||!selected?.hasRoom))
     .sort((a,b)=>Number(includedRoom(b))-Number(includedRoom(a))||used(a)-used(b));
   if(providerRunnerTarget('codex')){
     const account=room[0];
-    return account?{label:account.label,source:account.label,inUseSignedOut:current.signedOut===true}:null;
+    return account?{label:account.label,source:account.label,inUseSignedOut:inUseCannotWork}:null;
   }
   const profiles=listProfiles('codex');
   for(const account of room){
     const profile=profiles.find(each=>each.label===account.label);
     const source=profile?codexProfileSource(profile.id):null;
-    if(source)return {label:account.label,source,inUseSignedOut:current.signedOut===true};
+    if(source)return {label:account.label,source,inUseSignedOut:inUseCannotWork};
   }
   return null;
 }
