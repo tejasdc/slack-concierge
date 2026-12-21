@@ -89,7 +89,15 @@ function inspectClaudeHome(account:string,home:string,prepare:boolean,claim:bool
         mkdirSync(aside,{recursive:true,mode:0o700});
         renameSync(target,join(aside,name));
       }
-      if(prepare&&(!exists||claim)){symlinkSync(join(shared,name),target);continue;}
+      // A shared entry the home simply lacks is linked on any read, not counted against the account:
+      // on 2026-12-20 an agent's settings backup left in the shared folder made every account home
+      // "incomplete", and a working tejas@chann.app read as signed out for 45 minutes. Only an entry
+      // that exists in the home and differs from the shared one still disqualifies it.
+      if(!exists&&(prepare||process.env.CONCIERGE_READ_WORKER!=='1')||prepare&&claim){
+        symlinkSync(join(shared,name),target);
+        if(!prepare)log('info','claude_account_home_link_added',{account,name});
+        continue;
+      }
       missing.push(name);
     } catch(error) {
       // A shared entry that cannot be resolved (a dangling link in the default home) is not

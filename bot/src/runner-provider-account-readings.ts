@@ -3,8 +3,8 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { runnerAccountHomes } from "./runner-provider-accounts";
-import { claudeAccountFolders } from "./account-home-resolver";
-import { CLAUDE_TOKEN_USAGE_UNKNOWN, claudeHomeHasFileSignIn, claudeHomeRecordedAccount, claudeTokenRecord, usableClaudeToken,
+import { accountFolderRoot, claudeAccountFolders } from "./account-home-resolver";
+import { CLAUDE_TOKEN_USAGE_UNKNOWN, claudeHomeHasFileSignIn, claudeHomeRecordedAccount, usableClaudeToken,
   type ClaudeTokenRecord } from "./claude-token-login";
 
 type UsageWindow = { name: string; usedPercent: number; durationMinutes?: number | null; resetsAt: string | null;
@@ -258,12 +258,19 @@ function ownLoginRefreshable(home: string): boolean {
     return !Number.isFinite(until) || until > Date.now();
   } catch { return false; }
 }
-function lapsedLongLivedAccounts(): string[] {
+/**
+ * Every recorded account whose folder holds no working sign-in. Signed in or out is a field on the
+ * account, never whether it is listed: until 2026-12-20 only a lapsed long-lived sign-in was kept
+ * here, so hey@tejas.nyc and tejastej.dc@gmail.com, whose interactive logins Claude had emptied,
+ * vanished from Accounts and were never sent for renewal. A folder with no recorded address (the
+ * old `second` experiment) names no account and stays out.
+ */
+export function signedOutAccounts(): string[] {
   let names: string[] = [];
-  try { names = readdirSync(join(homedir(), ".claude-accounts")).filter(name => !name.startsWith(".")); } catch { return []; }
+  try { names = readdirSync(accountFolderRoot("claude-code")).filter(name => !name.startsWith(".")); } catch { return []; }
   return names.flatMap(name => {
-    const home = join(homedir(), ".claude-accounts", name);
-    const label = claudeTokenRecord(home) && !claudeHomeHasFileSignIn(home) ? claudeHomeRecordedAccount(home) : null;
+    const home = join(accountFolderRoot("claude-code"), name);
+    const label = claudeHomeHasFileSignIn(home) ? null : claudeHomeRecordedAccount(home);
     return label && !claudeAccountFolders(label).some(other => claudeHomeHasFileSignIn(other)) ? [label] : [];
   });
 }
@@ -284,9 +291,9 @@ async function readClaude(): Promise<ProviderUsage> {
       problem: own ? null : token ? CLAUDE_TOKEN_USAGE_UNKNOWN : "Usage could not be read.", readAt: own?.readAt ?? null,
       ...(token ? { longLivedSignIn: { expiresAt: token.expiresAt } } : {}) });
   }
-  // A home whose only sign-in was a long-lived one that expired or was refused no longer lists as
-  // signed in. It is reported as signed out, so it is renewed instead of quietly disappearing.
-  for (const label of lapsedLongLivedAccounts()) {
+  // A recorded account with no working sign-in (an emptied login, or a long-lived one that expired
+  // or was refused) is reported as signed out, so it is renewed instead of quietly disappearing.
+  for (const label of signedOutAccounts()) {
     if (homes.has(label) || accounts.some(account => account.label === label)) continue;
     accounts.push({ label, plan: null, current: false, windows: [], signedOut: true, problem: "This account needs signing in again." });
   }
