@@ -840,6 +840,16 @@ this exact accepted turn. Tejas's own input into a session already bound to
 Astra is recorded as his choice to continue there. An agent or automatic input
 does not inherit a prior human choice: it needs a qualifying escalation reason
 on its request, including an addressed `sessions ask --escalation-reason`.
+Two kinds of work carry their authority forward instead. A standing judgment
+agent (a role marked `judgment` in the standing-agent registry: the
+engineering-process steward, Thinkering's nightly review and the AI provider
+watch) starts on Fable or Astra without a reason when the request names its role
+or only its folder, and every turn of the session bound to that role stays on
+Astra whoever wakes it [decision: standing-judgment-uses-top-model]; the owner
+records that basis itself, and an agent typing it as a reason is refused. Each
+later firing of a repeating schedule runs under the authority that admitted
+the schedule's first firing (his choice, the judgment role, or the recorded
+reason); before 2026-12-20 the second firing found no record and ran on Sol.
 Refusal names Sol; neither case switches the session's model. A direct native
 run uses its stated `CODEX_ESCALATION_REASON`.
 An environment string cannot establish Tejas's choice: direct starts must give

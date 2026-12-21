@@ -6,6 +6,7 @@ import {escalationReason} from './model-escalation';
 import {CURRENT_ASTRA_MODEL,CURRENT_SOL_MODEL,isAstraModel} from './aliases';
 import {labInvocationSelection} from './lab-invocation-facts';
 import {ProviderCapabilityUnavailableError} from './provider-policy';
+import {standingJudgmentRole,STANDING_JUDGMENT_MODEL_REASON} from './standing-agents';
 
 export const ASTRA_MODEL=CURRENT_ASTRA_MODEL;
 export const ASTRA_FALLBACK_MODEL=CURRENT_SOL_MODEL;
@@ -13,7 +14,7 @@ export const ASTRA_FALLBACK_MODEL=CURRENT_SOL_MODEL;
 const LAB_HUMAN_CHOICE_REASONS=new Set(['explicit human model choice','retained explicit human model choice']);
 
 export type AstraTurnDecision=
-  |{allowed:true;basis:'custody'|'human'|'service-continuation'|'escalation-reason'}
+  |{allowed:true;basis:'custody'|'human'|'service-continuation'|'escalation-reason'|'standing-judgment'}
   |{allowed:false;message:string};
 
 export function recordModelStartDenial(input:{sessionId:number;turnId:number;inputId:string|null;dispatchAttempt:number;model:string;message?:string}) {
@@ -88,19 +89,43 @@ export function astraAllowedForTurn(input:{sessionId:number;turnId:number;accept
         ...(serviceContinuation?{serviceContinuation:true}:{})}});
     return {allowed:true,basis:serviceContinuation?'service-continuation':'human'};
   }
+  // A bound standing judgment agent runs every turn on the top model, whoever wakes it
+  // [decision: standing-judgment-uses-top-model]. Only the owner's exclusive role binding,
+  // which checks the role's folder, writes this field.
+  const standingRole=typeof metadata.standingRole==='string'?metadata.standingRole:null;
+  if(accepted&&standingJudgmentRole(standingRole)){
+    recordSessionEvent({eventId:`model-continuation:${input.turnId}:${dispatchAttempt}`,sessionId:input.sessionId,inputId:accepted.id,turnId:input.turnId,
+      kind:'model_escalation',payload:{model,reason:STANDING_JUDGMENT_MODEL_REASON,sourceInputId:accepted.id,continuation:true,standingRole}});
+    return {allowed:true,basis:'standing-judgment'};
+  }
+  // Each later firing of a repeating schedule is its own input; it runs under the authority that
+  // admitted the schedule's first firing, so a booked Astra schedule does not fall back to Sol from
+  // its second night on.
+  const authorityInputId=repeatingScheduleRootInput(input.sessionId,accepted)??input.acceptedInputId;
   const creation=db.query(`SELECT payload_json FROM session_owner_events WHERE session_id=? AND input_id=?
     AND kind='model_escalation' AND json_extract(payload_json,'$.model')=? ORDER BY sequence DESC LIMIT 1`)
-    .get(input.sessionId,input.acceptedInputId,model) as {payload_json:string}|null;
+    .get(input.sessionId,authorityInputId,model) as {payload_json:string}|null;
   const request=db.query('SELECT payload_json FROM session_communication_requests WHERE target_input_id=? LIMIT 1')
-    .get(input.acceptedInputId) as {payload_json:string}|null;
+    .get(authorityInputId) as {payload_json:string}|null;
+  const authorityInput=authorityInputId===input.acceptedInputId?accepted:getAcceptedSessionInput(authorityInputId);
   const reason=(creation?JSON.parse(creation.payload_json).reason:undefined)
     ??(request?JSON.parse(request.payload_json).escalationReason:undefined)
-    ??(accepted?JSON.parse(accepted.payload_json).escalationReason:undefined);
-  const refusal=escalationReason(model,typeof reason==='string'?reason:undefined,reason==='explicit human model choice'&&!!creation);
+    ??(authorityInput?JSON.parse(authorityInput.payload_json).escalationReason:undefined);
+  const ownerRecorded=!!creation&&(reason==='explicit human model choice'||reason===STANDING_JUDGMENT_MODEL_REASON);
+  const refusal=escalationReason(model,typeof reason==='string'?reason:undefined,ownerRecorded);
   if(refusal)return {allowed:false,message:refusal.replaceAll('cx-sol',ASTRA_FALLBACK_MODEL)};
   if(!creation&&accepted)recordSessionEvent({eventId:`model-continuation:${input.turnId}:${dispatchAttempt}`,sessionId:input.sessionId,
     inputId:accepted.id,turnId:input.turnId,kind:'model_escalation',payload:{model,reason,sourceInputId:accepted.id,continuation:true}});
   return {allowed:true,basis:'escalation-reason'};
+}
+
+/** The first firing's accepted input when this input is a later firing of a repeating schedule in the same session. */
+function repeatingScheduleRootInput(sessionId:number,accepted:ReturnType<typeof getAcceptedSessionInput>):string|null {
+  const root=/^saved-repeat:(\d+)$/.exec(accepted?.scope??'')?.[1];
+  if(!accepted||!root||!accepted.id.startsWith(`saved-repeat:${root}:`))return null;
+  const row=db.query('SELECT accepted_input_id FROM turns WHERE id=? AND session_id=? AND saved_root_id=id')
+    .get(Number(root),sessionId) as {accepted_input_id:string|null}|null;
+  return row?.accepted_input_id??null;
 }
 
 /**

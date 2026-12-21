@@ -22,12 +22,12 @@ export const STANDING_AGENTS = [
   {role:'todo',project:'agents/todo-agent',description:'Manage Tejas’s to-dos.',wake:'To-do requests from the Inbox and other agents.'},
   {role:'email-reader',project:'agents/email-reader',description:'Read and triage email.',wake:'Email reading requests.'},
   {role:'concierge-repair',project:'agents/concierge-repair',description:'Investigate and repair Concierge failures.',wake:'Retained health and deployment notices.'},
-  {role:'thinkering-nightly-review',project:'agents/thinkering-nightly-review',description:'Review Thinkering each night.',wake:'Its repeating nightly schedule.'},
+  {role:'thinkering-nightly-review',judgment:true,project:'agents/thinkering-nightly-review',description:'Review Thinkering each night.',wake:'Its repeating nightly schedule.'},
   {role:'taste-mining',project:'agents/taste-mining',description:'Turn Tejas’s feedback into his taste profile.',wake:'Its repeating schedule.'},
-  {role:'ai-provider-watch',project:'agents/ai-provider-watch',description:'Watch Anthropic and OpenAI changes and suggest what to adopt.',wake:'Its repeating schedule.'},
+  {role:'ai-provider-watch',judgment:true,project:'agents/ai-provider-watch',description:'Watch Anthropic and OpenAI changes and suggest what to adopt.',wake:'Its repeating schedule.'},
   {role:'agent-instructions-upkeep',project:'agents/agent-instructions-upkeep',description:'Document maintainer: make every change to agent instructions (global and project AGENTS.md, skills) and keep them a good index.',wake:'Instruction changes other sessions hand it, and its nightly review.'},
   {role:'workspace-organizer',project:'agents/workspace-organizer',description:'Choose placement for new persistent workspace projects and review the layout.',wake:'A project placement consultation or its recurring review.'},
-  {role:'engineering-process-steward',project:'agents/engineering-process-steward',description:'Review each day how agents built software, name the misses, and send process changes to the build’s owner: the most reliable code with the least tokens.',wake:'Its daily schedule, and process questions from build sessions.'},
+  {role:'engineering-process-steward',judgment:true,project:'agents/engineering-process-steward',description:'Review each day how agents built software, name the misses, and send process changes to the build’s owner: the most reliable code with the least tokens.',wake:'Its daily schedule, and process questions from build sessions.'},
 ] as const;
 
 export type StandingAgentRole = typeof STANDING_AGENTS[number]['role'];
@@ -41,6 +41,19 @@ if(new Set(STANDING_AGENTS.map(agent=>agent.role)).size!==STANDING_AGENTS.length
   throw new Error('Standing agent roles and folders must be unique.');
 
 export function standingAgent(role:string){return STANDING_AGENTS.find(agent=>agent.role===role)??null;}
+
+/**
+ * Standing judgment agents (a recurring job of reviewing facts and deciding or proposing changes)
+ * run on the highest-intelligence model, so starting one on Fable or Astra needs no escalation
+ * reason [decision: standing-judgment-uses-top-model]. The owner writes this reason into the
+ * session's model record itself; an agent cannot supply it, because the escalation check refuses
+ * it as a typed reason (it names no failure trigger).
+ */
+export const STANDING_JUDGMENT_MODEL_REASON='standing judgment role [decision: standing-judgment-uses-top-model]';
+export function standingJudgmentRole(role:string|null|undefined):boolean {
+  const agent=role?standingAgent(role):null;
+  return !!agent&&'judgment' in agent&&agent.judgment===true;
+}
 
 export function standingAgentProject(workspaceRoot:string,role:string) {
   const agent=standingAgent(role);
