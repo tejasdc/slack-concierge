@@ -53,8 +53,18 @@ the other lifecycle workers and reader growth checks. On October 10, the four
 lifecycle checks started together on a heavily loaded host; the claim child did
 not finish importing its owner modules before its startup deadline, while that
 same check passed alone in under a second and the full gate passed in a later
-isolated run. Serializing this one startup removes the gate's own import burst;
-the remaining independent checks still run together within the same envelope.
+isolated run. Serializing this one startup removes the gate's own import burst.
+
+The question-answer lifecycle also finishes before the parallel projection and
+read-isolation checks begin. It exercises real owner operations with distinct
+durable commits, so running it beside scratch lineage seeding unnecessarily
+competes for the same host disk. The lineage fixture commits its synthetic ledger
+seed and manufactured old projection each in one transaction before starting the
+worker that consumes the seed. Its real migration pages, interruptions and
+restarts keep their separate transactions. The release gate owns the actual lineage child group and its
+scratch cleanup directly, with the same 45-second bound; the standalone check
+still has its own 60-second bound. Both checks retain phase markers as they work.
+See the [December 20 lifecycle timeout](../incidents/2026-12-20-presentation-lifecycle-scratch-contention.md).
 
 The foreground composition fixture publishes its owner readiness data by writing
 a pending file and renaming it into place in the same scratch directory. Its parent

@@ -8,8 +8,11 @@ import {askedDispatch,askedAnswerPostIds,askedAnswerStatus,requireAskedAnswer} f
 import {PROMPT_ANSWER_REMINDER_MS,PROMPT_ANSWER_OVERDUE_MS} from '../src/prompt-answer-policy';
 
 const scratch=mkdtempSync(join(tmpdir(),'concierge-asked-answer-'));
+const started=performance.now();
+const phase=(name:string)=>console.error(JSON.stringify({fixture:'asked-answer',phase:name,elapsedMs:Math.round(performance.now()-started)}));
 Object.assign(process.env,{CONCIERGE_STATE_DIR:scratch,CONCIERGE_CAPTURE_STATE_DIR:join(scratch,'capture'),
  CONCIERGE_TEST_MODE:'1',CONCIERGE_TEST_AUTHORIZATION:LEGACY_TOPIC_COMPLETION_TEST_AUTHORIZATION});
+phase('loading-owner');
 const [{db,claimNextQueuedTurn,markTurnProviderAdmissionIntended,acknowledgeTurnProviderInput},
  {SessionOwner},{SessionCommunicationCoordinator},{SessionPeers},
  {nativeRunId,updateSessionMetadata,recordSessionEvent},{topicsCommand,readTopic}]=await Promise.all([
@@ -27,6 +30,7 @@ function run(){
  return {actor:{sessionId:claim.session_id,turnId:claim.turn_id,inputId,runId},source:{input_id:inputId,run_id:runId}};
 }
 try{
+ phase('starting-coordinator');
  communication.start();await communication.idle();
  const inbox=await owner.create({clientActionId:randomUUID(),provider:'codex',purpose:'chat',firstInput:{text:'Synthetic question: what happened to the answer?'}});
  const inboxId=Number(inbox.session.id.slice(10));updateSessionMetadata(inboxId,{inbox:true});
@@ -66,29 +70,32 @@ try{
  assert.equal(askedDispatch(db,legacy),dispatched.request_id,'A legacy question may use one exact source-to-obligation-to-dispatch link');
  assert.equal(askedAnswerPostIds(db,legacy,[inboxId]).length,1);
  assert.equal(askedAnswerStatus(db,questionRecord,true)?.text,'Answered');
+ phase('retained-route-lookups');
  // Retained route identities keep an original follow-up answer discoverable.
  const addEvent=(id:string,kind:string,payload:unknown)=>db.query('INSERT INTO session_owner_events(event_id,session_id,kind,payload_json) VALUES(?,?,?,?)')
   .run(id,inboxId,kind,JSON.stringify(payload));
  const answerReplyingTo=(id:string,replyTo:string,requestId:string)=>addEvent(id,'post',{requestId,answersQuestion:1,replyToMessage:{messageId:replyTo}});
  const followUp=(sources:string[])=>({kind:'asked',topicId,sources,owner:{dispatchRequestId:'dispatch-main'}});
- addEvent('session-route:route-a','session_route',{sourceMessageId:'request:route-a',destinationMessageId:'human-a'});
- answerReplyingTo('post-a','human-a','route-a');
- assert.deepEqual(askedAnswerPostIds(db,followUp([root,'request:route-a']),[inboxId]),['post-a'],'A request:<id> follow-up resolves through its exact session route');
- addEvent('topic-change:route-b','topic_route',{sourceMessageId:'human-b',destinationMessageId:'dest-b'});
- answerReplyingTo('post-b','human-b','route-b');
- assert.deepEqual(askedAnswerPostIds(db,followUp([root,'dest-b']),[inboxId]),['post-b'],'A routed destination resolves to the human message it answers');
- addEvent('topic-change:route-c','topic_route',{sourceMessageId:'human-c',destinationMessageId:'dest-c'});
- addEvent('topic-change:route-c-other','topic_route',{sourceMessageId:'topic-change:route-c',destinationMessageId:'dest-c-other'});
- answerReplyingTo('post-c','human-c','route-c');
- assert.deepEqual(askedAnswerPostIds(db,followUp([root,'topic-change:route-c']),[inboxId]),['post-c'],'An exact route event wins over another source match');
- // Several dispatches for one shared source never let a reply to that source pick one.
- for(const [id,dispatch] of [['obligation-1','dispatch-1'],['obligation-2','dispatch-2']] as const)
-  db.query('INSERT INTO inbox_requests(request_id,topic_id,title,sources_json,dispatches_json) VALUES(?,?,?,?,?)')
-   .run(id,'shared-source-topic',id,JSON.stringify([{inputId:'shared-source'}]),JSON.stringify([{requestId:dispatch}]));
- answerReplyingTo('post-shared','shared-source','dispatch-1');
- const shared={kind:'asked',topicId:'shared-source-topic',sources:['shared-source'],owner:null};
- assert.equal(askedDispatch(db,shared),null);
- assert.deepEqual(askedAnswerPostIds(db,shared,[inboxId]),[],'Ambiguous dispatch ownership stays unresolved');
+ db.transaction(()=>{
+  addEvent('session-route:route-a','session_route',{sourceMessageId:'request:route-a',destinationMessageId:'human-a'});
+  answerReplyingTo('post-a','human-a','route-a');
+  assert.deepEqual(askedAnswerPostIds(db,followUp([root,'request:route-a']),[inboxId]),['post-a'],'A request:<id> follow-up resolves through its exact session route');
+  addEvent('topic-change:route-b','topic_route',{sourceMessageId:'human-b',destinationMessageId:'dest-b'});
+  answerReplyingTo('post-b','human-b','route-b');
+  assert.deepEqual(askedAnswerPostIds(db,followUp([root,'dest-b']),[inboxId]),['post-b'],'A routed destination resolves to the human message it answers');
+  addEvent('topic-change:route-c','topic_route',{sourceMessageId:'human-c',destinationMessageId:'dest-c'});
+  addEvent('topic-change:route-c-other','topic_route',{sourceMessageId:'topic-change:route-c',destinationMessageId:'dest-c-other'});
+  answerReplyingTo('post-c','human-c','route-c');
+  assert.deepEqual(askedAnswerPostIds(db,followUp([root,'topic-change:route-c']),[inboxId]),['post-c'],'An exact route event wins over another source match');
+  // Several dispatches for one shared source never let a reply to that source pick one.
+  for(const [id,dispatch] of [['obligation-1','dispatch-1'],['obligation-2','dispatch-2']] as const)
+   db.query('INSERT INTO inbox_requests(request_id,topic_id,title,sources_json,dispatches_json) VALUES(?,?,?,?,?)')
+    .run(id,'shared-source-topic',id,JSON.stringify([{inputId:'shared-source'}]),JSON.stringify([{requestId:dispatch}]));
+  answerReplyingTo('post-shared','shared-source','dispatch-1');
+  const shared={kind:'asked',topicId:'shared-source-topic',sources:['shared-source'],owner:null};
+  assert.equal(askedDispatch(db,shared),null);
+  assert.deepEqual(askedAnswerPostIds(db,shared,[inboxId]),[],'Ambiguous dispatch ownership stays unresolved');
+ })();
  // Before asked declarations armed clocks, an answering partial could already exist.
  // Replay that retained state: its original answer time must win over recognition time.
  db.query("UPDATE session_communication_requests SET payload_json=json_remove(payload_json,'$.promptAnswer'),prompt_answered_at_ms=NULL WHERE request_id=?")
@@ -101,6 +108,7 @@ try{
  communication.stop();owner.communication=restarted;restarted.start();await restarted.idle();
  assert.equal((db.query('SELECT count(*) AS n FROM session_inputs WHERE id=?').get(`question-reminder:${dispatched.request_id}`) as any).n,1);
  restarted.stop();
+ phase('peer-clock-and-replies');
  // A real peer recipient adds only the clock to an already accepted exact delivery.
  const peers=new SessionPeers({self:'mac',clients:new Map(),owner,now:()=>now,onError:error=>errors.push(error),isOwnerAlive:()=>true});
  const peerId=randomUUID();
@@ -150,6 +158,7 @@ try{
  assert.equal(retried.events.length,1);
  assert.equal(retried.events[0].event_id,replyEvent);
  assert.throws(()=>peerCommunication.reply({...reply,answers_question:true}),conflict);
+ phase('web-chat-clocks');
  // A web chat recipient has no reply command, and a reminder would become a second prompt typed
  // into the chat (2026-12-12). Neither route sends one; the asker still hears it is overdue.
  const chat=await owner.create({clientActionId:randomUUID(),provider:'codex',purpose:'chat'});
@@ -178,6 +187,7 @@ try{
  peerCommunication.stop();
  peers.stop();
  assert.deepEqual(errors,[]);
+ phase('complete');
  // Through the same stream as the log sink and after its queued bytes: a direct console write
  // overtook queued log lines under CI backpressure and fell out of the parent's 8 KB tail.
  await new Promise<void>(resolve=>process.stdout.write(JSON.stringify({fixture:'asked-answer',exactClock:true,semanticPartial:true,quietTimers:true,legacyExactLink:true,restartIdempotence:true,peerExactClock:true,peerReplyRetryIdentity:true,webChatNotReminded:true})+'\n',()=>resolve()));

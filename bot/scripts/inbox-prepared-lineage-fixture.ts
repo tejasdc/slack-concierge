@@ -8,16 +8,22 @@ import {INBOX_UNFILED_ACROSS_ROUTERS_TEST_AUTHORIZATION} from '../src/test-autho
 
 // The real worker upgrades an existing on-disk projection and then consumes new links.
 // Every write, including intentional pre-upgrade corruption, belongs to this scratch state.
-if(process.argv[2]!=='--child'){
+export async function checkInboxPreparedLineage(deadlineMs=60_000){
   const root=mkdtempSync(join(tmpdir(),'concierge-prepared-lineage-'));
   try{
-    console.log(JSON.stringify(await runFixtureChild({command:process.execPath,args:[import.meta.path,'--child'],deadlineMs:60_000,
+    return await runFixtureChild({command:process.execPath,args:[import.meta.path,'--child'],deadlineMs,
       fixture:'inbox-prepared-lineage',env:{...process.env,CONCIERGE_STATE_DIR:root,
         CONCIERGE_CAPTURE_STATE_DIR:join(root,'capture'),CONCIERGE_TEST_MODE:'1',
-        CONCIERGE_TEST_AUTHORIZATION:INBOX_UNFILED_ACROSS_ROUTERS_TEST_AUTHORIZATION}})));
+        CONCIERGE_TEST_AUTHORIZATION:INBOX_UNFILED_ACROSS_ROUTERS_TEST_AUTHORIZATION}});
   }finally{rmSync(root,{recursive:true,force:true});}
-}else{
+}
+if(import.meta.main&&process.argv[2]!=='--child'){
+  console.log(JSON.stringify(await checkInboxPreparedLineage()));
+}else if(import.meta.main){
   const root=process.env.CONCIERGE_STATE_DIR!;
+  const started=performance.now();
+  const phase=(name:string)=>console.error(JSON.stringify({fixture:'inbox-prepared-lineage',phase:name,elapsedMs:Math.round(performance.now()-started)}));
+  phase('loading-owner');
   const [{db},{createNativeSession,retainSessionInput,recordSessionEvent},{inboxThreadRoot}]=await Promise.all([
     import('../src/state'),import('../src/session-inputs'),import('../src/session-inbox')]);
   const former=createNativeSession('codex',{title:'Former Inbox',inbox:true});
@@ -30,19 +36,25 @@ if(process.argv[2]!=='--child'){
   const link=(sessionId:number,id:string,target:string,attached=true)=>recordSessionEvent({sessionId,
     eventId:`link:${id}:${crypto.randomUUID()}`,inputId:id,kind:'thread_link',
     payload:{root:target,thread:target,attached,routedBy:{sessionId:`concierge:${sessionId}`}}});
-  input(former.id,'placed-root');input(current.id,'other-root');input(current.id,'truly-unfiled');
-  // More than the upgrade's 100-row page, each independently stranded by the old resolver.
-  for(let i=0;i<105;i++){input(former.id,`old-${i}`);link(current.id,`old-${i}`,'placed-root');}
-  input(current.id,'successor-reply','old-0');
-  input(former.id,'zzzz-root');
-  input(former.id,'zzzz-orphan');link(current.id,'zzzz-orphan','placed-root');
-  input(former.id,'aaa-killed-orphan');link(current.id,'aaa-killed-orphan','placed-root');
-  input(former.id,'restart-parent');
-  for(let i=0;i<125;i++)input(current.id,`restart-child-${i}`,'restart-parent');
-  db.query('INSERT INTO inbox_topic_roots(root_input_id,topic_id) VALUES(?,?)')
-    .run('placed-root','topic:placed');
-  db.query('INSERT INTO inbox_topic_roots(root_input_id,topic_id) VALUES(?,?)')
-    .run('zzzz-root','topic:placed');
+  phase('seeding-ledger');
+  // The worker has not started yet and sees only the committed seed. Hundreds of
+  // separate durable commits here merely compete with the serving ledger for disk syncs.
+  db.transaction(()=>{
+    input(former.id,'placed-root');input(current.id,'other-root');input(current.id,'truly-unfiled');
+    // More than the upgrade's 100-row page, each independently stranded by the old resolver.
+    for(let i=0;i<105;i++){input(former.id,`old-${i}`);link(current.id,`old-${i}`,'placed-root');}
+    input(current.id,'successor-reply','old-0');
+    input(former.id,'zzzz-root');
+    input(former.id,'zzzz-orphan');link(current.id,'zzzz-orphan','placed-root');
+    input(former.id,'aaa-killed-orphan');link(current.id,'aaa-killed-orphan','placed-root');
+    input(former.id,'restart-parent');
+    for(let i=0;i<125;i++)input(current.id,`restart-child-${i}`,'restart-parent');
+    db.query('INSERT INTO inbox_topic_roots(root_input_id,topic_id) VALUES(?,?)')
+      .run('placed-root','topic:placed');
+    db.query('INSERT INTO inbox_topic_roots(root_input_id,topic_id) VALUES(?,?)')
+      .run('zzzz-root','topic:placed');
+  })();
+  phase('ledger-seeded');
   let worker:ReturnType<typeof Bun.spawn>|null=null,prepared:Database|null=null,errors='',logs='';
   let streams:Promise<void>[]=[];
   const start=(interrupt:boolean|'messages'|'roots'|'drain'=false)=>{
@@ -55,6 +67,7 @@ if(process.argv[2]!=='--child'){
   };
   const stop=async()=>{if(worker){worker.kill('SIGKILL');await worker.exited;await Promise.all(streams);worker=null;}};
   const wait=async(predicate:()=>boolean,label:string)=>{
+    phase(`waiting: ${label}`);
     const deadline=Date.now()+20_000;
     while(Date.now()<deadline){
       if(worker?.exitCode!==null)throw new Error(`Worker exited during ${label}: ${errors}`);
@@ -93,9 +106,12 @@ if(process.argv[2]!=='--child'){
     assert.equal(receipt('old-0').replyToMessage?.messageId,'placed-root','Initial receipt follows successor placement');
     await stop();
     const generation=meta().generation;
+    phase('seeding-old-projection');
     // Restore exactly the old projection's false waiting roots, without changing the ledger
     // or appending a change event. Only the versioned worker upgrade can correct them.
-    prepared!.exec(`UPDATE presentation_messages SET root_input_id=message_id,topic_id=NULL WHERE message_id LIKE 'old-%';
+    const {PreparedTopics}=await import('../src/prepared-topics');
+    prepared!.transaction(()=>{
+      prepared!.exec(`UPDATE presentation_messages SET root_input_id=message_id,topic_id=NULL WHERE message_id LIKE 'old-%';
       UPDATE presentation_message_display SET display_json=json_remove(display_json,'$.replyToMessage','$.routedBy')
         WHERE event_sequence IN (SELECT event_sequence FROM presentation_messages WHERE message_id LIKE 'old-%');
       UPDATE presentation_receipts SET receipt_json=json_set(receipt_json,'$.replyToMessage',NULL,'$.routedBy',NULL)
@@ -104,28 +120,29 @@ if(process.argv[2]!=='--child'){
       UPDATE presentation_messages SET topic_id='topic:stale' WHERE message_id='placed-root';
       UPDATE presentation_message_meta SET inbox_lineage_roots_version=1;
       UPDATE presentation_worker_lease SET heartbeat_ms=0;`);
-    const {PreparedTopics}=await import('../src/prepared-topics');
-    const topics=new PreparedTopics(db,prepared!);
-    for(let i=0;i<105;i++)topics.updateRoot(generation,`old-${i}`);
-    // A previous committed remap already removed the last message member, but left its
-    // old human sorting summary behind. Message-only migration cannot discover this row.
-    const columns=(prepared!.query('PRAGMA table_info(presentation_topic_roots)').all() as {name:string}[]).map(row=>row.name);
-    prepared!.query(`INSERT INTO presentation_topic_roots(${columns.join(',')}) SELECT
+      const topics=new PreparedTopics(db,prepared!);
+      for(let i=0;i<105;i++)topics.updateRoot(generation,`old-${i}`);
+      // A previous committed remap already removed the last message member, but left its
+      // old human sorting summary behind. Message-only migration cannot discover this row.
+      const columns=(prepared!.query('PRAGMA table_info(presentation_topic_roots)').all() as {name:string}[]).map(row=>row.name);
+      prepared!.query(`INSERT INTO presentation_topic_roots(${columns.join(',')}) SELECT
       ${columns.map(name=>name==='root_id'?'?':name).join(',')} FROM presentation_topic_roots
       WHERE generation=? AND root_id='old-0'`).run('zzzz-orphan',generation);
-    prepared!.query(`INSERT INTO presentation_topic_roots(${columns.join(',')}) SELECT
+      prepared!.query(`INSERT INTO presentation_topic_roots(${columns.join(',')}) SELECT
       ${columns.map(name=>name==='root_id'?'?':name).join(',')} FROM presentation_topic_roots
       WHERE generation=? AND root_id='old-0'`).run('aaa-killed-orphan',generation);
-    // Force multiple root-sweep pages. These zero-member derived rows carry no human
-    // content or attention, and have no canonical counterpart to mutate.
-    const extraOrphan=prepared!.query(`INSERT INTO presentation_topic_roots(${columns.join(',')}) SELECT
+      // Force multiple root-sweep pages. These zero-member derived rows carry no human
+      // content or attention, and have no canonical counterpart to mutate.
+      const extraOrphan=prepared!.query(`INSERT INTO presentation_topic_roots(${columns.join(',')}) SELECT
       ${columns.map(name=>name==='root_id'?'?':['his','unfiled'].includes(name)?'0':name).join(',')}
       FROM presentation_topic_roots WHERE generation=? AND root_id='old-0'`);
-    for(let i=0;i<120;i++)extraOrphan.run(`zz-orphan-${i.toString().padStart(3,'0')}`,generation);
-    prepared!.exec(`CREATE TABLE fixture_upgrade_visits(event_sequence INTEGER PRIMARY KEY,visits INTEGER NOT NULL);
+      for(let i=0;i<120;i++)extraOrphan.run(`zz-orphan-${i.toString().padStart(3,'0')}`,generation);
+      prepared!.exec(`CREATE TABLE fixture_upgrade_visits(event_sequence INTEGER PRIMARY KEY,visits INTEGER NOT NULL);
       CREATE TRIGGER fixture_upgrade_visit AFTER UPDATE OF display_json ON presentation_message_display BEGIN
         INSERT INTO fixture_upgrade_visits VALUES(new.event_sequence,1)
           ON CONFLICT(event_sequence) DO UPDATE SET visits=visits+1; END;`);
+    })();
+    phase('old-projection-seeded');
     assert.equal((prepared!.query('SELECT COUNT(*) AS n FROM presentation_messages WHERE root_input_id=?')
       .get('zzzz-orphan') as {n:number}).n,0);
     assert.equal(waiting().filter(id=>id.startsWith('old-')).length,105);
