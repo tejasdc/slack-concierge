@@ -9,6 +9,7 @@ const scratch=mkdtempSync(join(tmpdir(),'concierge-astra-dispatch-'));
 process.env.CONCIERGE_STATE_DIR=scratch;
 process.env.CONCIERGE_CAPTURE_STATE_DIR=join(scratch,'capture');
 process.env.CONCIERGE_TEST_MODE='1';
+process.env.CONCIERGE_WORKSPACE_ROOT=scratch;
 process.env.CONCIERGE_TEST_AUTHORIZATION=IMPLEMENTATION_EDIT_GATE_TEST_AUTHORIZATION;
 const [{db,claimNextQueuedTurn},{createNativeSession,retainSessionInput,enqueueSessionInput,sessionMetadata},{SessionOwner},{SessionCommunicationCoordinator},{dispatchModelForTurn},{astraDenialStatus},{runCodexTurn}]=await Promise.all([
   import('../src/state'),import('../src/session-inputs'),import('../src/session-owner'),import('../src/session-communication'),
@@ -187,5 +188,42 @@ try{
   await lab.reconcile();
   const legacyFollowup=claimNextQueuedTurn('fixture')!;
   assert.equal(dispatchNewVoice(legacyFollowup),ASTRA,'the same legacy selection remains usable for a follow-up');
+  // A standing judgment agent (here the engineering-process steward) starts on Astra without an
+  // escalation reason, from its folder alone, and every later turn and repeat firing stays on Astra
+  // [decision: standing-judgment-uses-top-model]. Before this, its second night ran on Sol.
+  const {escalationReason:escalationRefusal}=await import('../src/model-escalation');
+  const {STANDING_JUDGMENT_MODEL_REASON}=await import('../src/standing-agents');
+  const {advanceRepeatingSchedules}=await import('../src/saved-work');
+  assert.notEqual(escalationRefusal(ASTRA,STANDING_JUDGMENT_MODEL_REASON,false),null,'an agent cannot type the owner-recorded basis as its reason');
+  const folder=(name:string)=>({name,path:name,cwd:join(scratch,name),runner:null});
+  const stewardFolder={...folder('engineering-process-steward'),path:'agents/engineering-process-steward',cwd:join(scratch,'agents/engineering-process-steward')};
+  const schedule=(requestId:string,location:ReturnType<typeof folder>,extra:Record<string,unknown>={})=>owner.createRequestTarget({requestId,provider:'cx-astra',
+    project:location.name,projectLocation:location,title:requestId,firstInput:{text:'Reflect on today.'},
+    saved:{kind:'scheduled',atMs:Date.now()+60_000,repeatEveryMs:86_400_000},...extra});
+  assert.throws(()=>schedule('ordinary-astra',folder('ordinary-project')),/escalation-reason/,'an ordinary folder still needs the reason');
+  const fireTwice=(accepted:{id:string;session_id:number})=>{
+    const first=db.query('SELECT id FROM turns WHERE accepted_input_id=?').get(accepted.id) as {id:number};
+    db.query("UPDATE turns SET status='done',saved_fire_at_ms=? WHERE id=?").run(Date.now()+60_000,first.id);
+    assert.equal(advanceRepeatingSchedules(Date.now()+61_000),1);
+    const next=db.query('SELECT id,accepted_input_id FROM turns WHERE saved_root_id=? AND saved_sequence>0').get(first.id) as {id:number;accepted_input_id:string};
+    return dispatchModelForTurn({sessionId:accepted.session_id,turnId:next.id,inputId:next.accepted_input_id,model:ASTRA,providerSessionId:'',dispatchAttempt:1});
+  };
+  const steward=schedule('steward-astra',stewardFolder);
+  assert.equal(fireTwice(steward),ASTRA,'the steward’s second nightly firing stays on Astra');
+  // A session started in the steward's folder without holding the role stays on Astra for an agent's later turn too.
+  const later=retainSessionInput({id:'steward-folder-later',sessionId:steward.session_id,scope:'fixture',actionId:'steward-folder-later',kind:'input',origin:'agent',payload:{text:'A process question.'}}).input;
+  assert.equal(dispatchModelForTurn({sessionId:steward.session_id,turnId:enqueueSessionInput(later.id).turn_id!,inputId:later.id,model:ASTRA,providerSessionId:'',dispatchAttempt:1}),ASTRA,
+    'an agent turn in the judgment folder stays on Astra');
+  const reasoned=schedule('reasoned-astra',folder('reasoned-project'),{escalationReason:'Three reports of the same issue and ChatGPT Pro was unavailable.'});
+  assert.equal(fireTwice(reasoned),ASTRA,'a schedule admitted with a reason keeps that authority on every firing');
+  const bound=(role:string)=>{
+    const boundSession=createNativeSession('codex',{title:role,summary:undefined,purpose:'develop',origin:'native',model:ASTRA,standingRole:role} as any);
+    const id=`bound-${role}`;
+    const input=retainSessionInput({id,sessionId:boundSession.id,scope:'fixture',actionId:id,kind:'input',origin:'agent',payload:{text:'A process question.'}}).input;
+    const turn=enqueueSessionInput(input.id).turn_id!;
+    return dispatchModelForTurn({sessionId:boundSession.id,turnId:turn,inputId:input.id,model:ASTRA,providerSessionId:'',dispatchAttempt:1});
+  };
+  assert.equal(bound('engineering-process-steward'),ASTRA,'an agent’s question to the bound steward stays on Astra');
+  assert.equal(bound('todo'),SOL,'a standing role that is not a judgment role stays gated');
   console.log('Astra dispatch: ordinary fallback remains available, and Lab authorization stays with its selected participant and group');
 }finally{rmSync(scratch,{recursive:true,force:true});}

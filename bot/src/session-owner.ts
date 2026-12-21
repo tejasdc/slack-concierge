@@ -99,7 +99,7 @@ import {SIGNIN_WORKER,retryMacLockBlockedClaudeRenewal,signInRenewalOf,signInWor
 import {kickSignInHold} from './signin-hold';
 import {signInHoldView} from './signin-hold-view';
 import {markRepairNoticesDelivered,pendingRepairNotices,repairNoticeText,REPAIR_AGENT_PROVIDER,REPAIR_AGENT_TITLE} from './repair-notices';
-import {standingAgent,standingAgentForSession,standingAgentSession,assertStandingAgentPlacement,bindStandingAgentSession,unboundJournalKeeperSession,unboundRepairAgentSession,canOwnStandingWork,STANDING_WORK_REFUSAL,type StandingAgentRole} from './standing-agents';
+import {standingAgent,standingAgentForCwd,standingJudgmentRole,STANDING_JUDGMENT_MODEL_REASON,standingAgentForSession,standingAgentSession,assertStandingAgentPlacement,bindStandingAgentSession,unboundJournalKeeperSession,unboundRepairAgentSession,canOwnStandingWork,STANDING_WORK_REFUSAL,type StandingAgentRole} from './standing-agents';
 import {currentInboxHolder,holdsInbox,INBOX_PIN_REFUSAL} from './inbox-session-pin';
 import {resolveRunnerProjectLocation} from './runner-project-location';
 import {standingAgentView} from './standing-agent-view';
@@ -1825,7 +1825,13 @@ export class SessionOwner {
     }
     const humanThinkingChoice=!!selected.model&&(input.attestedHumanModel===selected.model||humanChoseThinkingModel(input.sourceInputId,selected.model));
     const humanChoice=!!selected.model&&!!topModel(selected.model)&&humanThinkingChoice;
-    const refused=escalationReason(selected.model,input.escalationReason,humanChoice);
+    // A standing judgment agent's folder makes its top-model start ordinary, whether the request
+    // names the role or only its project [decision: standing-judgment-uses-top-model]. Work in that
+    // folder is that agent's judgment work; the Astra turn check applies the same folder rule, so
+    // such a session stays on the top model even before (or without) the role being bound to it.
+    const standingJudgment=!humanChoice&&!!topModel(selected.model)
+      &&standingJudgmentRole(input.standingRole??standingAgentForCwd(this.defaultCwd,selected.cwd)?.role);
+    const refused=escalationReason(selected.model,input.escalationReason,humanChoice||standingJudgment);
     if(refused)throw new SessionOwnerError(refused,409,'MODEL_ESCALATION_REASON_REQUIRED');
     // An outside session's turns run as the Codex command line in their own unit (outside-codex.ts).
     if(input.outside&&(selected.provider!=='codex'||input.saved))throw new SessionOwnerError('An outside request runs a new Codex session; choose a Codex alias.',400);
@@ -1850,7 +1856,7 @@ export class SessionOwner {
         ...(input.codexNativeTestFaultDeadlineMs===undefined?{}:{codexNativeTestFaultDeadlineMs:input.codexNativeTestFaultDeadlineMs})},sourceInputId:input.sourceInputId,sourceRunId:input.sourceRunId,requestId:input.requestId}).input;
     this.recordCreation(session,operation,true);
     if(topModel(selected.model))recordSessionEvent({eventId:`model-escalation:${input.requestId}`,sessionId:session.id,inputId:operation.id,
-      kind:'model_escalation',payload:{model:selected.model,reason:humanChoice?'explicit human model choice':input.escalationReason,sourceInputId:input.sourceInputId??null}});
+      kind:'model_escalation',payload:{model:selected.model,reason:humanChoice?'explicit human model choice':standingJudgment?STANDING_JUDGMENT_MODEL_REASON:input.escalationReason,sourceInputId:input.sourceInputId??null}});
     if(input.saved) {
       const queued=enqueueSessionInput(operation.id);
       if(queued.turn_id===null)throw new SessionOwnerError('Saved input could not be queued.',409);
