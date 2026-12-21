@@ -57,8 +57,10 @@ function selfMatchingWaitRefusal(command: string): string | null {
     : null;
 }
 
-function git(dir: string, args: string[], timeout = 5000): string | null {
-  const result = Bun.spawnSync(['git', '-C', dir, ...args], { stdout: 'pipe', stderr: 'ignore', timeout });
+function git(dir: string, args: string[], timeout = 5000, stdin?: string): string | null {
+  const result = Bun.spawnSync(['git', '-C', dir, ...args], {
+    stdin: stdin === undefined ? 'ignore' : Buffer.from(stdin), stdout: 'pipe', stderr: 'ignore', timeout,
+  });
   return result.exitCode === 0 ? result.stdout.toString().trim() : null;
 }
 
@@ -66,38 +68,68 @@ function git(dir: string, args: string[], timeout = 5000): string | null {
  * Every commit this checkout knows a remote has: its remote-tracking refs, and the branch tips the
  * remotes report now. Asking the remotes matters: a single-branch or shallow clone tracks only
  * main, so a task branch it pushed has no tracking ref, and the first live check let an amend of
- * that pushed commit through (2026-09-23). Only amend and rebase ask, so the lookup is rare.
+ * that pushed commit through (2026-09-23).
+ *
+ * It costs a fixed handful of git processes whatever the number of branches: one ls-remote per
+ * remote, one batched object check, and the caller's one rev-list reading the tips on its input.
+ * On 2026-12-21 thnkr.ing had 1,927 branches on GitHub and this started one git process per branch
+ * (the amend check one more per branch); a rebase took the guard 19-20 s, past Claude Code's 20 s
+ * hook limit three times in twenty minutes, and Claude Code then ran each command unchecked, a
+ * force push among them.
  */
 function remoteTips(dir: string): string[] | null {
   const tracked = git(dir, ['for-each-ref', '--format=%(objectname)', 'refs/remotes']);
   if (tracked === null) return null;
   const tips = new Set(tracked.split('\n').filter(Boolean));
+  const reported = new Set<string>();
   for (const remote of (git(dir, ['remote']) ?? '').split('\n').filter(Boolean)) {
     for (const line of (git(dir, ['ls-remote', '--heads', remote], 8000) ?? '').split('\n')) {
       const sha = line.split('\t')[0];
-      if (sha && git(dir, ['cat-file', '-e', `${sha}^{commit}`]) !== null) tips.add(sha);
+      if (sha && !tips.has(sha)) reported.add(sha);
+    }
+  }
+  // Only tips this checkout has can bound a rev-list; the batch answers "<sha> missing" for the rest.
+  if (reported.size) {
+    const present = git(dir, ['cat-file', '--batch-check=%(objectname) %(objecttype)'], 5000, [...reported].join('\n') + '\n');
+    for (const line of (present ?? '').split('\n')) {
+      const [sha, type] = line.split(' ');
+      if (sha && type === 'commit') tips.add(sha);
     }
   }
   return [...tips];
+}
+
+/** How many commits reachable from `revs` no remote tip contains, from one rev-list. */
+function unpushedCount(dir: string, revs: string[], tips: string[], limit?: number): number | null {
+  const input = [...revs, '--not', ...tips].join('\n') + '\n';
+  const answer = git(dir, ['rev-list', '--count', ...(limit ? [`--max-count=${limit}`] : []), '--stdin'], 5000, input);
+  return answer === null ? null : Number(answer);
 }
 
 const probe: RepositoryProbe = {
   headPushed(dir) {
     const tips = remoteTips(dir);
     if (tips === null) return null;
-    return tips.some(tip => git(dir, ['merge-base', '--is-ancestor', 'HEAD', tip]) !== null);
+    if (!tips.length) return false;
+    // HEAD is on a remote exactly when every commit reachable from it is in some remote tip.
+    const unpushed = unpushedCount(dir, ['HEAD'], tips, 1);
+    return unpushed === null ? null : unpushed === 0;
   },
   rebaseRewritesPushed(dir, upstream, branch, root) {
     const tip = branch ?? 'HEAD';
-    const range = root ? [tip] : [`${upstream ?? '@{upstream}'}..${tip}`];
+    const base = upstream ?? '@{upstream}';
+    const all = git(dir, ['rev-list', '--count', ...(root ? [tip] : [`${base}..${tip}`])]);
     const tips = remoteTips(dir);
-    const all = git(dir, ['rev-list', '--count', ...range]);
     if (tips === null || all === null) return null;
-    const unpushed = git(dir, ['rev-list', '--count', ...range, '--not', ...tips]);
+    if (!tips.length) return false;
+    const unpushed = unpushedCount(dir, root ? [tip] : [tip, `^${base}`], tips);
     if (unpushed === null) return null;
-    return Number(all) !== Number(unpushed);
+    return Number(all) !== unpushed;
   },
 };
+
+/** Every repository question unanswered: the policy then refuses only what the command text shows. */
+const textOnly: RepositoryProbe = { headPushed: () => null, rebaseRewritesPushed: () => null };
 
 /**
  * "Concierge did not answer" is not "this request has no Mac need". On 2026-11-12 the Mac's
@@ -189,7 +221,9 @@ try {
   }
   if (command && !reason) {
     reason = (process.env.CONCIERGE_CURRENT_LIVE_COPY_CHECKED === '1' ? null : liveStoreCopyRefusal(command, start))
-      ?? selfMatchingWaitRefusal(command) ?? historyRewriteRefusal(command, start, probe);
+      ?? selfMatchingWaitRefusal(command)
+      // Text first: a force push is refused before any slower repository question is asked.
+      ?? historyRewriteRefusal(command, start, textOnly) ?? historyRewriteRefusal(command, start, probe);
     // Claude Code's Bash tool blocks the agent until the command ends; Codex's yields after seconds.
     const claude = hook.tool_name === 'Bash' && typeof input.command === 'string'
       && !(typeof hook.transcript_path === 'string' && hook.transcript_path.includes('/.codex/'));
