@@ -2,7 +2,7 @@ import { accessSync, constants, existsSync, readFileSync, readdirSync, realpathS
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import { liveStores } from './live-store-locations';
-import { agentLedgerImageCommand, inaccessibleDevice, LEDGER_IMAGE_PATH } from './agent-ledger-image-boundary';
+import { agentLedgerImageCommand, inaccessibleDevice, LEDGER_IMAGE_PATH, OPTIONAL_KVM_DEVICE_BIND } from './agent-ledger-image-boundary';
 
 export function loopBackingFiles(directories: string[], readText: (path: string) => string = path => readFileSync(path, 'utf8')): string[] {
   const mounts = readText('/proc/self/mountinfo').split('\n').flatMap(line => {
@@ -78,11 +78,13 @@ export function privateDatabaseCommand(command: string[], allowPrivateMounts = f
     ...directories.flatMap(directory => ['--tmpfs', directory, '--chmod', '000', directory]),
   ];
   const outer = ['/usr/bin/bwrap', '--die-with-parent', '--bind', '/', '/', '--dev', '/dev',
+    ...OPTIONAL_KVM_DEVICE_BIND,
     '--unshare-user', '--uid', '0', '--gid', '0', ...hidden, '--'];
   if (allowPrivateMounts) {
     // The outer mounts are locked in this less privileged namespace. The
     // phone-width checker can mount its own overlay without exposing the ledger.
     return [...outer, '/usr/bin/bwrap', '--die-with-parent', '--bind', '/', '/', '--dev', '/dev',
+      ...OPTIONAL_KVM_DEVICE_BIND,
       '--unshare-user', '--uid', '0', '--gid', '0', '--cap-drop', 'ALL',
       '--cap-add', 'CAP_SYS_ADMIN', '--cap-add', 'CAP_DAC_OVERRIDE',
       '--', ...command];

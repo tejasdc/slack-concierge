@@ -543,6 +543,18 @@ the starter exits, and unchanged caller access. It requires a Linux host with bu
 systemd's inaccessible device; it is not a private-code build check that already lacks uid-map
 capabilities. It never opens the production image or database.
 
+Each agent-created `/dev` also receives an optional device bind for `/dev/kvm`. This is the only
+additional host device passed through the minimal device tree: when present, Android emulator workers can
+open it; when absent, bubblewrap ignores the missing source and ordinary agent launches continue.
+The general image boundary and both outer and nested private-code boundaries apply the same bind,
+so later private mounts do not discard access. The ledger image remains independently bound to
+systemd's inaccessible device. The scratch regression checks absent-device launch behavior and
+source coverage; host KVM access is accepted separately by opening `/dev/kvm` without reading or
+writing bytes and issuing `KVM_GET_API_VERSION` from a host-started disposable owned unit. Candidate
+source proof reached API version 12 in the agent, capability-dropped private, and mount-capable
+private modes; all three denied opening the ledger image with `EACCES`, read zero image bytes, and
+created zero VMs. It does not launch an emulator or create a VM.
+
 Installing new source does not change existing namespaces. Ordinary deployment keeps accepted
 provider turns and execution hosts alive; moving a daemon to another cgroup cannot retrofit
 mounts. Full installed acceptance remains **unsatisfied** until existing hosts finish and the
