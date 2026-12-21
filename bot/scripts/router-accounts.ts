@@ -16,6 +16,7 @@ import { clearAll, clearScoped, cachedRefusalsForAccount, type RefusalProvider }
 import { canTakeWork, canTakeAnyWork, listAccounts, type ProviderId } from "../src/account-authority";
 import { listAccounts as listHomeRecords } from "../src/account-home-resolver";
 import { requestApi } from "./router-request-client";
+import { providerAccountUsage } from "../src/provider-account-usage";
 
 type Verb = "status" | "verdict" | "usage-clear" | "refusals" | "long-lived-signin";
 
@@ -44,17 +45,27 @@ function status(args: string[]): void {
   }
   void asJson;  // the CLI always emits JSON for stability.
   const providers: ProviderId[] = provider ? [provider] : ["claude-code", "codex"];
+  const readings = new Map(providers.map(p => [p, providerAccountUsage(p)] as const));
+  // An agent shell on a runner opens the runner's database, which holds no account readings, so
+  // every verdict came back "unknown, no signal" (2026-12-20). Say so instead of answering wrongly.
+  if (providers.every(p => !readings.get(p)))
+    fail("This shell cannot see Concierge's account readings (it runs on a runner, which keeps no ledger). "
+      + "Use `router-actions.sh sessions usage <source-flags>` for every account's live state.");
   const rows: unknown[] = [];
   for (const p of providers) {
+    // Every account Concierge reads, signed in or not, plus any signed-in folder not yet read: a
+    // signed-out account has no home record and used to be left out of this list entirely.
     const homes = p === "antigravity" ? [] : listHomeRecords(p as "claude-code" | "codex");
-    for (const home of homes) {
-      if (accountLabel && home.label !== accountLabel) continue;
-      const anyWork = canTakeAnyWork(p, { provider: p, label: home.label });
-      const refusals = cachedRefusalsForAccount(p as RefusalProvider, home.label);
+    const labels = [...new Set([...homes.map(home => home.label), ...(readings.get(p)?.accounts ?? []).map(account => account.label)])];
+    for (const label of labels) {
+      if (accountLabel && label !== accountLabel) continue;
+      const home = homes.find(each => each.label === label);
+      const anyWork = canTakeAnyWork(p, { provider: p, label });
+      const refusals = cachedRefusalsForAccount(p as RefusalProvider, label);
       rows.push({
-        provider: p, account: home.label,
-        canonical_home: home.canonicalHome,
-        live_root_mirror: home.liveRootMirror,
+        provider: p, account: label,
+        canonical_home: home?.canonicalHome ?? null,
+        live_root_mirror: home?.liveRootMirror ?? false,
         verdict: { ok: anyWork.ok, reason: anyWork.reason, clears_at_ms: anyWork.clearsAtMs, why: anyWork.why },
         refusals: refusals.map(r => ({ model: r.model, reset_at_ms: r.resetAtMs, observed_at_ms: r.observedAtMs })),
       });
