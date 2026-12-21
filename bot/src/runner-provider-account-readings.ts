@@ -3,7 +3,8 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { runnerAccountHomes } from "./runner-provider-accounts";
-import { claudeAccountFolders } from "./account-home-resolver";
+import { accountFolderRoot, claudeAccountFolders } from "./account-home-resolver";
+import { claudeHomeKeychainMayHoldLogin } from "./claude-keychain";
 import { CLAUDE_TOKEN_USAGE_UNKNOWN, claudeHomeHasFileSignIn, claudeHomeRecordedAccount, claudeTokenRecord, usableClaudeToken,
   type ClaudeTokenRecord } from "./claude-token-login";
 
@@ -258,14 +259,34 @@ function ownLoginRefreshable(home: string): boolean {
     return !Number.isFinite(until) || until > Date.now();
   } catch { return false; }
 }
-function lapsedLongLivedAccounts(): string[] {
+/**
+ * Every recorded account whose folder holds no working sign-in. Signed in or out is a field on the
+ * account, never whether it is listed: until 2026-12-20 only a lapsed long-lived sign-in was kept
+ * here, so hey@tejas.nyc and tejastej.dc@gmail.com, whose interactive logins Claude had emptied,
+ * vanished from Accounts and were never sent for renewal. A folder with no recorded address (the
+ * old `second` experiment) names no account and stays out.
+ */
+export function signedOutAccounts(): string[] {
   let names: string[] = [];
-  try { names = readdirSync(join(homedir(), ".claude-accounts")).filter(name => !name.startsWith(".")); } catch { return []; }
+  // A folder list that cannot be read fails the whole reading, so the owner keeps the previous one
+  // instead of storing a reading that silently lost accounts. No folder at all means no accounts.
+  try { names = readdirSync(accountFolderRoot("claude-code")).filter(name => !name.startsWith(".")); }
+  catch (error) { if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return []; throw error; }
   return names.flatMap(name => {
-    const home = join(homedir(), ".claude-accounts", name);
-    const label = claudeTokenRecord(home) && !claudeHomeHasFileSignIn(home) ? claudeHomeRecordedAccount(home) : null;
+    const home = join(accountFolderRoot("claude-code"), name);
+    const label = loginConfirmedEmpty(home) ? claudeHomeRecordedAccount(home) : null;
     return label && !claudeAccountFolders(label).some(other => claudeHomeHasFileSignIn(other)) ? [label] : [];
   });
+}
+/** Signed out only on positive evidence: a readable login file with no renewal key, no usable
+ * long-lived sign-in, and no Keychain that may hold the login. An unreadable or mid-replace file is
+ * unknown, never a sign-out that would send the browser to renew a working account. */
+function loginConfirmedEmpty(home: string): boolean {
+  if (claudeHomeHasFileSignIn(home) || claudeHomeKeychainMayHoldLogin(home)) return false;
+  try {
+    const login = JSON.parse(readFileSync(join(home, ".credentials.json"), "utf8"))?.claudeAiOauth;
+    return !(typeof login?.refreshToken === "string" && login.refreshToken);
+  } catch { return !!claudeTokenRecord(home); }
 }
 async function readClaude(): Promise<ProviderUsage> {
   const observedAt = new Date().toISOString();
@@ -284,9 +305,9 @@ async function readClaude(): Promise<ProviderUsage> {
       problem: own ? null : token ? CLAUDE_TOKEN_USAGE_UNKNOWN : "Usage could not be read.", readAt: own?.readAt ?? null,
       ...(token ? { longLivedSignIn: { expiresAt: token.expiresAt } } : {}) });
   }
-  // A home whose only sign-in was a long-lived one that expired or was refused no longer lists as
-  // signed in. It is reported as signed out, so it is renewed instead of quietly disappearing.
-  for (const label of lapsedLongLivedAccounts()) {
+  // A recorded account with no working sign-in (an emptied login, or a long-lived one that expired
+  // or was refused) is reported as signed out, so it is renewed instead of quietly disappearing.
+  for (const label of signedOutAccounts()) {
     if (homes.has(label) || accounts.some(account => account.label === label)) continue;
     accounts.push({ label, plan: null, current: false, windows: [], signedOut: true, problem: "This account needs signing in again." });
   }

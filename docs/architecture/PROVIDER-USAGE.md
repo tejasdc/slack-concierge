@@ -268,8 +268,10 @@ delivery, which is also when pending renewals are handed over.
 - **Restored only by a real turn.** A release lets work try again and records nothing.
   `provider_outage_resolved` is recorded when a provider turn that started during the episode
   finishes successfully (never an adopted run or an API-credit turn), with how many held
-  inputs have started and how many are still held. While other work still waits for a
-  sign-in, only a turn on the account the episode names closes it.
+  inputs have started and how many are still held. While any work still waits for a
+  sign-in, no other turn closes it, even on the same account: that proves the login, not that the
+  held work can launch. The held turn's own success closes it. On 2026-12-20 bound turns kept
+  closing an episode whose held turn still failed, and each retry opened a new notice.
 
 `router-actions.sh sessions drill claude-signin-outage` rehearses all of this for at most 30
 minutes ([router actions](../runbooks/ROUTER-ACTIONS.md#claude-sign-in-drill)).

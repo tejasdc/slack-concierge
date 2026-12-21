@@ -193,8 +193,12 @@ export function settleSignInSuccess(input:{provider:string;turnId:number;session
       if(input.attemptStartedAtMs<episode.started_at_ms)continue;
       // A running drill is still pretending; only a turn after it ends proves its restore.
       if(episode.drill_id&&db.query('SELECT 1 FROM signin_drills WHERE id=? AND ended_at_ms IS NULL AND until_ms>?').get(episode.drill_id,now))continue;
-      // Work still waiting on another account keeps the episode open: he still has that sign-in to do.
-      if(episodeWaiting(episode).length&&!(input.account&&input.account===episode.account))continue;
+      // Work still held keeps the episode open, whichever account the success came from: another
+      // turn's success proves the login, not that the held work can launch. On 2026-12-20 bound
+      // turns on tejas@chann.app kept closing the episode while one held turn still failed its
+      // owner-local home check, so each retry opened a new episode and a new sign-in notice
+      // (episodes 3, 5, 7, 10 in 35 minutes). The released held turn's own success closes it.
+      if(episodeWaiting(episode).length)continue;
       const counts=db.query(`SELECT coalesce(sum(turn.status IN ('running','delivering','done','error','parked','interrupted')),0) AS started,
           coalesce(sum(turn.status='queued'),0) AS held
         FROM signin_held_turns held JOIN turns turn ON turn.id=held.turn_id WHERE held.episode_id=?`).get(episode.id) as {started:number;held:number};

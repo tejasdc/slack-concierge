@@ -495,6 +495,13 @@ the runner cannot answer, rather than failing the page, and do not keep that und
 sign-in links the machine-shared settings, instructions, hooks, skills and project history into
 that account home while keeping credentials and other per-login files separate. Conflicting
 private shared files are retained under `.unlinked-*` before the shared link is installed.
+A shared entry a home merely lacks (a new file an agent left in `~/.claude`) is linked on any
+read and never makes the account unlaunchable; only an entry the home holds that differs from the
+shared one does. Every account folder with a recorded address and no working sign-in is reported
+as signed out, so Accounts always lists all of his accounts and renewal is asked for each; signed
+in or out is a field, never whether the account is listed. Both were the 2026-12-20 failure: a
+settings backup made the working tejas@chann.app read as signed out, and two accounts with
+emptied logins vanished. Check with `bun bot/scripts/claude-account-listing-fixture.ts`.
 When claude-swap's separate saved copy reports a sign-in problem, the runner reads allowance
 from the exact home it launches. A successful provider read from that home clears the stale
 claude-swap warning for the Accounts view and dispatch. The read is cached for five minutes per
