@@ -2,7 +2,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { runnerAccountHomes } from "./runner-provider-accounts";
+import { runnerAccountHomes, runnerLiveRootMirror } from "./runner-provider-accounts";
 import { accountFolderRoot, claudeAccountFolders } from "./account-home-resolver";
 import { claudeHomeKeychainMayHoldLogin } from "./claude-keychain";
 import { CLAUDE_TOKEN_USAGE_UNKNOWN, claudeHomeHasFileSignIn, claudeHomeRecordedAccount, claudeTokenRecord, usableClaudeToken,
@@ -66,7 +66,12 @@ function codexWindows(row: any): UsageWindow[] {
 async function readCodex(): Promise<ProviderUsage> {
   const observedAt = new Date().toISOString();
   if (!existsSync(codexBar)) return { observedAt, accounts: [], problem: "CodexBar is not installed on this runner." };
-  const homes = runnerAccountHomes("codex");
+  // When the live login belongs to an account, read that, not the account folder's copy: the shared
+  // App Server renews the live one, which spends the copy. On 2026-12-20 a working account read as
+  // signed out from its December 2 copy while every Codex turn ran on its live login.
+  const mirror = runnerLiveRootMirror("codex");
+  const homes = runnerAccountHomes("codex").map(entry =>
+    mirror && entry.account === mirror.account ? { account: entry.account, home: mirror.liveRoot } : entry);
   const accounts: AccountUsage[] = [];
   for (const { account: label, home } of homes) {
     try {
