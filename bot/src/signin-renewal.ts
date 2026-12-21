@@ -224,6 +224,16 @@ export { signInWorkerActionId };
  * Nothing is started while a Claude
  * account's week is spent until well after now; the background check asks again on its next pass.
  */
+// Why a needed renewal was not sent, said once per account and reason. On 2026-12-20 two signed-out
+// accounts reached this function every minute and nothing recorded why the Mac was never asked.
+const skippedSaid = new Map<string, string>();
+function renewalSkipped(provider: RenewableProvider, account: string, reason: string): void {
+  const key = `${provider}:${account}`;
+  if (skippedSaid.get(key) === reason) return;
+  skippedSaid.set(key, reason);
+  log("info", "signin_renewal_skipped", { provider, account, reason });
+}
+
 export function needSignInRenewal(provider: RenewableProvider, account: string | null, why: string): boolean {
   return recordSignInRenewal(provider,account,why);
 }
@@ -235,11 +245,11 @@ function recordSignInRenewal(provider:RenewableProvider,account:string|null,why:
     ensureTable(db);
     const like = `${PREFIX[provider]}${account}:%`;
     const { hold, retry } = workerHold(signInWorkerActionId(`${PREFIX[provider]}${account}:`),desktopReadyAfter);
-    if (hold) return false;
+    if (hold) { renewalSkipped(provider, account, hold); return false; }
     const recent = db.query(`SELECT 1 FROM repair_notices WHERE key LIKE ? AND created_at_ms>? LIMIT 1`)
       .get(like, desktopReadyAfter??Date.now() - (retry ? PREAUTH_RETRY_MS : SAME_EPISODE_MS));
-    if (recent) return false;
-    if (spentUntil(provider, account) !== null) return false;
+    if (recent) { renewalSkipped(provider, account, "renewed_recently"); return false; }
+    if (spentUntil(provider, account) !== null) { renewalSkipped(provider, account, "week_spent"); return false; }
     const onWorkerMachine = process.platform === "darwin";
     const afterUnlock=desktopReadyAfter!==undefined;
     const recorded = recordRepairNotice(db, { key: `${PREFIX[provider]}${account}:${Date.now()}${afterUnlock?UNLOCK_RETRY_SUFFIX:""}`, kind: SIGNIN_RENEWAL_KINDS[provider],
@@ -253,7 +263,7 @@ function recordSignInRenewal(provider:RenewableProvider,account:string|null,why:
             + `${SITE[provider]} sign-in for that account has expired, that is the one thing only he can do: declare needs_you --summary "<one line: what to sign in to, as whom>" --only-he-can sign-in, `
             + `telling him to sign in to ${SITE[provider]} as ${account} in Chrome on his Mac, nothing else. `)
         + `Do not start another sign-in yourself.` });
-    if (recorded) log("warn", "signin_renewal_needed", { provider, account, why });
+    if (recorded) { skippedSaid.delete(`${provider}:${account}`); log("warn", "signin_renewal_needed", { provider, account, why }); }
     return recorded;
   } catch (error) {
     log("error", "signin_renewal_record_failed", { provider, account, error: error instanceof Error ? error.message : String(error) });
