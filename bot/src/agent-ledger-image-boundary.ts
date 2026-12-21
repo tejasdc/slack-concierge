@@ -3,6 +3,9 @@ import { existsSync, statSync } from 'node:fs';
 // This host-owned address remains known after the ledger mount and state links are hidden.
 export const LEDGER_IMAGE_PATH = '/var/lib/concierge-ledger.img';
 const INACCESSIBLE_DEVICE = '/run/systemd/inaccessible/chr';
+// KVM is optional on runner hosts. Keep the emulator device explicit and narrow:
+// --dev-bind permits device access, while the surrounding --dev stays minimal.
+export const OPTIONAL_KVM_DEVICE_BIND = ['--dev-bind-try', '/dev/kvm', '/dev/kvm'] as const;
 
 export function inaccessibleDevice(path: string): boolean {
   try { const stat = statSync(path); return stat.isCharacterDevice() && stat.rdev === 0; }
@@ -23,6 +26,7 @@ export function agentLedgerImageCommand(command: string[], paths = [LEDGER_IMAGE
   // map one id, and a root-only map made every chown to another owner fail (npm and
   // prebuild-install extracting packages), so the child maps every id instead.
   return ['/usr/bin/bwrap', '--die-with-parent', '--bind', '/', '/', '--dev', '/dev',
+    ...OPTIONAL_KVM_DEVICE_BIND,
     ...targets.flatMap(path => ['--ro-bind', INACCESSIBLE_DEVICE, path]), '--',
     PYTHON, '-I', '-c', FULL_ID_USER_NAMESPACE, ...command];
 }

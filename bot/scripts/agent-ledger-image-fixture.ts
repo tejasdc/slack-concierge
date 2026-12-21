@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { closeSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { agentLedgerImageCommand } from '../src/agent-ledger-image-boundary';
+import { agentLedgerImageCommand, OPTIONAL_KVM_DEVICE_BIND } from '../src/agent-ledger-image-boundary';
 
 function assertSourceCoverage(){
   const source=(name:string)=>readFileSync(join(import.meta.dir,'../src',name),'utf8');
@@ -12,6 +12,11 @@ function assertSourceCoverage(){
   assert(source('deployment-repair-agent.ts').includes('agentLedgerImageCommand(trustedCodexExecCommand(executable, args))'));
   assert(readFileSync(join(import.meta.dir,'agent-claude-launch.ts'),'utf8').includes('agentLedgerImageCommand([executable,...args])'));
   assert(readFileSync(join(import.meta.dir,'deployment-control-launcher.sh'),'utf8').includes('private-agent-command.js'));
+  assert.deepEqual(OPTIONAL_KVM_DEVICE_BIND, ['--dev-bind-try','/dev/kvm','/dev/kvm']);
+  assert(source('agent-ledger-image-boundary.ts').includes('...OPTIONAL_KVM_DEVICE_BIND'));
+  const privateDatabase = source('private-database-command.ts');
+  assert.equal(privateDatabase.split('...OPTIONAL_KVM_DEVICE_BIND').length - 1, 2,
+    'outer and nested private-code devices both retain optional KVM passthrough');
 }
 if(process.argv.includes('--source-guard')){assertSourceCoverage();console.log('PASS: all agent launch entrances retain the backing-image boundary');process.exit(0);}
 
@@ -47,6 +52,7 @@ print("denied-open; api-reached")`;
     assert.equal(code, 0, stderr); assert.match(stdout, /denied-open; api-reached/); assert(reached);
     // A nested mount-capable private check still inherits an unopenable image.
     const nested = agentLedgerImageCommand(['/usr/bin/bwrap', '--die-with-parent', '--bind', '/', '/', '--dev', '/dev',
+      ...OPTIONAL_KVM_DEVICE_BIND,
       '--unshare-user', '--uid', '0', '--gid', '0', '--cap-drop', 'ALL', '--cap-add', 'CAP_SYS_ADMIN',
       '--cap-add', 'CAP_DAC_OVERRIDE', '--', 'python3', '-c', probe, image, socket], [image]);
     const nestedChild = Bun.spawn(nested, { stdout: 'pipe', stderr: 'pipe' });
