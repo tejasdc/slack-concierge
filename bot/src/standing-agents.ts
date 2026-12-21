@@ -27,6 +27,7 @@ export const STANDING_AGENTS = [
   {role:'ai-provider-watch',project:'agents/ai-provider-watch',description:'Watch Anthropic and OpenAI changes and suggest what to adopt.',wake:'Its repeating schedule.'},
   {role:'agent-instructions-upkeep',project:'agents/agent-instructions-upkeep',description:'Document maintainer: make every change to agent instructions (global and project AGENTS.md, skills) and keep them a good index.',wake:'Instruction changes other sessions hand it, and its nightly review.'},
   {role:'workspace-organizer',project:'agents/workspace-organizer',description:'Choose placement for new persistent workspace projects and review the layout.',wake:'A project placement consultation or its recurring review.'},
+  {role:'engineering-process-steward',project:'agents/engineering-process-steward',description:'Review each day how agents built software, name the misses, and send process changes to the build’s owner: the most reliable code with the least tokens.',wake:'Its daily schedule, and process questions from build sessions.'},
 ] as const;
 
 export type StandingAgentRole = typeof STANDING_AGENTS[number]['role'];
