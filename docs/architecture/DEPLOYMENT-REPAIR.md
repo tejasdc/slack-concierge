@@ -64,6 +64,16 @@ parent observed the old file as soon as creation began and parsed it before the
 owner finished writing. The release check and its deadlines remain intact; see the
 [failure record](../incidents/2026-11-13-foreground-fixture-readiness-race.md).
 
+The foreground composition check observes the occupied reader through private IPC with
+its scratch gateway while the canonical owner is deliberately stalled. The gateway's
+capacity snapshot retains the exact child until its exit promise settles; the check
+requires that caller cancellation leaves that child occupied, then requires its
+retirement within the existing wait. On December 20 the gateway logged the reader's
+exit (137) within that wait, but the fixture's signal-zero PID predicate never
+reported it. The owner-dependent supervisor ping, independent-read latency,
+executor deadlines and replacement-reader checks still apply. See the
+[failure record](../incidents/2026-12-20-foreground-reader-retirement-observation.md).
+
 In incident `9fef91cf-19bd-4725-b968-f84826c8a928` (October 16), candidate
 `9a5a2307e56e16a7257d2dd8c1547bff7f03ea4f` reached `owner-loaded` at 13,143 ms and
 `queued-with-journal` at 13,988 ms, then hit the 15,000 ms child deadline before
