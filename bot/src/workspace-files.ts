@@ -24,7 +24,7 @@ export class WorkspaceFileError extends Error {
  * what the file is. Nothing here writes, lists a directory, or accepts a path a model
  * composed on a caller's behalf — a human surface passes the path it displayed.
  */
-export type WorkspaceFileKind = 'markdown' | 'page' | 'text';
+export type WorkspaceFileKind = 'markdown' | 'page' | 'text' | 'image';
 export type WorkspaceFile = {
   machine: string;
   path: string;
@@ -34,7 +34,11 @@ export type WorkspaceFile = {
   kind: WorkspaceFileKind;
   size: number;
   modifiedAt: string;
+  /** Text for every kind except `image`, whose bytes arrive as base64 (`encoding`). */
   content: string;
+  /** Pictures only: the media type to show the bytes as, and how `content` carries them. */
+  contentType?: string;
+  encoding?: 'base64';
 };
 
 /**
@@ -54,6 +58,20 @@ export const VIEWABLE_EXTENSIONS: Readonly<Record<string, WorkspaceFileKind>> = 
   '.bash': 'text', '.zsh': 'text', '.sql': 'text', '.graphql': 'text',
   '.diff': 'text', '.patch': 'text',
 };
+/**
+ * Pictures an agent made for him (a screenshot, a mockup) open in thnkr.ing's picture viewer.
+ * Tejas, 2026-12-20, after picture paths arrived as text he could not open: "Am I supposed to go
+ * over SSH to my server to find the siblings? … So I can just view them right here." Only raster
+ * kinds a browser draws as an <img>; `.svg` stays text because it can carry scripts.
+ */
+export const PICTURE_TYPES: Readonly<Record<string, string>> = {
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp',
+};
+/** The kind a file of this extension opens as, or undefined when it cannot be opened here. */
+export function viewableKind(extension: string): WorkspaceFileKind | undefined {
+  const lower = extension.toLowerCase();
+  return VIEWABLE_EXTENSIONS[lower] ?? (PICTURE_TYPES[lower] ? 'image' : undefined);
+}
 const MAX_BYTES = 8 * 1024 * 1024;
 
 const SENSITIVE_NAMES = /^(?:credentials?|secrets?|tokens?|service[-_.]?account|client[-_.]?secret|api[-_.]?key|private[-_.]?key|google-services|id_(?:rsa|dsa|ecdsa|ed25519))(?:[-_.]|$)/i;
@@ -163,7 +181,7 @@ function readAbsoluteWorkspaceFile(input: { machine: string; workspaceRoot: stri
   // A dotfile is configuration and credentials rather than something an agent asks him to
   // read: `.env` would otherwise arrive as ordinary text.
   const extension = name.toLowerCase().slice(name.toLowerCase().lastIndexOf('.'));
-  const kind = isSensitiveWorkspacePath(relative(root,path)) ? undefined : VIEWABLE_EXTENSIONS[extension];
+  const kind = isSensitiveWorkspacePath(relative(root,path)) ? undefined : viewableKind(extension);
   if (!kind) throw new WorkspaceFileError('That kind of file cannot be opened here.', 415, 'FILE_TYPE_UNSUPPORTED');
   let real: string;
   let stats: ReturnType<typeof statSync>;
@@ -184,7 +202,9 @@ function readAbsoluteWorkspaceFile(input: { machine: string; workspaceRoot: stri
     relativePath: relative(project?.cwd ?? root, path),
     size: stats.size,
     modifiedAt: new Date(stats.mtimeMs).toISOString(),
-    content: readFileSync(real, 'utf8'),
+    ...(kind === 'image'
+      ? { content: readFileSync(real).toString('base64'), contentType: PICTURE_TYPES[extension]!, encoding: 'base64' as const }
+      : { content: readFileSync(real, 'utf8') }),
   };
 }
 
@@ -210,7 +230,7 @@ export function unopenableLinks(text: string, workspaceRoot: string): Unopenable
   for (const match of text.replace(WEB_ADDRESS, ' ').matchAll(LINKED_PATH)) {
     const path = match[0].replace(/[.,;:!?]+$/, '');
     const extension = path.slice(path.lastIndexOf('.')).toLowerCase();
-    if (seen.has(path) || !VIEWABLE_EXTENSIONS[extension]) continue;
+    if (seen.has(path) || !viewableKind(extension)) continue;
     seen.add(path);
     try { readWorkspaceFile({ machine: 'local', workspaceRoot, path }); }
     catch (error) {
@@ -233,7 +253,7 @@ export async function unopenableLinksWithReader(text:string,read:(path:string,fr
   if(relativeFrom)found.push(...[...blanked.matchAll(RELATIVE_PATH)].map(match=>({path:match[0],relative:true})));
   for(const {path:raw,relative} of found) {
     const path=raw.replace(/[.,;:!?]+$/,'');
-    if(seen.has(path)||!VIEWABLE_EXTENSIONS[path.slice(path.lastIndexOf('.')).toLowerCase()])continue;
+    if(seen.has(path)||!viewableKind(path.slice(path.lastIndexOf('.'))))continue;
     seen.add(path);
     try{await read(path,relative&&relativeFrom?relativeFrom.replace(/\/+$/,'')+'/_':undefined);}catch(error){
       if(error instanceof WorkspaceFileError)refused.push({path,code:error.code,reason:error.message});
