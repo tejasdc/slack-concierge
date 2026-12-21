@@ -6,6 +6,9 @@ import {chmod,mkdir,mkdtemp,readFile,rename,rm,writeFile} from 'node:fs/promises
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {Database} from 'bun:sqlite';
+import type {ForegroundReadPool} from '../src/foreground-read-pool';
+
+type ReadCapacity=ReturnType<ForegroundReadPool['snapshot']>;
 
 const AUTH='foreground-isolation-5804d389';
 // A refused wait names the line that waited and its budget: run 38183583 (Dec 12, 2026) failed with
@@ -97,6 +100,11 @@ async function gatewayMode(root:string){
   const peerToken=process.env.CONCIERGE_FIXTURE_PEER_TOKEN!;
   const gateway=await startForegroundGateway({stateDir:root,ownerSocket:join(root,'request-owner.sock'),
     readWorkerEntry:join(root,'read-wrapper.ts'),peer:{hostname:'127.0.0.1',port:peerPort,token:peerToken}});
+  // Observe the gateway's own child lifecycle while the canonical ping is deliberately blocked.
+  // This is private fixture IPC; the product's supervisor ping still depends on the owner.
+  process.on('message',(message:any)=>{
+    if(message?.kind==='reader-capacity')process.send?.({kind:'reader-capacity',capacity:gateway.snapshot()});
+  });
   await writeFile(join(root,'gateway-ready'),String(process.pid),{mode:0o600});
   let stopping=false;
   const stop=()=>{if(stopping)return;stopping=true;void gateway.stop(true).finally(()=>process.exit(0));};
@@ -126,10 +134,10 @@ async function main(){
   process.env.CONCIERGE_TEST_MODE='1';
   process.env.CONCIERGE_TEST_AUTHORIZATION=AUTH;
   const children:Array<ReturnType<typeof Bun.spawn>>=[];
-  const spawn=(mode:string,extra:Record<string,string>={})=>{
+  const spawn=(mode:string,extra:Record<string,string>={},ipc:(message:any)=>void=()=>{})=>{
     const command=[process.execPath,import.meta.path,mode,root];
     const child=Bun.spawn(process.platform==='linux'?['setpriv','--pdeathsig','KILL',...command]:command,
-      {env:{...fixtureEnv,...extra},stdin:'ignore',stdout:'inherit',stderr:'inherit',ipc:()=>{}});
+      {env:{...fixtureEnv,...extra},stdin:'ignore',stdout:'inherit',stderr:'inherit',ipc});
     children.push(child);return child;
   };
   let queue:ReturnType<typeof Bun.serve>|null=null;
@@ -143,8 +151,15 @@ async function main(){
     const seeded=JSON.parse(await readFile(join(root,'owner-ready.json'),'utf8')) as any;
     const held=Bun.serve({hostname:'127.0.0.1',port:0,fetch:()=>new Response('reserved')});
     const peerPort=held.port;await held.stop(true);
+    const observed:{capacity:ReadCapacity|null}={capacity:null};
     const gateway=spawn('--gateway',{CONCIERGE_FIXTURE_PEER_PORT:String(peerPort),
-      CONCIERGE_FIXTURE_PEER_TOKEN:peerToken});
+      CONCIERGE_FIXTURE_PEER_TOKEN:peerToken},message=>{
+      if(message?.kind==='reader-capacity')observed.capacity=message.capacity;
+    });
+    const requestReadCapacity=()=>{
+      observed.capacity=null;
+      gateway.send({kind:'reader-capacity'});
+    };
     await wait(()=>existsSync(join(root,'gateway-ready'))&&gateway.exitCode===null,30_000);
     const socket=join(root,'requests.sock');
     const read=async(path:string)=>json(await socketFetch(socket,path));
@@ -260,8 +275,21 @@ async function main(){
       assert.ok(Math.max(...independent.map(item=>item.ms))<1400,JSON.stringify(readerBatch));
       assert.ok(performance.now()-readerBatchStarted<2000,'Other reader waited for the synchronous stall.');
       await Bun.sleep(100);
-      assert.doesNotThrow(()=>process.kill(readerPid,0),'Caller cancellation killed an occupied reader before its executor deadline.');
-      await wait(()=>{try{process.kill(readerPid,0);return false;}catch{return true;}},22_000);
+      requestReadCapacity();
+      await wait(()=>observed.capacity!==null,2000);
+      const occupiedReader=observed.capacity!.readers[0]!;
+      assert.equal(occupiedReader.pid,readerPid,'Caller cancellation retired the occupied reader before its executor deadline.');
+      assert.ok(occupiedReader.ready&&occupiedReader.active,'Caller cancellation released the occupied reader before its executor deadline.');
+      // The gateway clears this exact child only after its exit promise settles. A signal-zero
+      // PID probe can disagree with that observation (the Dec 20 candidate logged exit 137
+      // within this wait but the PID-only predicate never succeeded).
+      await wait(()=>{
+        const capacity=observed.capacity;
+        if(!capacity)return false;
+        if(capacity.readers[0]!.pid!==readerPid)return true;
+        requestReadCapacity();
+        return false;
+      },22_000);
       await ownerHold;
       const ownerStallMs=Math.round(performance.now()-ownerHoldStarted);
       assert.ok(ownerStallMs>=34_000,`Canonical synchronous stall lasted only ${ownerStallMs}ms`);
