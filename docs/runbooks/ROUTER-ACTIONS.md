@@ -629,6 +629,12 @@ armed watches and last run. It also shows unowned repeating schedules and this m
 timers, or an explicit unavailable state on a Mac or host without systemd. The same read is
 `GET /sessions/v1/presentation/agents` for Thinkering.
 
+The document maintainer (role `agent-instructions-upkeep`) makes every change to agent
+instructions: the global AGENTS.md, project AGENTS.md files and skills. A session that needs one
+hands it over with `sessions ask --role agent-instructions-upkeep --requested-effect work`, giving
+the rule, his words and where it came from; the maintainer places, writes and commits it. Its
+Codex session has full file access, so ordinary sessions keep their own folder limits.
+
 `sessions ask --role <role> --summary "<one line>" --action-id A -- <text>`
 uses that session. If the role is unbound, it starts one in the declared agent project and binds
 it at creation, with the role's description as its session name; `--session-name` overrides that
