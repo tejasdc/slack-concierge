@@ -31,11 +31,18 @@ both paid, were absent. His third report of accounts vanishing (Nov 24, Nov 26).
   by signed-out rows. Not a new regression: no commit since Nov 20 narrowed the list; the Dec 2
   special case never covered emptied interactive logins.
 
+- **Repeated notices (confirmed, found by the ChatGPT Pro second opinion).** Other turns bound to
+  tejas@chann.app kept succeeding, and any success on the episode's account closed the sign-in
+  episode while the held turn still waited. Each retry then failed into a new episode, which told
+  him again after five minutes: episodes 3, 5, 7 and 10 in 35 minutes.
+
 ## Fix
 
 The home check links a shared entry a home merely lacks on any read; only a differing entry the
 home holds disqualifies it. The runner's reading lists every account folder with a recorded
-address and no working sign-in as signed out.
+address and a readable, emptied login as signed out; an unreadable login is unknown, and a folder
+list that cannot be read fails the reading so the previous one is kept. A sign-in episode stays
+open while any work it holds still waits; only that work's own success closes it.
 
 ## Acceptance scenario
 

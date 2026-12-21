@@ -4,7 +4,8 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { runnerAccountHomes } from "./runner-provider-accounts";
 import { accountFolderRoot, claudeAccountFolders } from "./account-home-resolver";
-import { CLAUDE_TOKEN_USAGE_UNKNOWN, claudeHomeHasFileSignIn, claudeHomeRecordedAccount, usableClaudeToken,
+import { claudeHomeKeychainMayHoldLogin } from "./claude-keychain";
+import { CLAUDE_TOKEN_USAGE_UNKNOWN, claudeHomeHasFileSignIn, claudeHomeRecordedAccount, claudeTokenRecord, usableClaudeToken,
   type ClaudeTokenRecord } from "./claude-token-login";
 
 type UsageWindow = { name: string; usedPercent: number; durationMinutes?: number | null; resetsAt: string | null;
@@ -267,12 +268,25 @@ function ownLoginRefreshable(home: string): boolean {
  */
 export function signedOutAccounts(): string[] {
   let names: string[] = [];
-  try { names = readdirSync(accountFolderRoot("claude-code")).filter(name => !name.startsWith(".")); } catch { return []; }
+  // A folder list that cannot be read fails the whole reading, so the owner keeps the previous one
+  // instead of storing a reading that silently lost accounts. No folder at all means no accounts.
+  try { names = readdirSync(accountFolderRoot("claude-code")).filter(name => !name.startsWith(".")); }
+  catch (error) { if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return []; throw error; }
   return names.flatMap(name => {
     const home = join(accountFolderRoot("claude-code"), name);
-    const label = claudeHomeHasFileSignIn(home) ? null : claudeHomeRecordedAccount(home);
+    const label = loginConfirmedEmpty(home) ? claudeHomeRecordedAccount(home) : null;
     return label && !claudeAccountFolders(label).some(other => claudeHomeHasFileSignIn(other)) ? [label] : [];
   });
+}
+/** Signed out only on positive evidence: a readable login file with no renewal key, no usable
+ * long-lived sign-in, and no Keychain that may hold the login. An unreadable or mid-replace file is
+ * unknown, never a sign-out that would send the browser to renew a working account. */
+function loginConfirmedEmpty(home: string): boolean {
+  if (claudeHomeHasFileSignIn(home) || claudeHomeKeychainMayHoldLogin(home)) return false;
+  try {
+    const login = JSON.parse(readFileSync(join(home, ".credentials.json"), "utf8"))?.claudeAiOauth;
+    return !(typeof login?.refreshToken === "string" && login.refreshToken);
+  } catch { return !!claudeTokenRecord(home); }
 }
 async function readClaude(): Promise<ProviderUsage> {
   const observedAt = new Date().toISOString();

@@ -30,13 +30,16 @@ if (process.env.CLAUDE_ACCOUNT_LISTING_CHILD !== "1") {
   };
   folder("emptied", "emptied@example.com", "");
   folder("unnamed", null, "");
+  // A login file mid-replace (unreadable) is unknown, never reported as signed out.
+  const torn = folder("torn", "torn@example.com", "");
+  writeFileSync(join(torn, ".credentials.json"), "{\"claudeAi");
   const working = folder("working", "working@example.com", "live-refresh");
   mkdirSync(join(home, ".claude"), { recursive: true });
   writeFileSync(join(home, ".claude", "settings.json"), "{}");
 
   const { signedOutAccounts } = await import("../src/runner-provider-account-readings");
   assert.deepEqual(signedOutAccounts(), ["emptied@example.com"],
-    "an emptied login with a recorded address is listed as signed out; a working or unnamed folder is not");
+    "an emptied login with a recorded address is listed as signed out; a working, unnamed or unreadable one is not");
 
   const { sharedClaudeHome } = await import("../src/provider-account-dispatch");
   const { forgetAccountFiles } = await import("../src/account-files-memo");
