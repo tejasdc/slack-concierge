@@ -3214,7 +3214,7 @@ export class SessionCommunicationCoordinator {
             inboxInputId:thread.forwarded?.inboxInputId??requestPayload.routedFrom?.messageId??thread.root,respondingSessionId:`concierge:${request.target_session_id}`,
             respondingTitle:responder?sessionMetadata(responder).title??null:null,text:String(declared.replyBody??declared.text??''),todoId:typeof declared.todoId==='string'?declared.todoId:null,
             attachments:Array.isArray(declared.attachments)?declared.attachments as string[]:[],
-            stalled:event.kind==='overdue'||!!declared.stalled||(!declared.source&&declared.outcome!=='answered'),final:event.kind==='final',
+            stalled:declared.resumed!==true&&(event.kind==='overdue'||!!declared.stalled||(!declared.source&&declared.outcome!=='answered')),final:event.kind==='final',
             answersQuestion:declared.answersQuestion===true,workDisposition:declared.workDisposition??null,closingLine:declared.closingLine??null,
             answerGroup:declared.answerGroup??null,summary:typeof declared.summary==='string'?declared.summary:null,
             answerSource:declared.source?.input_id&&declared.source?.run_id
@@ -4574,7 +4574,7 @@ export class SessionCommunicationCoordinator {
             // report one stall between them instead of one stall each.
             const reported = binding?.turn_id && this.sharedTurnRequests(binding.turn_id)
                 .some(sibling => sibling.request_id !== request.request_id && sibling.source_session_id === request.source_session_id
-                    && !!db.query("SELECT 1 FROM session_communication_events WHERE request_id=? AND kind='overdue' LIMIT 1").get(sibling.request_id));
+                    && !!db.query("SELECT 1 FROM session_communication_events WHERE request_id=? AND kind='overdue' AND coalesce(json_extract(payload_json,'$.resumed'),0)<>1 LIMIT 1").get(sibling.request_id));
             db.transaction(() => {
                 if (this.row(request.request_id).outcome || this.row(request.request_id).overdue_at_ms !== null)
                     return;
