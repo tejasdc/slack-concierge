@@ -14,6 +14,7 @@ import {authorSessionOf} from './session-presence';
 import {threadRequestDisplay} from './thread-request-display';
 import {routedTurnResultSql} from './inbox-routing-result';
 import {answeredByPostResultSql,postedResultMarkerId} from './inbox-posted-result';
+import {privateServiceDialogueSql,serviceNoticeSql} from './inbox-service-notice';
 import {unrequestedProgressPostSql} from './inbox-progress-post';
 import type {InboxProducerKind} from './inbox-producer-sources';
 import {answerClosingLine} from './answer-closing-line';
@@ -118,6 +119,7 @@ const inboxRowsWhere=(closures:boolean,activity=false)=>` WHERE ((${savedContext
     AND NOT (event.kind IN ('accepted','result') AND COALESCE(input.origin='agent' AND input.request_id IS NOT NULL,0))
     -- Routing belongs to his source message's handoff. The router's closing narration is
     -- retained in its turn, never projected as a second conversation reply.
+    AND NOT (${privateServiceDialogueSql})
     AND NOT (${routedTurnResultSql})
     AND NOT (${answeredByPostResultSql})
     AND NOT (${unrequestedProgressPostSql})
@@ -247,18 +249,20 @@ export function inboxThreadLink(sessionId:number,inputId:string):InboxThreadLink
  * every event of the session for each message (16 ms each; the first Threads read after a
  * restart took a minute resolving 2,000 messages, 2026-09-22). Each half uses its own index.
  */
-export function inboxRowByMessageId(sessionId:number|null,messageId:string):any|null {
+export function inboxRowByMessageId(sessionId:number|null,messageId:string,includePrivateAnchor=false):any|null {
   const scope=sessionId===null?'':` AND event.session_id IN (${INBOX_LINEAGE_SQL})`;
   const bind=sessionId===null?[messageId]:[sessionId,messageId];
   return db.query(`${inboxRows}${scope} AND event.kind IN ('result','post','request','topic_route') AND event.event_id=? ORDER BY event.sequence LIMIT 1`).get(...bind)
     ??db.query(`${inboxRows}${scope} AND (${savedContextMessageSql}) AND event.event_id=? ORDER BY event.sequence LIMIT 1`).get(...bind)
     ??db.query(`${inboxRows}${scope} AND event.kind NOT IN ('result','post','request','topic_route') AND event.input_id=? ORDER BY event.sequence LIMIT 1`).get(...bind)
     // A hidden closing result remains a valid historical reply target and thread anchor.
-    ??db.query(`${inboxRowsFrom} WHERE event.kind='result'${scope} AND event.event_id=? ORDER BY event.sequence LIMIT 1`).get(...bind)
+    ??db.query(`${inboxRowsFrom} WHERE event.kind='result'${scope} AND event.event_id=? AND (${includePrivateAnchor?'TRUE':`NOT (${privateServiceDialogueSql})`}) ORDER BY event.sequence LIMIT 1`).get(...bind)
+    ??(includePrivateAnchor?db.query(`${inboxRowsFrom} WHERE event.kind='accepted'${scope}
+      AND event.input_id=? AND (${privateServiceDialogueSql}) ORDER BY event.sequence LIMIT 1`).get(...bind):null)
     ??null;
 }
 export function inboxThreadRoot(sessionId:number,messageId:string,seen=new Set<string>()):string|null {
-  const row=inboxRowByMessageId(sessionId,messageId) as {session_id:number;input_id:string|null;event_id:string;kind:string;payload_json:string}|null;
+  const row=inboxRowByMessageId(sessionId,messageId,true) as {session_id:number;input_id:string|null;event_id:string;kind:string;payload_json:string}|null;
   if(!row)return filedInboxRoot(db,sessionId,messageId);
   if(row?.kind==='request'){
     const requestId=JSON.parse(row.payload_json).requestId;
@@ -368,39 +372,11 @@ export const turnMixesThreads=(sessionId:number,turnId:number,ownInputId:string|
  * two hours: "either none of the protocols that we have built is working, or you've been
  * bushing me."
  */
-const NO_REPLY_SERVICE_PREFIXES = [
-  'thread-upkeep:', 'unfiled-wake:', 'request-reminder:', 'question-reminder:',
-  'question-todo-done:', 'direct-todo-done:', 'question-returned:', 'handoff-notice:',
-  'background-job:', 'update-wait:', 'area-theme:',
-] as const;
-
-/** Retained notices predate the explicit mark; prove their contract from owner identity,
- * never from their words. Follow only the exact original of an owner-made handoff copy. */
-function serviceNoticeNeedsNoThreadReply(opening:AcceptedSessionInput):boolean {
-  const seen=new Set<string>();
-  let input:AcceptedSessionInput|null=opening;
-  while(input?.origin==='service'&&!seen.has(input.id)){
-    seen.add(input.id);
-    const payload=JSON.parse(input.payload_json);
-    if(payload.alreadyPostedInThread===true||payload.threadReplyNotRequired===true
-      ||NO_REPLY_SERVICE_PREFIXES.some(prefix=>input!.id.startsWith(prefix)))return true;
-    if(input.id.startsWith('return:')){
-      const eventId=input.id.slice('return:'.length);
-      for(const table of ['session_communication_events','session_peer_events']){
-        const event=db.query(`SELECT kind FROM ${table} WHERE event_id=? AND request_id=?`).get(eventId,input.request_id) as {kind:string}|null;
-        if(event?.kind==='overdue')return true;
-      }
-    }
-    input=input.scope.startsWith('handoff:')&&input.id.startsWith('handoff-input:')
-      ?getAcceptedSessionInput(input.action_id):null;
-  }
-  return false;
-}
 export function threadOwedByTurn(session:SessionRow,openingInputId:string|null):string|null {
   if(!openingInputId||!sessionMetadata(session).inbox)return null;
   const opening=getAcceptedSessionInput(openingInputId);
   if(!opening||opening.origin==='human')return null;
-  if(serviceNoticeNeedsNoThreadReply(opening))return null;
+  if(opening.origin==='service'&&db.query(`SELECT 1 FROM session_inputs input WHERE input.id=? AND (${serviceNoticeSql})`).get(opening.id))return null;
   return inboxThreadRoot(session.id,openingInputId);
 }
 export function turnPostedInto(sessionId:number,turnId:number,root:string):boolean {

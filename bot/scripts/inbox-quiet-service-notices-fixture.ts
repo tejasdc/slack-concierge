@@ -12,9 +12,9 @@ process.env.CONCIERGE_TEST_MODE='1';
 process.env.CONCIERGE_TEST_AUTHORIZATION=INBOX_QUIET_SERVICE_TEST_AUTHORIZATION;
 const [{db,claimNextQueuedTurn,finishTurn,getSessionById,markTurnProviderAdmissionIntended,acknowledgeTurnProviderInput},
   {SessionOwner},{SessionCommunicationCoordinator},{nativeRunId,updateSessionMetadata,retainSessionInput,enqueueSessionInput},
-  {topicsCommand},{threadOwedByTurn,relayUnpostedAnswer,inboxThreadRoot},{undeliveredReturnRows}]=await Promise.all([
+  {topicsCommand},{threadOwedByTurn,relayUnpostedAnswer,inboxThreadRoot,inboxHistory,inboxMessageById},{undeliveredReturnRows},{recordSessionEvent},{inboxRootResolver,sourceMessagePage}]=await Promise.all([
   import('../src/state'),import('../src/session-owner'),import('../src/session-communication'),
-  import('../src/session-inputs'),import('../src/session-topics'),import('../src/session-inbox'),import('../src/session-return-audit')]);
+  import('../src/session-inputs'),import('../src/session-topics'),import('../src/session-inbox'),import('../src/session-return-audit'),import('../src/session-inputs'),import('../src/presentation-message-source')]);
 const owner=new SessionOwner({available:()=>true,wake:()=>{},stop:async()=>false,steer:()=>false},scratch);
 const communication=new SessionCommunicationCoordinator({owner,isOwnerAlive:()=>true,onError:error=>{throw error;}});
 owner.communication=communication;
@@ -83,7 +83,22 @@ try{
       assert.throws(()=>communication.outcome({source:current.source,action_id:'must-post',outcome:'done'}),/Post the answer first/);
       assert.equal(relayUnpostedAnswer({sessionId,turnId:current.claim.turn_id,inputId:item.id,text:'Substantive answer.'}),owed);
     }
-    finishTurn(current.claim.turn_id,'done','Finished.');
+    const turnId=current.claim.turn_id;
+    const resultId=`result:${turnId}`;
+    recordSessionEvent({eventId:resultId,sessionId,turnId,inputId:item.id,kind:"result",payload:{text:"Finished."}});
+    if(item.quiet){
+      // A deliberately addressed post is still visible even when the opening input is private.
+      recordSessionEvent({eventId:`post:explicit:${turnId}`,sessionId,turnId,inputId:root,kind:"post",
+        payload:{text:"A deliberate answer.",threadRoot:root,replyToMessage:{kind:"message",messageId:item.id}}});
+      const history=inboxHistory(session,null,200)!.messages;
+      assert.ok(!history.some(message=>message.id===item.id||message.id===resultId),item.id);
+      assert.equal(inboxMessageById(sessionId,resultId),null);
+      assert.ok(history.some(message=>message.id===`post:explicit:${turnId}`),item.id);
+      const prepared=sourceMessagePage(db,0,Number.MAX_SAFE_INTEGER,1000,inboxRootResolver(db)).messages;
+      assert.ok(!prepared.some(message=>message.messageId===item.id||message.messageId===resultId),item.id);
+      assert.ok(prepared.some(message=>message.messageId===`post:explicit:${turnId}`&&message.root===root),item.id);
+    }
+    finishTurn(turnId,"done","Finished.");
   }
   assert.throws(()=>owner.admit({sessionId,inputId:'untrusted-waiver',origin:'agent',sourceInputId:root,
     sourceRunId:first.source.run_id,requestId:'untrusted',text:'Question',threadReplyNotRequired:true}),/Only a service input/);

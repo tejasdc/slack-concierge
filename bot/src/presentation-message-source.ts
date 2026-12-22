@@ -4,6 +4,7 @@ import {firstInboxAcceptanceSql,savedContextMessageSql} from './inbox-message-id
 import {retainedReplyTarget} from './inbox-reply-lineage';
 import {routedTurnResultSql} from './inbox-routing-result';
 import {answeredByPostResultSql} from './inbox-posted-result';
+import {privateServiceDialogueSql} from './inbox-service-notice';
 import {unrequestedProgressPostSql} from './inbox-progress-post';
 import {INBOX_LINEAGE_SQL,filedInboxRoot} from './inbox-lineage-sql';
 import {readInboxThreadLink} from './inbox-thread-link-read';
@@ -31,7 +32,7 @@ export const inboxMessageSourceSql=`SELECT event.sequence,event.session_id,event
   JOIN sessions owner ON owner.id=event.session_id
   LEFT JOIN session_inputs input ON input.id=event.input_id
   LEFT JOIN turns turn ON turn.id=event.turn_id
-  WHERE ${firstInboxAcceptanceSql}`;
+  WHERE ${firstInboxAcceptanceSql} AND NOT (${privateServiceDialogueSql})`;
 
 type SourceRow={sequence:number;session_id:number;event_id:string;input_id:string|null;kind:string;created_at:string;
   input_origin:string|null;saved_context:number;

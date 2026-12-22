@@ -1209,6 +1209,13 @@ the milestone, running state and count; a retained inspection input proves admis
 that the router has processed it. See the
 [repeated waiting failure](../incidents/2026-11-15-filed-inputs-still-waiting-in-inbox.md).
 
+Owner-marked upkeep notices and their closing text stay in retained agent history.
+Both Inbox dialogue and the prepared thread projection omit them, even when the
+notice points to a thread request. A deliberate thread post still appears there.
+The fallback for genuine answers from agent-opened turns still delivers an answer
+if the agent omitted its post. See the
+[phone OS thread incident](../incidents/2026-12-21-upkeep-dialogue-in-work-threads.md).
+
 `/session-communication/owed` returns `unfiled` beside its existing reply obligations.
 For Inbox runs, its retained filing projection runs in the existing private read
 executor pool, including the current router's check of former routers. The

@@ -4,6 +4,7 @@ import {Database} from 'bun:sqlite';
 import {createHash,randomUUID} from 'node:crypto';
 import {readFileSync,realpathSync} from 'node:fs';
 import {join} from 'node:path';
+import {INBOX_DIALOGUE_VISIBILITY_VERSION,privateServiceDialogueSql} from './inbox-service-notice';
 import {canceledRequestNotice,inboxRootResolver,sourceMessagePage} from './presentation-message-source';
 import {PreparedSearchIndex} from './prepared-search';
 import {installThreadText,writeThreadText,threadMessageText,backfillThreadText} from './prepared-thread-text';
@@ -740,7 +741,7 @@ async function rebuild() {
     await rebuildAreaPages(generation);
     prepared.transaction(()=>{
       keepLease();
-      prepared.query('UPDATE presentation_message_meta SET generation=?,event_watermark=?,source_head=?,ready=1,request_roots_version=8,answer_closures_version=2,marked_reply_roots_version=1,agent_request_visibility_version=1,routing_result_visibility_version=2,duplicate_visibility_version=1,inbox_lineage_roots_version=2 WHERE singleton=1')
+      prepared.query(`UPDATE presentation_message_meta SET generation=?,event_watermark=?,source_head=?,ready=1,request_roots_version=8,answer_closures_version=2,marked_reply_roots_version=1,agent_request_visibility_version=1,routing_result_visibility_version=${INBOX_DIALOGUE_VISIBILITY_VERSION},duplicate_visibility_version=1,inbox_lineage_roots_version=2 WHERE singleton=1`)
         .run(generation,after,startHead);
       cards.activate(generation,startHead);
       receipts.activate(receiptGeneration,startHead,receiptProjectionRevision);
@@ -789,34 +790,32 @@ async function upgradeAgentRequestVisibility(generation:number){
   prepared.transaction(()=>{keepLease();prepared.query('UPDATE presentation_message_meta SET agent_request_visibility_version=1 WHERE singleton=1').run();})();
 }
 
-/** Remove already prepared closing narration after a handoff or a post in the same thread. Exact turn history stays. */
+/** Remove previously projected router narration and upkeep dialogue. Exact turn history stays. */
 async function upgradeRoutingResultVisibility(generation:number){
-  const changedRoots=new Set<string>();
   let after=0;
   while(true){
     const rows=prepared.query(`SELECT event_sequence AS sequence,root_input_id AS root
       FROM presentation_messages WHERE generation=? AND event_sequence>?
-        AND message_id GLOB 'result:*' ORDER BY event_sequence LIMIT 100`)
+        AND (message_id GLOB 'result:*' OR message_id=input_id) ORDER BY event_sequence LIMIT 100`)
       .all(generation,after) as {sequence:number;root:string}[];
     if(!rows.length)break;
     const hidden=rows.filter(row=>!!source.query(`SELECT 1 FROM session_owner_events event
       LEFT JOIN session_inputs input ON input.id=event.input_id
-      WHERE event.sequence=? AND (${routedTurnResultSql} OR ${answeredByPostResultSql})`).get(row.sequence));
+      WHERE event.sequence=? AND (${routedTurnResultSql} OR ${answeredByPostResultSql} OR ${privateServiceDialogueSql})`).get(row.sequence));
     prepared.transaction(()=>{
       keepLease();
       for(const row of hidden){
         prepared.query('DELETE FROM presentation_messages WHERE generation=? AND event_sequence=?').run(generation,row.sequence);
         prepared.query('DELETE FROM presentation_message_display WHERE generation=? AND event_sequence=?').run(generation,row.sequence);
         prepared.query('DELETE FROM presentation_message_detail_chunks WHERE generation=? AND event_sequence=?').run(generation,row.sequence);
-        changedRoots.add(row.root);
       }
+      topics.apply(generation,[],new Set(hidden.map(row=>row.root)));
     })();
     after=rows.at(-1)!.sequence;
     await yieldProgress();
   }
-  prepared.transaction(()=>{keepLease();topics.apply(generation,[],changedRoots);})();
   while(prepared.transaction(()=>{keepLease();return topics.drain(generation,20);})().hasMore)await yieldProgress();
-  prepared.transaction(()=>{keepLease();prepared.query('UPDATE presentation_message_meta SET routing_result_visibility_version=2 WHERE singleton=1').run();})();
+  prepared.transaction(()=>{keepLease();prepared.query(`UPDATE presentation_message_meta SET routing_result_visibility_version=${INBOX_DIALOGUE_VISIBILITY_VERSION} WHERE singleton=1`).run();})();
 }
 
 /** Changes to lineage request a new generation. New messages append without rereading history. */
@@ -826,7 +825,7 @@ async function catchUp() {
   await advanceReceiptRebuild(current.source_head);
   const receiptGeneration=receipts.activeGeneration();
   if(!current.agent_request_visibility_version){await upgradeAgentRequestVisibility(current.generation);return;}
-  if(current.routing_result_visibility_version<2){await upgradeRoutingResultVisibility(current.generation);return;}
+  if(current.routing_result_visibility_version<INBOX_DIALOGUE_VISIBILITY_VERSION){await upgradeRoutingResultVisibility(current.generation);return;}
   upgradeMarkedReplyRoots(current.generation);
   if(!areas.isReady(current.generation))await refreshAreaProjection(current.generation);
   await upgradeRequestRoots(current.generation);
