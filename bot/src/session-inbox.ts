@@ -14,7 +14,7 @@ import {authorSessionOf} from './session-presence';
 import {threadRequestDisplay} from './thread-request-display';
 import {routedTurnResultSql} from './inbox-routing-result';
 import {answeredByPostResultSql,postedResultMarkerId} from './inbox-posted-result';
-import {privateServiceDialogueSql,serviceNoticeSql} from './inbox-service-notice';
+import {inboxDialogueInputJoins,inboxResultInput,privateServiceDialogueSql,serviceNoticeSql} from './inbox-service-notice';
 import {unrequestedProgressPostSql} from './inbox-progress-post';
 import type {InboxProducerKind} from './inbox-producer-sources';
 import {answerClosingLine} from './answer-closing-line';
@@ -96,10 +96,10 @@ function inboxHistoryBoundary(cursor:string|null) {
 }
 // The Inbox's dialogue is its own ledger rows, so the page and the delta share one query
 // shape and one mapping; they cannot disagree about what an Inbox message looks like.
-const inboxRowsFrom=`SELECT event.*,input.payload_json AS input_json,input.origin,turn.agent_text
+const inboxRowsFrom=`SELECT event.*,input.id AS dialogue_input_id,input.payload_json AS input_json,input.origin,turn.agent_text
     FROM session_owner_events event
     JOIN sessions owner ON owner.id=event.session_id AND json_extract(owner.native_metadata_json,'$.inbox')=1
-    LEFT JOIN session_inputs input ON input.id=event.input_id
+    ${inboxDialogueInputJoins}
     LEFT JOIN turns turn ON turn.id=event.turn_id`;
 const inboxRowsWhere=(closures:boolean,activity=false)=>` WHERE ((${savedContextMessageSql}) OR ${activity?"(event.kind='message' AND json_extract(event.payload_json,'$.message.role')='tool') OR ":''}event.kind='result' OR event.kind='inbox_capture' OR (event.kind='request' AND NOT EXISTS (
           SELECT 1 FROM session_communication_requests request WHERE request.request_id=json_extract(event.payload_json,'$.requestId')
@@ -173,6 +173,7 @@ export function inboxMessage(row:any) {
   }
   // A post is the agent answering a thread on purpose; a result is its whole turn's text.
   const result=row.kind==='result',post=row.kind==='post',request=row.kind==='request',agent=result||post||request;
+  if(result&&row.dialogue_input_id)row={...row,input_id:row.dialogue_input_id};
   const eventPayload=JSON.parse(row.payload_json);
   const displayedRoot=post||request?inboxThreadRoot(row.session_id,row.event_id)??row.input_id:row.input_id;
   const outsideAgent=payload.capture?.source?.kind==='outside-agent'?payload.capture.source.metadata?.outsideAgent:undefined;
@@ -262,7 +263,8 @@ export function inboxRowByMessageId(sessionId:number|null,messageId:string,inclu
     ??null;
 }
 export function inboxThreadRoot(sessionId:number,messageId:string,seen=new Set<string>()):string|null {
-  const row=inboxRowByMessageId(sessionId,messageId,true) as {session_id:number;input_id:string|null;event_id:string;kind:string;payload_json:string}|null;
+  let row=inboxRowByMessageId(sessionId,messageId,true) as {session_id:number;input_id:string|null;dialogue_input_id?:string|null;event_id:string;kind:string;payload_json:string}|null;
+  if(row?.kind==='result'&&row.dialogue_input_id)row={...row,input_id:row.dialogue_input_id};
   if(!row)return filedInboxRoot(db,sessionId,messageId);
   if(row?.kind==='request'){
     const requestId=JSON.parse(row.payload_json).requestId;
@@ -388,7 +390,7 @@ export function turnPostedInto(sessionId:number,turnId:number,root:string):boole
 export function markResultAnsweredByPost(result:{sessionId:number;turnId:number;inputId:string}):boolean {
   const session=db.query('SELECT * FROM sessions WHERE id=?').get(result.sessionId) as SessionRow|null;
   if(!session||!sessionMetadata(session).inbox)return false;
-  const root=inboxThreadRoot(result.sessionId,result.inputId);
+  const root=inboxThreadRoot(result.sessionId,inboxResultInput(db,result.turnId,result.inputId));
   if(!root||!turnPostedInto(result.sessionId,result.turnId,root))return false;
   const eventId=postedResultMarkerId(result.turnId);
   if(!db.query('SELECT 1 FROM session_owner_events WHERE event_id=?').get(eventId))
@@ -443,7 +445,7 @@ export function relayUnpostedAnswer(result:{sessionId:number;turnId:number;input
       JOIN session_inputs input ON input.id=event.input_id
       WHERE event.session_id=? AND event.turn_id=? AND (${routedTurnResultSql}) LIMIT 1`)
     .get(result.sessionId,result.turnId))return null;
-  const root=threadOwedByTurn(session,result.inputId);
+  const root=threadOwedByTurn(session,inboxResultInput(db,result.turnId,result.inputId));
   if(!root||!result.text.trim()||turnPostedInto(result.sessionId,result.turnId,root))return null;
   const eventId=`post:relay:${result.turnId}`;
   if(db.query('SELECT 1 FROM session_owner_events WHERE event_id=?').get(eventId))return root;
@@ -608,8 +610,8 @@ export function postForwardedThreadAnswer(answer:{inboxSessionId:number;eventId:
   return carriedBy;
 }
 /** One Inbox message by the id its history page gives it, or null when the Inbox has no such message. */
-export function inboxMessageById(sessionId:number,messageId:string) {
-  const row=inboxRowByMessageId(sessionId,messageId);
+export function inboxMessageById(sessionId:number,messageId:string,includePrivateAnchor=false) {
+  const row=inboxRowByMessageId(sessionId,messageId,includePrivateAnchor);
   return row?inboxMessage(row):null;
 }
 /**

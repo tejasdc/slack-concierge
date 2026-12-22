@@ -1,3 +1,4 @@
+import {INBOX_DIALOGUE_VISIBILITY_VERSION} from './inbox-service-notice';
 import {isWritingSession} from './session-roles';
 import {isWebChat,WEB_CHAT_SQL,geminiChatId,GEMINI_WEB_MODEL,GEMINI_WEB_ACCOUNT_SCOPE} from './web-chat';
 import {isLiveCommandTurn} from './claude-terminal-process';
@@ -346,7 +347,7 @@ const savedExcerpt=(content:string)=>{const text=content.replace(/\s+/g,' ').tri
 const SAVED_MESSAGE_SEARCH_PAGES=25;
 /** Opaque to clients. `s` is the ledger head read before the page; `a`, `h` and `n` are the
  * newest message, a fingerprint of the ids and their count for the window the client holds. */
-type HistoryPosition={v:1;k:HistoryPath;s:number;g:number;a:string|null;h:string|null;n:number;t?:'activity'};
+type HistoryPosition={v:1;k:HistoryPath;s:number;g:number;a:string|null;h:string|null;n:number;t?:'activity';visibility?:number};
 const ledgerHead=()=>(db.query('SELECT COALESCE(MAX(sequence),0) AS sequence FROM session_owner_events').get() as {sequence:number}).sequence;
 const newestInputRow=(sessionId:number)=>(db.query('SELECT COALESCE(MAX(rowid),0) AS rowid FROM session_inputs WHERE session_id=?').get(sessionId) as {rowid:number}).rowid;
 /** Opaque to clients: the session, the newest input then, and the inputs still able to change. */
@@ -464,7 +465,7 @@ function decodePosition(value:string):HistoryPosition|null {
   } catch {return null;}
 }
 function pagePosition(path:HistoryPath,head:number,generation:number,messages:readonly {id:string}[],activity=false):HistoryPosition {
-  if(path!=='provider')return {v:1,k:path,s:head,g:generation,a:null,h:null,n:0,...(path==='inbox'&&activity?{t:'activity' as const}:{})};
+  if(path!=='provider')return {v:1,k:path,s:head,g:generation,a:null,h:null,n:0,...(path==='inbox'?{visibility:INBOX_DIALOGUE_VISIBILITY_VERSION,...(activity?{t:'activity' as const}:{})}:{})};
   const window=messages.slice(-HISTORY_WINDOW).map(message=>message.id);
   return {v:1,k:path,s:head,g:generation,a:window.at(-1)??null,h:windowHash(window),n:window.length};
 }
@@ -3550,7 +3551,7 @@ export class SessionOwner {
     const nestedRoot=hasMessageThread?input.messageThreadRootId as string:null;
     let nestedAuthor:{sessionId:string;requestId:string|null}|null=null;
     if(nestedRoot){
-      const retainedRoot=inboxMessageById(session.id,nestedRoot) as any;
+      const retainedRoot=inboxMessageById(session.id,nestedRoot,true) as any;
       const rootMessage=retainedRoot?inboxAttribution(db)(retainedRoot):null;
       const rootSession=rootMessage?.author?.session?.id;
       if(rootMessage?.role!=='assistant'||rootMessage?.author?.kind!=='agent'||typeof rootSession!=='string')
@@ -4427,7 +4428,7 @@ ${input.text}`;
     const reset={reset:true as const};
     const position=decodePosition(after),session=this.session(id);
     if(!position||position.k==='none'||position.n>HISTORY_WINDOW||position.g!==(session.binding_generation??1)
-      ||position.k==='inbox'&&(position.t==='activity')!==activity)return reset;
+      ||position.k==='inbox'&&(position.visibility!==INBOX_DIALOGUE_VISIBILITY_VERSION||(position.t==='activity')!==activity))return reset;
     const head=ledgerHead();
     if(position.s>head||position.k==='inbox'&&(position.n!==0||position.a!==null)||
       position.k==='provider'&&!(position.a===null&&position.n===0||position.a!==null&&position.n>0&&position.h!==null))return reset;

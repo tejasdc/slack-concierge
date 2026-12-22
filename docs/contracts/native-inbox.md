@@ -1212,6 +1212,9 @@ that the router has processed it. See the
 Owner-marked upkeep notices and their closing text stay in retained agent history.
 Both Inbox dialogue and the prepared thread projection omit them, even when the
 notice points to a thread request. A deliberate thread post still appears there.
+If a message arrives during upkeep and the provider acknowledges it before
+finishing, the closing answer follows the message it answered. The same visibility
+rule applies to thread search and to material shown with an attention declaration.
 The fallback for genuine answers from agent-opened turns still delivers an answer
 if the agent omitted its post. See the
 [phone OS thread incident](../incidents/2026-12-21-upkeep-dialogue-in-work-threads.md).

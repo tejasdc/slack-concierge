@@ -1,3 +1,4 @@
+import {inboxVisibilityReady} from './inbox-service-notice';
 import {Database} from 'bun:sqlite';
 import {existsSync,realpathSync} from 'node:fs';
 import {join} from 'node:path';
@@ -23,7 +24,7 @@ export function preparedTopicEventDisplays(sequences:readonly number[]){
  const reader=prepared();return reader?readPreparedTopicEvents(reader,sequences):sequences.map(()=>null);
 }
 export function preparedTopics(options:Omit<Parameters<typeof readPreparedTopics>[1],'canonicalHead'>,requiredHead=presentationHead(db)){
- const reader=prepared();return reader?readPreparedTopics(reader,{...options,canonicalHead:requiredHead}):
+ const reader=prepared();return reader&&(!options.query?.trim()||inboxVisibilityReady(reader))?readPreparedTopics(reader,{...options,canonicalHead:requiredHead}):
   unpreparedTopics();
 }
 /** Live events make the device re-read its list while the presentation worker is still applying

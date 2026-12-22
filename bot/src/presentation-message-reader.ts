@@ -1,7 +1,7 @@
 import {Database} from 'bun:sqlite';
 import {existsSync,realpathSync} from 'node:fs';
 import {join} from 'node:path';
-import {INBOX_DIALOGUE_VISIBILITY_VERSION} from './inbox-service-notice';
+import {inboxVisibilityReady} from './inbox-service-notice';
 
 let connection:Database|null=null;
 function preparedDb():Database|null {
@@ -10,9 +10,7 @@ function preparedDb():Database|null {
   const path=join(realpathSync(directory),'presentation.db');
   if(!existsSync(path))return null;
   if(!connection){connection=new Database(path,{readonly:true});connection.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=1000');}
-  const state=connection.query("SELECT * FROM presentation_message_meta WHERE singleton=1")
-    .get() as {routing_result_visibility_version?:number}|null;
-  return (state?.routing_result_visibility_version??0)>=INBOX_DIALOGUE_VISIBILITY_VERSION?connection:null;
+  return inboxVisibilityReady(connection)?connection:null;
 }
 
 export type PreparedMessageKey={sequence:number;messageId:string};
