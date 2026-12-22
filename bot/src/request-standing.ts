@@ -5,6 +5,7 @@ import {snoozeReason} from './snooze';
 import {signInHoldView} from './signin-hold-view';
 import {workingThrough,type CurrentWorker} from './topic-current-workers';
 import {latestWorkerProgress} from './worker-progress';
+import {noticeTime} from './notice-time';
 
 /**
  * Where one open request stands, computed once, for every surface (docs/plans/2026-11-16-request-standing.md).
@@ -146,6 +147,15 @@ export function requestStanding(source:Database,requestId:string,nowMs:number):R
   const chain=workingThrough(source,local.target_session_id);
   if(chain){
    const last=chain[chain.length-1]!;
+   if(last===local.target_session_id){
+    const jobs=source.query(`SELECT job.description,job.started_at_ms FROM background_job_status job JOIN turns turn ON turn.id=job.turn_id
+     WHERE turn.session_id=? AND turn.status IN ('running','delivering') AND job.holding_only=1 ORDER BY job.started_at_ms ASC`).all(local.target_session_id) as {description:string;started_at_ms:number}[];
+    if(jobs.length){
+     const [oldest,...others]=jobs;
+     const minutes=Math.max(0,Math.floor((nowMs-oldest!.started_at_ms)/60_000));
+     return {...base,state:'working',text:`Waiting on its background job “${oldest!.description}”, running since ${noticeTime(source,oldest!.started_at_ms)} (${minutes} min)${others.length?` and ${others.length} more`:''}`};
+    }
+   }
    return {...base,state:'working',text:last===local.target_session_id?'Working now':`Working through ${localTitle(source,last)}`};
   }
   const watch=liveWatchOf(source,local.target_session_id,requestId,nowMs);

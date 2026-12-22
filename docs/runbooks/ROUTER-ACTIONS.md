@@ -493,6 +493,12 @@ when all have exited. A timeout exits 124 and names any still-running IDs. The
 pre-command guard refuses a loop around a full-command process-name search,
 because such a loop can match itself and hold a run open indefinitely.
 
+`wait --pid` is for minutes. Work that runs for hours (a service, an experiment, a release) must not hold the
+run open: register `sessions watch command --cwd <dir> --until <deadline> -- tail --pid=<pid> -f /dev/null` (or a file
+watch on its result), name it in a `--partial --waiting-on-watch <watch-id>` on each open request, and end the turn.
+A run held open that way, with nothing to wake it, is what the requester reads as stalled. The pre-command guard adds
+this advice (never a refusal) to a background `wait` with `--timeout` of 30 minutes or more.
+
 ## Host-script notices
 
 A server script with no agent session (a systemd timer in remote-box, a failure hook)

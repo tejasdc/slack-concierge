@@ -3214,7 +3214,7 @@ export class SessionCommunicationCoordinator {
             inboxInputId:thread.forwarded?.inboxInputId??requestPayload.routedFrom?.messageId??thread.root,respondingSessionId:`concierge:${request.target_session_id}`,
             respondingTitle:responder?sessionMetadata(responder).title??null:null,text:String(declared.replyBody??declared.text??''),todoId:typeof declared.todoId==='string'?declared.todoId:null,
             attachments:Array.isArray(declared.attachments)?declared.attachments as string[]:[],
-            stalled:event.kind==='overdue'||!!declared.stalled||(!declared.source&&declared.outcome!=='answered'),final:event.kind==='final',
+            stalled:declared.resumed!==true&&(event.kind==='overdue'||!!declared.stalled||(!declared.source&&declared.outcome!=='answered')),final:event.kind==='final',
             answersQuestion:declared.answersQuestion===true,workDisposition:declared.workDisposition??null,closingLine:declared.closingLine??null,
             answerGroup:declared.answerGroup??null,summary:typeof declared.summary==='string'?declared.summary:null,
             answerSource:declared.source?.input_id&&declared.source?.run_id
@@ -3817,6 +3817,18 @@ export class SessionCommunicationCoordinator {
                     .run(outcome,'settled',JSON.stringify({...payload,event_id:eventId}),request.request_id);
             }
             const id = this.event(request, input.final ? 'final' : 'progress', payload, key, eventId);
+            // A progress note from a worker whose request was reported stalled shows it is working
+            // again: the stall mark clears so the standing and the end-of-turn check start fresh, and
+            // the requester is told once. Nothing else read it as live after 2026-12-22.
+            if(!input.final&&request.target_session_id===actor.session){
+                const stalled=this.row(request.request_id);
+                if(!stalled.outcome&&stalled.stalled_at_ms!==null){
+                    db.query('UPDATE session_communication_requests SET stalled_at_ms=NULL,reminded_at_ms=NULL,reminded_via=NULL,hook_offered_run=NULL WHERE request_id=?').run(request.request_id);
+                    const note=input.text.trim().slice(0,600);
+                    this.event(request,'overdue',{text:note?`Its progress note says: "${note}"`:'It sent a progress note with no words.',resumed:true,
+                        noticeGroup:`resumed:concierge:${request.target_session_id}:${id}`});
+                }
+            }
             if(requestPayload.promptAnswer&&(input.final||input.answers_question)) {
                 this.healthyRechecks.delete(request.request_id);
                 db.query('UPDATE session_communication_requests SET prompt_answered_at_ms=?,due_at_ms=? WHERE request_id=? AND prompt_answered_at_ms IS NULL')
@@ -3878,8 +3890,8 @@ export class SessionCommunicationCoordinator {
             const current = this.row(request.request_id);
             if (current.outcome || current.stalled_at_ms !== null)
                 return;
-            const partial = db.query("SELECT payload_json FROM session_communication_events WHERE request_id=? AND kind='progress' ORDER BY rowid DESC LIMIT 1").get(request.request_id) as { payload_json: string } | null;
-            const text = stalledNotice(next.reason, partial ? JSON.parse(partial.payload_json).text : null);
+            const partial = db.query("SELECT payload_json,created_at_ms FROM session_communication_events WHERE request_id=? AND kind='progress' ORDER BY rowid DESC LIMIT 1").get(request.request_id) as { payload_json: string; created_at_ms: number } | null;
+            const text = stalledNotice(next.reason, partial ? JSON.parse(partial.payload_json).text : null, partial ? noticeTime(db, partial.created_at_ms) : null);
             this.event(request, 'overdue', { text, stalled: true, reason: next.reason,
                 noticeGroup:`stalled:concierge:${request.target_session_id}:${turnId}` });
             db.query('UPDATE session_communication_requests SET stalled_at_ms=? WHERE request_id=?').run(this.now(), request.request_id);
@@ -4378,7 +4390,7 @@ export class SessionCommunicationCoordinator {
                 sourceRunId:nativeRunId(request.source_turn_id),requestId:request.request_id,
                 text:passedOn?inboxHandoffNotice({responder:sessionLabel(coveredResponder),messageId:forwardedReply?.inboxInputId??null,topicId:forwardedReply?.topicId??null,
                     reason:String(payload.text??''),hisWords:String(asked.text??''),files:Array.isArray(asked.attachments)?asked.attachments.length:0}):answerNotice({responder:sessionLabel(coveredResponder),labels:[request,...group.joining.map(joined=>this.row(joined.request_id))].map(row=>requestLabel(row.payload_json)),
-                    kind:event.kind,stalled:!!declared.stalled,body:answerView(request,payload),outcome:payload.outcome??null,workDisposition:payload.workDisposition??null,
+                    kind:event.kind,stalled:!!declared.stalled,resumed:declared.resumed===true,body:answerView(request,payload),outcome:payload.outcome??null,workDisposition:payload.workDisposition??null,
                     deliveryNote:alreadyPostedInThread?'Already posted in the named Inbox thread. This is your copy; do not relay it.':payload.output?.delivery_note??null,
                     files:Array.isArray(payload.attachments)?payload.attachments.length:0,
                     followUp:(()=>{const responder=getSessionById(coveredResponder);return responder?sessionAddress(responder):null;})()})
@@ -4562,7 +4574,7 @@ export class SessionCommunicationCoordinator {
             // report one stall between them instead of one stall each.
             const reported = binding?.turn_id && this.sharedTurnRequests(binding.turn_id)
                 .some(sibling => sibling.request_id !== request.request_id && sibling.source_session_id === request.source_session_id
-                    && !!db.query("SELECT 1 FROM session_communication_events WHERE request_id=? AND kind='overdue' LIMIT 1").get(sibling.request_id));
+                    && !!db.query("SELECT 1 FROM session_communication_events WHERE request_id=? AND kind='overdue' AND coalesce(json_extract(payload_json,'$.resumed'),0)<>1 LIMIT 1").get(sibling.request_id));
             db.transaction(() => {
                 if (this.row(request.request_id).outcome || this.row(request.request_id).overdue_at_ms !== null)
                     return;
@@ -4676,8 +4688,8 @@ export class SessionCommunicationCoordinator {
         db.transaction(() => {
             const current = this.row(request.request_id);
             if (current.outcome || current.stalled_at_ms !== null) return;
-            const partial = db.query("SELECT payload_json FROM session_communication_events WHERE request_id=? AND kind='progress' ORDER BY rowid DESC LIMIT 1").get(request.request_id) as { payload_json: string } | null;
-            this.event(request, 'overdue', { text: stalledNotice(reason, partial ? JSON.parse(partial.payload_json).text : null), stalled: true, reason, noticeGroup });
+            const partial = db.query("SELECT payload_json,created_at_ms FROM session_communication_events WHERE request_id=? AND kind='progress' ORDER BY rowid DESC LIMIT 1").get(request.request_id) as { payload_json: string; created_at_ms: number } | null;
+            this.event(request, 'overdue', { text: stalledNotice(reason, partial ? JSON.parse(partial.payload_json).text : null, partial ? noticeTime(db, partial.created_at_ms) : null), stalled: true, reason, noticeGroup });
             db.query('UPDATE session_communication_requests SET stalled_at_ms=? WHERE request_id=?').run(this.now(), request.request_id);
         })();
         log('warn', 'session_request_stalled', { request_id: request.request_id, worker_session_id: `concierge:${request.target_session_id}`, reason });
