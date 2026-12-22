@@ -9,15 +9,19 @@ export const routedTurnResultSql=`event.kind='result' AND input.request_id IS NU
   AND EXISTS (SELECT 1 FROM session_owner_events declaration
     WHERE declaration.session_id=event.session_id AND declaration.turn_id=event.turn_id
       AND declaration.kind='turn_outcome' AND declaration.event_id GLOB 'turn_outcome:action:*'
-      AND json_extract(declaration.payload_json,'$.outcome')='done')
+      AND json_extract(declaration.payload_json,'$.outcome')='done'
+      AND (input.id IS event.input_id OR json_extract(declaration.payload_json,'$.settlesInputId')=input.id))
   AND (
   EXISTS (SELECT 1 FROM session_communication_requests handoff
-    WHERE handoff.source_session_id=event.session_id AND handoff.source_turn_id=event.turn_id)
+    WHERE handoff.source_session_id=event.session_id AND handoff.source_turn_id=event.turn_id
+      AND (input.id IS event.input_id OR handoff.source_input_id=input.id))
   OR EXISTS (SELECT 1 FROM session_peer_requests handoff
-    WHERE handoff.source_session_id=event.session_id AND handoff.source_turn_id=event.turn_id)
+    WHERE handoff.source_session_id=event.session_id AND handoff.source_turn_id=event.turn_id
+      AND (input.id IS event.input_id OR handoff.source_input_id=input.id))
   OR EXISTS (SELECT 1 FROM session_owner_events route
     WHERE route.session_id=event.session_id AND route.turn_id=event.turn_id
-      AND route.kind IN ('topic_route','session_route')))`;
+      AND route.kind IN ('topic_route','session_route')
+      AND (input.id IS event.input_id OR json_extract(route.payload_json,'$.sourceMessageId')=input.id)))`;
 
 export function turnRoutedInput(database:Database,sessionId:number,turnId:number,inputId:string):boolean {
   const input=database.query('SELECT request_id FROM session_inputs WHERE id=? AND session_id=?')

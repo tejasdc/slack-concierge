@@ -12,9 +12,9 @@ process.env.CONCIERGE_TEST_MODE='1';
 process.env.CONCIERGE_TEST_AUTHORIZATION=INBOX_QUIET_SERVICE_TEST_AUTHORIZATION;
 const [{db,claimNextQueuedTurn,finishTurn,getSessionById,markTurnProviderAdmissionIntended,acknowledgeTurnProviderInput},
   {SessionOwner},{SessionCommunicationCoordinator},{nativeRunId,updateSessionMetadata,retainSessionInput,enqueueSessionInput},
-  {topicsCommand},{threadOwedByTurn,relayUnpostedAnswer,inboxThreadRoot},{undeliveredReturnRows}]=await Promise.all([
+  {topicsCommand,readsForTurn},{threadOwedByTurn,relayUnpostedAnswer,inboxThreadRoot,inboxHistory,inboxMessageById},{undeliveredReturnRows},{recordSessionEvent},{inboxRootResolver,sourceMessagePage},{preparedInboxDisplay}]=await Promise.all([
   import('../src/state'),import('../src/session-owner'),import('../src/session-communication'),
-  import('../src/session-inputs'),import('../src/session-topics'),import('../src/session-inbox'),import('../src/session-return-audit')]);
+  import('../src/session-inputs'),import('../src/session-topics'),import('../src/session-inbox'),import('../src/session-return-audit'),import('../src/session-inputs'),import('../src/presentation-message-source'),import('../src/presentation-inbox-display')]);
 const owner=new SessionOwner({available:()=>true,wake:()=>{},stop:async()=>false,steer:()=>false},scratch);
 const communication=new SessionCommunicationCoordinator({owner,isOwnerAlive:()=>true,onError:error=>{throw error;}});
 owner.communication=communication;
@@ -83,8 +83,61 @@ try{
       assert.throws(()=>communication.outcome({source:current.source,action_id:'must-post',outcome:'done'}),/Post the answer first/);
       assert.equal(relayUnpostedAnswer({sessionId,turnId:current.claim.turn_id,inputId:item.id,text:'Substantive answer.'}),owed);
     }
-    finishTurn(current.claim.turn_id,'done','Finished.');
+    const turnId=current.claim.turn_id;
+    const resultId=`result:${turnId}`;
+    recordSessionEvent({eventId:resultId,sessionId,turnId,inputId:item.id,kind:"result",payload:{text:"Finished."}});
+    if(item.quiet){
+      const history=inboxHistory(session,null,200)!.messages;
+      assert.ok(!history.some(message=>message.id===item.id||message.id===resultId),item.id);
+      assert.equal(inboxMessageById(sessionId,resultId),null);
+      assert.deepEqual(readsForTurn(sessionId,turnId,new Set([owed])),[]);
+      const prepare=()=>sourceMessagePage(db,0,Number.MAX_SAFE_INTEGER,1000,inboxRootResolver(db)).messages;
+      assert.ok(!prepare().some(message=>message.messageId===item.id||message.messageId===resultId),item.id);
+      // A deliberately addressed post is still visible even when the opening input is private.
+      recordSessionEvent({eventId:`post:explicit:${turnId}`,sessionId,turnId,inputId:root,kind:'post',
+        payload:{text:'A deliberate answer.',threadRoot:root,replyToMessage:{kind:'message',messageId:item.id}}});
+      assert.ok(inboxHistory(session,null,200)!.messages.some(message=>message.id===`post:explicit:${turnId}`),item.id);
+      assert.ok(prepare().some(message=>message.messageId===`post:explicit:${turnId}`&&message.root===root),item.id);
+    }
+    finishTurn(turnId,"done","Finished.");
   }
+  const upkeep=owner.admit({sessionId,inputId:'thread-upkeep:mixed',origin:'service',
+    sourceInputId:root,sourceRunId:first.source.run_id,requestId:'local-request',text:'Upkeep notice',threadReplyNotRequired:true});
+  const mixed=run(),mixedTurn=mixed.claim.turn_id;
+  assert.equal(mixed.source.input_id,upkeep.id);
+  const {input:humanInput}=retainSessionInput({sessionId,scope:'mixed-test',actionId:'human-question',kind:'input',
+    origin:'human',payload:{text:'What is the result?',replyToMessage:{kind:'message',messageId:root}}});
+  db.query(`INSERT INTO turn_steering_messages(turn_id,slack_user_msg_ts,user_text,replay_text,accepted_input_id,status)
+    VALUES(?,'mixed-input','What is the result?','What is the result?',?,'sent')`).run(mixedTurn,humanInput.id);
+  recordSessionEvent({eventId:`input:${humanInput.id}`,sessionId,turnId:mixedTurn,inputId:humanInput.id,kind:'accepted',payload:{}});
+  recordSessionEvent({eventId:"turn_outcome:action:earlier-upkeep",sessionId,turnId:mixedTurn,inputId:upkeep.id,kind:"turn_outcome",payload:{outcome:"done"}});
+  recordSessionEvent({eventId:"session-route:earlier-upkeep",sessionId,turnId:mixedTurn,inputId:upkeep.id,kind:"session_route",payload:{sourceMessageId:upkeep.id}});
+  const humanResult=`result:${mixedTurn}`;
+  recordSessionEvent({eventId:humanResult,sessionId,turnId:mixedTurn,inputId:upkeep.id,kind:'result',payload:{text:'The genuine answer.'}});
+  assert.equal(inboxMessageById(sessionId,humanResult)?.inputId,humanInput.id);
+  assert.equal(inboxThreadRoot(sessionId,humanInput.id),root);
+  assert.equal(readsForTurn(sessionId,mixedTurn,new Set([root]))[0]?.messageId,humanResult);
+  const prepared=sourceMessagePage(db,0,Number.MAX_SAFE_INTEGER,1000,inboxRootResolver(db)).messages;
+  const genuine=prepared.find(message=>message.messageId===humanResult);
+  assert.equal(genuine?.root,root);
+  assert.equal(genuine?.inputId,humanInput.id);
+  assert.equal(preparedInboxDisplay(db,sessionId,genuine!.sequence,humanResult)?.preview.inputId,humanInput.id);
+  assert.ok(!prepared.some(message=>message.messageId===upkeep.id));
+  finishTurn(mixedTurn,'done','The genuine answer.');
+  enqueueSessionInput(humanInput.id);
+  const reverse=run(),reverseTurn=reverse.claim.turn_id;
+  assert.equal(reverse.source.input_id,humanInput.id);
+  const {input:quietSteering}=retainSessionInput({sessionId,scope:"mixed-test",actionId:"steered-upkeep",kind:"input",
+    origin:"service",payload:{text:"A later upkeep notice.",threadReplyNotRequired:true}});
+  db.query(`INSERT INTO turn_steering_messages(turn_id,slack_user_msg_ts,user_text,replay_text,accepted_input_id,status)
+    VALUES(?,'reverse-input','Later upkeep','Later upkeep',?,'sent')`).run(reverseTurn,quietSteering.id);
+  const privateResult=`result:${reverseTurn}`;
+  recordSessionEvent({eventId:privateResult,sessionId,turnId:reverseTurn,inputId:humanInput.id,kind:"result",payload:{text:"Private closing words."}});
+  assert.equal(inboxMessageById(sessionId,privateResult),null);
+  assert.deepEqual(readsForTurn(sessionId,reverseTurn,new Set([root])),[]);
+  assert.ok(!sourceMessagePage(db,0,Number.MAX_SAFE_INTEGER,1000,inboxRootResolver(db)).messages.some(message=>message.messageId===privateResult));
+  finishTurn(reverseTurn,"done","Private closing words.");
+
   assert.throws(()=>owner.admit({sessionId,inputId:'untrusted-waiver',origin:'agent',sourceInputId:root,
     sourceRunId:first.source.run_id,requestId:'untrusted',text:'Question',threadReplyNotRequired:true}),/Only a service input/);
   db.query("UPDATE session_communication_requests SET source_input_id=? WHERE request_id='local-request'").run(root);

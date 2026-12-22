@@ -4,6 +4,7 @@ import {Database} from 'bun:sqlite';
 import {createHash,randomUUID} from 'node:crypto';
 import {readFileSync,realpathSync} from 'node:fs';
 import {join} from 'node:path';
+import {INBOX_DIALOGUE_VISIBILITY_VERSION,inboxDialogueInputJoins,inboxVisibilityReady,privateServiceDialogueSql} from './inbox-service-notice';
 import {canceledRequestNotice,inboxRootResolver,sourceMessagePage} from './presentation-message-source';
 import {PreparedSearchIndex} from './prepared-search';
 import {installThreadText,writeThreadText,threadMessageText,backfillThreadText} from './prepared-thread-text';
@@ -130,6 +131,16 @@ const {search,cards,receipts,topics,areas,labRequests}=prepared.transaction(()=>
     .some(column=>column.name==='routing_result_visibility_version');
   if(!hadRoutingResultVisibility)
     prepared.exec('ALTER TABLE presentation_message_meta ADD COLUMN routing_result_visibility_version INTEGER NOT NULL DEFAULT 0');
+  if(!prepared.query("SELECT 1 FROM pragma_table_info('presentation_message_meta') WHERE name='dialogue_visibility_source_head'").get())
+    prepared.exec("ALTER TABLE presentation_message_meta ADD COLUMN dialogue_visibility_source_head INTEGER NOT NULL DEFAULT -1");
+  if(!prepared.query("SELECT 1 FROM pragma_table_info('presentation_messages') WHERE name='dialogue_visibility_version'").get())
+    prepared.exec("ALTER TABLE presentation_messages ADD COLUMN dialogue_visibility_version INTEGER NOT NULL DEFAULT 0");
+  // A prior release can insert rows after rollback without checkpointing. Invalidate
+  // visibility in the same commit, even if it is interrupted immediately afterward.
+  prepared.exec(`CREATE TRIGGER IF NOT EXISTS presentation_dialogue_visibility_legacy_insert
+    AFTER INSERT ON presentation_messages WHEN new.dialogue_visibility_version<${INBOX_DIALOGUE_VISIBILITY_VERSION}
+      AND new.generation=(SELECT generation FROM presentation_message_meta WHERE singleton=1)
+    BEGIN UPDATE presentation_message_meta SET dialogue_visibility_source_head=-1 WHERE singleton=1; END;`);
   const hadDuplicateVisibility=(prepared.query('PRAGMA table_info(presentation_message_meta)').all() as {name:string}[])
     .some(column=>column.name==='duplicate_visibility_version');
   if(!hadDuplicateVisibility)
@@ -198,10 +209,10 @@ function maintainSearchIfDue(){
   lastSearchMaintenance=Date.now();
 }
 async function yieldProgress(delay=0){observation.advance();maintainSearchIfDue();await Bun.sleep(delay);}
-const insert=prepared.query(`INSERT INTO presentation_messages(generation,session_id,root_input_id,topic_id,event_sequence,message_id,input_id,created_at,entry_kind)
-  VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(generation,event_sequence) DO UPDATE SET
+const insert=prepared.query(`INSERT INTO presentation_messages(generation,session_id,root_input_id,topic_id,event_sequence,message_id,input_id,created_at,entry_kind,dialogue_visibility_version)
+  VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(generation,event_sequence) DO UPDATE SET
   root_input_id=excluded.root_input_id,topic_id=excluded.topic_id,message_id=excluded.message_id,
-  input_id=excluded.input_id,created_at=excluded.created_at,entry_kind=excluded.entry_kind`);
+  input_id=excluded.input_id,created_at=excluded.created_at,entry_kind=excluded.entry_kind,dialogue_visibility_version=excluded.dialogue_visibility_version`);
 const insertDisplay=prepared.query(`INSERT INTO presentation_message_display(generation,event_sequence,display_json) VALUES(?,?,?)
   ON CONFLICT(generation,event_sequence) DO UPDATE SET display_json=excluded.display_json`);
 const insertDetailChunk=prepared.query(`INSERT INTO presentation_message_detail_chunks(generation,event_sequence,part,content,digest)
@@ -219,7 +230,7 @@ function writeDisplay(generation:number,sequence:number,sessionId:number,message
   }
 }
 function writeInboxMessage(generation:number,row:{sessionId:number;root:string;sequence:number;messageId:string;inputId:string;createdAt:string;entryKind:string}) {
-  insert.run(generation,row.sessionId,row.root,topicOf(row.root),row.sequence,row.messageId,row.inputId,row.createdAt,row.entryKind);
+  insert.run(generation,row.sessionId,row.root,topicOf(row.root),row.sequence,row.messageId,row.inputId,row.createdAt,row.entryKind,INBOX_DIALOGUE_VISIBILITY_VERSION);
   writeDisplay(generation,row.sequence,row.sessionId,row.messageId);
 }
 function refreshClosedAnswer(generation:number,postId:string,changedRoots:Set<string>){
@@ -740,8 +751,8 @@ async function rebuild() {
     await rebuildAreaPages(generation);
     prepared.transaction(()=>{
       keepLease();
-      prepared.query('UPDATE presentation_message_meta SET generation=?,event_watermark=?,source_head=?,ready=1,request_roots_version=8,answer_closures_version=2,marked_reply_roots_version=1,agent_request_visibility_version=1,routing_result_visibility_version=2,duplicate_visibility_version=1,inbox_lineage_roots_version=2 WHERE singleton=1')
-        .run(generation,after,startHead);
+      prepared.query(`UPDATE presentation_message_meta SET generation=?,event_watermark=?,source_head=?,dialogue_visibility_source_head=?,ready=1,request_roots_version=8,answer_closures_version=2,marked_reply_roots_version=1,agent_request_visibility_version=1,routing_result_visibility_version=${INBOX_DIALOGUE_VISIBILITY_VERSION},duplicate_visibility_version=1,inbox_lineage_roots_version=2 WHERE singleton=1`)
+        .run(generation,after,startHead,startHead);
       cards.activate(generation,startHead);
       receipts.activate(receiptGeneration,startHead,receiptProjectionRevision);
       topics.activate(generation,startHead);
@@ -789,34 +800,47 @@ async function upgradeAgentRequestVisibility(generation:number){
   prepared.transaction(()=>{keepLease();prepared.query('UPDATE presentation_message_meta SET agent_request_visibility_version=1 WHERE singleton=1').run();})();
 }
 
-/** Remove already prepared closing narration after a handoff or a post in the same thread. Exact turn history stays. */
+/** Remove previously projected router narration and upkeep dialogue. Exact turn history stays. */
 async function upgradeRoutingResultVisibility(generation:number){
-  const changedRoots=new Set<string>();
   let after=0;
+  const resolveRoot=inboxRootResolver(source);
   while(true){
     const rows=prepared.query(`SELECT event_sequence AS sequence,root_input_id AS root
       FROM presentation_messages WHERE generation=? AND event_sequence>?
-        AND message_id GLOB 'result:*' ORDER BY event_sequence LIMIT 100`)
+        AND (message_id GLOB 'result:*' OR message_id=input_id) ORDER BY event_sequence LIMIT 100`)
       .all(generation,after) as {sequence:number;root:string}[];
     if(!rows.length)break;
-    const hidden=rows.filter(row=>!!source.query(`SELECT 1 FROM session_owner_events event
-      LEFT JOIN session_inputs input ON input.id=event.input_id
-      WHERE event.sequence=? AND (${routedTurnResultSql} OR ${answeredByPostResultSql})`).get(row.sequence));
+    const classify=source.query(`SELECT (${routedTurnResultSql} OR ${answeredByPostResultSql} OR ${privateServiceDialogueSql}) AS hidden,
+      event.kind='result' AND input.id IS NOT NULL AND input.id<>event.input_id AS reattributed
+      FROM session_owner_events event ${inboxDialogueInputJoins} WHERE event.sequence=?`);
+    const decisions=rows.flatMap(row=>{
+      const decision=classify.get(row.sequence) as {hidden:number;reattributed:number}|null;
+      if(decision?.hidden)return [{row,projected:null}];
+      if(!decision?.reattributed)return [];
+      const projected=sourceMessagePage(source,row.sequence-1,row.sequence,1,resolveRoot).messages[0];
+      return [{row,projected:projected??null}];
+    });
+    const changedRoots=new Set<string>();
     prepared.transaction(()=>{
       keepLease();
-      for(const row of hidden){
-        prepared.query('DELETE FROM presentation_messages WHERE generation=? AND event_sequence=?').run(generation,row.sequence);
-        prepared.query('DELETE FROM presentation_message_display WHERE generation=? AND event_sequence=?').run(generation,row.sequence);
-        prepared.query('DELETE FROM presentation_message_detail_chunks WHERE generation=? AND event_sequence=?').run(generation,row.sequence);
+      for(const {row,projected} of decisions){
         changedRoots.add(row.root);
+        if(projected){
+          writeInboxMessage(generation,projected);
+          changedRoots.add(projected.root);
+        }else{
+          prepared.query('DELETE FROM presentation_messages WHERE generation=? AND event_sequence=?').run(generation,row.sequence);
+          prepared.query('DELETE FROM presentation_message_display WHERE generation=? AND event_sequence=?').run(generation,row.sequence);
+          prepared.query('DELETE FROM presentation_message_detail_chunks WHERE generation=? AND event_sequence=?').run(generation,row.sequence);
+        }
       }
+      topics.apply(generation,[],changedRoots);
     })();
     after=rows.at(-1)!.sequence;
     await yieldProgress();
   }
-  prepared.transaction(()=>{keepLease();topics.apply(generation,[],changedRoots);})();
   while(prepared.transaction(()=>{keepLease();return topics.drain(generation,20);})().hasMore)await yieldProgress();
-  prepared.transaction(()=>{keepLease();prepared.query('UPDATE presentation_message_meta SET routing_result_visibility_version=2 WHERE singleton=1').run();})();
+  prepared.transaction(()=>{keepLease();prepared.query(`UPDATE presentation_message_meta SET routing_result_visibility_version=${INBOX_DIALOGUE_VISIBILITY_VERSION},dialogue_visibility_source_head=source_head WHERE singleton=1`).run();})();
 }
 
 /** Changes to lineage request a new generation. New messages append without rereading history. */
@@ -826,7 +850,7 @@ async function catchUp() {
   await advanceReceiptRebuild(current.source_head);
   const receiptGeneration=receipts.activeGeneration();
   if(!current.agent_request_visibility_version){await upgradeAgentRequestVisibility(current.generation);return;}
-  if(current.routing_result_visibility_version<2){await upgradeRoutingResultVisibility(current.generation);return;}
+  if(!inboxVisibilityReady(prepared)){await upgradeRoutingResultVisibility(current.generation);return;}
   upgradeMarkedReplyRoots(current.generation);
   if(!areas.isReady(current.generation))await refreshAreaProjection(current.generation);
   await upgradeRequestRoots(current.generation);
@@ -1068,8 +1092,8 @@ async function catchUp() {
     receipts.checkpoint(receiptGeneration,changes.at(-1)!.sequence);
     topics.checkpoint(current.generation,changes.at(-1)!.sequence);
     labRequests.checkpoint(current.generation,changes.at(-1)!.sequence);
-    prepared.query('UPDATE presentation_message_meta SET event_watermark=?,source_head=? WHERE singleton=1')
-      .run(eventAfter,changes.at(-1)!.sequence);
+    prepared.query('UPDATE presentation_message_meta SET event_watermark=?,source_head=?,dialogue_visibility_source_head=? WHERE singleton=1')
+      .run(eventAfter,changes.at(-1)!.sequence,changes.at(-1)!.sequence);
   })();
   writeLogLine('info',JSON.stringify({event:'presentation_worker_batch',changes:changes.length,
     prepare_ms:Math.round(prepareMs),apply_ms:Math.round(applyMs),topic_phase_ms:Math.round(topicsMs),lab_phase_ms:Math.round(labMs),

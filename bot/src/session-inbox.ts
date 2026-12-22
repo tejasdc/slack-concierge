@@ -14,6 +14,7 @@ import {authorSessionOf} from './session-presence';
 import {threadRequestDisplay} from './thread-request-display';
 import {routedTurnResultSql} from './inbox-routing-result';
 import {answeredByPostResultSql,postedResultMarkerId} from './inbox-posted-result';
+import {inboxDialogueInputJoins,inboxResultInput,privateServiceDialogueSql,serviceNoticeSql} from './inbox-service-notice';
 import {unrequestedProgressPostSql} from './inbox-progress-post';
 import type {InboxProducerKind} from './inbox-producer-sources';
 import {answerClosingLine} from './answer-closing-line';
@@ -95,10 +96,10 @@ function inboxHistoryBoundary(cursor:string|null) {
 }
 // The Inbox's dialogue is its own ledger rows, so the page and the delta share one query
 // shape and one mapping; they cannot disagree about what an Inbox message looks like.
-const inboxRowsFrom=`SELECT event.*,input.payload_json AS input_json,input.origin,turn.agent_text
+const inboxRowsFrom=`SELECT event.*,input.id AS dialogue_input_id,input.payload_json AS input_json,input.origin,turn.agent_text
     FROM session_owner_events event
     JOIN sessions owner ON owner.id=event.session_id AND json_extract(owner.native_metadata_json,'$.inbox')=1
-    LEFT JOIN session_inputs input ON input.id=event.input_id
+    ${inboxDialogueInputJoins}
     LEFT JOIN turns turn ON turn.id=event.turn_id`;
 const inboxRowsWhere=(closures:boolean,activity=false)=>` WHERE ((${savedContextMessageSql}) OR ${activity?"(event.kind='message' AND json_extract(event.payload_json,'$.message.role')='tool') OR ":''}event.kind='result' OR event.kind='inbox_capture' OR (event.kind='request' AND NOT EXISTS (
           SELECT 1 FROM session_communication_requests request WHERE request.request_id=json_extract(event.payload_json,'$.requestId')
@@ -118,6 +119,7 @@ const inboxRowsWhere=(closures:boolean,activity=false)=>` WHERE ((${savedContext
     AND NOT (event.kind IN ('accepted','result') AND COALESCE(input.origin='agent' AND input.request_id IS NOT NULL,0))
     -- Routing belongs to his source message's handoff. The router's closing narration is
     -- retained in its turn, never projected as a second conversation reply.
+    AND NOT (${privateServiceDialogueSql})
     AND NOT (${routedTurnResultSql})
     AND NOT (${answeredByPostResultSql})
     AND NOT (${unrequestedProgressPostSql})
@@ -171,6 +173,7 @@ export function inboxMessage(row:any) {
   }
   // A post is the agent answering a thread on purpose; a result is its whole turn's text.
   const result=row.kind==='result',post=row.kind==='post',request=row.kind==='request',agent=result||post||request;
+  if(result&&row.dialogue_input_id)row={...row,input_id:row.dialogue_input_id};
   const eventPayload=JSON.parse(row.payload_json);
   const displayedRoot=post||request?inboxThreadRoot(row.session_id,row.event_id)??row.input_id:row.input_id;
   const outsideAgent=payload.capture?.source?.kind==='outside-agent'?payload.capture.source.metadata?.outsideAgent:undefined;
@@ -247,18 +250,21 @@ export function inboxThreadLink(sessionId:number,inputId:string):InboxThreadLink
  * every event of the session for each message (16 ms each; the first Threads read after a
  * restart took a minute resolving 2,000 messages, 2026-09-22). Each half uses its own index.
  */
-export function inboxRowByMessageId(sessionId:number|null,messageId:string):any|null {
+export function inboxRowByMessageId(sessionId:number|null,messageId:string,includePrivateAnchor=false):any|null {
   const scope=sessionId===null?'':` AND event.session_id IN (${INBOX_LINEAGE_SQL})`;
   const bind=sessionId===null?[messageId]:[sessionId,messageId];
   return db.query(`${inboxRows}${scope} AND event.kind IN ('result','post','request','topic_route') AND event.event_id=? ORDER BY event.sequence LIMIT 1`).get(...bind)
     ??db.query(`${inboxRows}${scope} AND (${savedContextMessageSql}) AND event.event_id=? ORDER BY event.sequence LIMIT 1`).get(...bind)
     ??db.query(`${inboxRows}${scope} AND event.kind NOT IN ('result','post','request','topic_route') AND event.input_id=? ORDER BY event.sequence LIMIT 1`).get(...bind)
     // A hidden closing result remains a valid historical reply target and thread anchor.
-    ??db.query(`${inboxRowsFrom} WHERE event.kind='result'${scope} AND event.event_id=? ORDER BY event.sequence LIMIT 1`).get(...bind)
+    ??db.query(`${inboxRowsFrom} WHERE event.kind='result'${scope} AND event.event_id=? AND (${includePrivateAnchor?'TRUE':`NOT (${privateServiceDialogueSql})`}) ORDER BY event.sequence LIMIT 1`).get(...bind)
+    ??(includePrivateAnchor?db.query(`${inboxRowsFrom} WHERE event.kind='accepted'${scope}
+      AND event.input_id=? AND (${privateServiceDialogueSql}) ORDER BY event.sequence LIMIT 1`).get(...bind):null)
     ??null;
 }
 export function inboxThreadRoot(sessionId:number,messageId:string,seen=new Set<string>()):string|null {
-  const row=inboxRowByMessageId(sessionId,messageId) as {session_id:number;input_id:string|null;event_id:string;kind:string;payload_json:string}|null;
+  let row=inboxRowByMessageId(sessionId,messageId,true) as {session_id:number;input_id:string|null;dialogue_input_id?:string|null;event_id:string;kind:string;payload_json:string}|null;
+  if(row?.kind==='result'&&row.dialogue_input_id)row={...row,input_id:row.dialogue_input_id};
   if(!row)return filedInboxRoot(db,sessionId,messageId);
   if(row?.kind==='request'){
     const requestId=JSON.parse(row.payload_json).requestId;
@@ -368,39 +374,11 @@ export const turnMixesThreads=(sessionId:number,turnId:number,ownInputId:string|
  * two hours: "either none of the protocols that we have built is working, or you've been
  * bushing me."
  */
-const NO_REPLY_SERVICE_PREFIXES = [
-  'thread-upkeep:', 'unfiled-wake:', 'request-reminder:', 'question-reminder:',
-  'question-todo-done:', 'direct-todo-done:', 'question-returned:', 'handoff-notice:',
-  'background-job:', 'update-wait:', 'area-theme:',
-] as const;
-
-/** Retained notices predate the explicit mark; prove their contract from owner identity,
- * never from their words. Follow only the exact original of an owner-made handoff copy. */
-function serviceNoticeNeedsNoThreadReply(opening:AcceptedSessionInput):boolean {
-  const seen=new Set<string>();
-  let input:AcceptedSessionInput|null=opening;
-  while(input?.origin==='service'&&!seen.has(input.id)){
-    seen.add(input.id);
-    const payload=JSON.parse(input.payload_json);
-    if(payload.alreadyPostedInThread===true||payload.threadReplyNotRequired===true
-      ||NO_REPLY_SERVICE_PREFIXES.some(prefix=>input!.id.startsWith(prefix)))return true;
-    if(input.id.startsWith('return:')){
-      const eventId=input.id.slice('return:'.length);
-      for(const table of ['session_communication_events','session_peer_events']){
-        const event=db.query(`SELECT kind FROM ${table} WHERE event_id=? AND request_id=?`).get(eventId,input.request_id) as {kind:string}|null;
-        if(event?.kind==='overdue')return true;
-      }
-    }
-    input=input.scope.startsWith('handoff:')&&input.id.startsWith('handoff-input:')
-      ?getAcceptedSessionInput(input.action_id):null;
-  }
-  return false;
-}
 export function threadOwedByTurn(session:SessionRow,openingInputId:string|null):string|null {
   if(!openingInputId||!sessionMetadata(session).inbox)return null;
   const opening=getAcceptedSessionInput(openingInputId);
   if(!opening||opening.origin==='human')return null;
-  if(serviceNoticeNeedsNoThreadReply(opening))return null;
+  if(opening.origin==='service'&&db.query(`SELECT 1 FROM session_inputs input WHERE input.id=? AND (${serviceNoticeSql})`).get(opening.id))return null;
   return inboxThreadRoot(session.id,openingInputId);
 }
 export function turnPostedInto(sessionId:number,turnId:number,root:string):boolean {
@@ -412,7 +390,7 @@ export function turnPostedInto(sessionId:number,turnId:number,root:string):boole
 export function markResultAnsweredByPost(result:{sessionId:number;turnId:number;inputId:string}):boolean {
   const session=db.query('SELECT * FROM sessions WHERE id=?').get(result.sessionId) as SessionRow|null;
   if(!session||!sessionMetadata(session).inbox)return false;
-  const root=inboxThreadRoot(result.sessionId,result.inputId);
+  const root=inboxThreadRoot(result.sessionId,inboxResultInput(db,result.turnId,result.inputId));
   if(!root||!turnPostedInto(result.sessionId,result.turnId,root))return false;
   const eventId=postedResultMarkerId(result.turnId);
   if(!db.query('SELECT 1 FROM session_owner_events WHERE event_id=?').get(eventId))
@@ -467,12 +445,13 @@ export function relayUnpostedAnswer(result:{sessionId:number;turnId:number;input
       JOIN session_inputs input ON input.id=event.input_id
       WHERE event.session_id=? AND event.turn_id=? AND (${routedTurnResultSql}) LIMIT 1`)
     .get(result.sessionId,result.turnId))return null;
-  const root=threadOwedByTurn(session,result.inputId);
+  const answered=inboxResultInput(db,result.turnId,result.inputId);
+  const root=threadOwedByTurn(session,answered);
   if(!root||!result.text.trim()||turnPostedInto(result.sessionId,result.turnId,root))return null;
   const eventId=`post:relay:${result.turnId}`;
   if(db.query('SELECT 1 FROM session_owner_events WHERE event_id=?').get(eventId))return root;
   recordSessionEvent({eventId,sessionId:result.sessionId,inputId:root,turnId:result.turnId,kind:'post',
-    payload:{text:result.text,replyToMessage:{kind:'message',sessionId:`concierge:${result.sessionId}`,messageId:result.inputId},
+    payload:{text:result.text,replyToMessage:{kind:'message',sessionId:`concierge:${result.sessionId}`,messageId:answered},
       postedBy:'owner-relay',relayed:true,...(result.attachments?.length?{attachments:result.attachments}:{})}});
   return root;
 }
@@ -632,8 +611,8 @@ export function postForwardedThreadAnswer(answer:{inboxSessionId:number;eventId:
   return carriedBy;
 }
 /** One Inbox message by the id its history page gives it, or null when the Inbox has no such message. */
-export function inboxMessageById(sessionId:number,messageId:string) {
-  const row=inboxRowByMessageId(sessionId,messageId);
+export function inboxMessageById(sessionId:number,messageId:string,includePrivateAnchor=false) {
+  const row=inboxRowByMessageId(sessionId,messageId,includePrivateAnchor);
   return row?inboxMessage(row):null;
 }
 /**

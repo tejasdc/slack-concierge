@@ -1,3 +1,4 @@
+import {answeredTurnInput} from './inbox-service-notice';
 import {db,executionChanged,getSessionById} from './state';
 import {isWebChat} from './web-chat';
 import {getAcceptedSessionInput,sessionMetadata,updateSessionMetadata,nativeRunId,recordSessionEvent} from './session-inputs';
@@ -206,16 +207,6 @@ export function recordTurnOutcome(input:{eventId:string;sessionId:number;turnId:
 }
 
 /**
- * The input a turn's final answer answers: the latest steering message the provider
- * acknowledged, else the input that opened the turn — the same attribution its output uses.
- */
-function answeredInput(turnId:number,openingInputId:string):string {
-  const steered=db.query(`SELECT accepted_input_id FROM turn_steering_messages
-    WHERE turn_id=? AND status='sent' AND accepted_input_id IS NOT NULL ORDER BY id DESC LIMIT 1`).get(turnId) as {accepted_input_id:string}|null;
-  return steered?.accepted_input_id??openingInputId;
-}
-
-/**
  * A delivered result declares its turn's outcome through the marker its answer ended
  * with only when no outcome action already declared it. ChatGPT is not given the marker,
  * so its answer is done. A consultation is information only and declares nothing.
@@ -226,7 +217,7 @@ export function recordResultTurnOutcome(result:{turnId:number;sessionId:number;i
   const session=getSessionById(result.sessionId);
   if(!session||sessionMetadata(session).interactionPolicy==='consultation-only')return;
   // Recording the outcome must never fail delivery of the answer it came with.
-  const inputId=answeredInput(result.turnId,result.inputId);
+  const inputId=answeredTurnInput(db,result.turnId,result.inputId);
   if(turnDeclaredByAction(result.turnId,session.id,inputId))return;
   const declared:{outcome:DeclaredTurnOutcome;question?:string;message:string}|undefined=isWebChat(session.provider_id)?{outcome:'done',message:result.text}:result.turnOutcome;
   if(!declared)return;
@@ -258,7 +249,7 @@ export function recordUnsaidTurnOutcome(turn:{id:number;session_id:number;accept
   const session=getSessionById(turn.session_id),input=getAcceptedSessionInput(turn.accepted_input_id);
   if(!session||!input||input.kind==='fork'||sessionMetadata(session).interactionPolicy==='consultation-only')return;
   recordTurnOutcome({eventId:`turn_outcome:unsaid:${turn.id}`,sessionId:session.id,turnId:turn.id,
-    inputId:answeredInput(turn.id,turn.accepted_input_id),outcome:'finished_without_saying',text:null});
+    inputId:answeredTurnInput(db,turn.id,turn.accepted_input_id),outcome:'finished_without_saying',text:null});
 }
 
 /** Tejas answered. Outside the Inbox any message of his answers the session; in the Inbox only the thread it replies in. */

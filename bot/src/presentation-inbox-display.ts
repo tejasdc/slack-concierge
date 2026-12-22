@@ -1,3 +1,4 @@
+import {inboxDialogueInputJoins,privateServiceDialogueSql} from './inbox-service-notice';
 import type {Database} from 'bun:sqlite';
 import {inboxRootResolver} from './presentation-message-source';
 import {inboxAttribution} from './inbox-attribution-read';
@@ -21,12 +22,12 @@ const stamp=(value:string)=>/(?:Z|[+-]\d\d:?\d\d)$/i.test(value)?value:value+'Z'
 
 /** Build a page-ready value in the isolated worker. The full retained row stays behind an exact detail read. */
 export function preparedInboxDisplay(database:Database,sessionId:number,sequence:number,messageId:string){
-  const row=database.query(`SELECT event.event_id,event.input_id,event.kind,event.payload_json,event.created_at,event.turn_id,
+  const row=database.query(`SELECT event.event_id,COALESCE(input.id,event.input_id) AS input_id,event.kind,event.payload_json,event.created_at,event.turn_id,
       input.payload_json AS input_json,input.origin,turn.agent_text
     FROM session_owner_events event
-    LEFT JOIN session_inputs input ON input.id=event.input_id
+    ${inboxDialogueInputJoins}
     LEFT JOIN turns turn ON turn.id=event.turn_id
-    WHERE event.session_id=? AND event.sequence=?`).get(sessionId,sequence) as {
+    WHERE event.session_id=? AND event.sequence=? AND NOT (${privateServiceDialogueSql})`).get(sessionId,sequence) as {
     event_id:string;input_id:string|null;kind:string;payload_json:string;created_at:string;turn_id:number|null;
     input_json:string|null;origin:string|null;agent_text:string|null
   }|null;

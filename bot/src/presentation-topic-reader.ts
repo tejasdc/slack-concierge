@@ -1,3 +1,4 @@
+import {inboxVisibilityReady} from './inbox-service-notice';
 import {Database} from 'bun:sqlite';
 import {existsSync,realpathSync} from 'node:fs';
 import {join} from 'node:path';
@@ -15,7 +16,8 @@ function prepared(){
  const path=join(realpathSync(directory),'presentation.db');
  if(!existsSync(path))return null;
  if(!connection){const raw=new Database(path,{readonly:true});raw.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=1000');connection=observedDatabase(raw);}
- return connection.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='presentation_topics' LIMIT 1").get()?connection:null;
+ return connection.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='presentation_topics' LIMIT 1").get()
+  &&inboxVisibilityReady(connection)?connection:null;
 }
 const indexing=()=>({complete:false,code:'presentation_indexing',appliedSequence:0,retryAfterMs:1000});
 export const unpreparedTopics=()=>({topics:[],nextCursor:null,asOf:'',sorting:{count:0,captures:[]},coverage:indexing()});
@@ -102,9 +104,11 @@ export function preparedTopicResolution(message:string){
 }
 export function preparedTopicDetail(hash:string,part:number,topicId?:string){
  const reader=prepared();if(!reader)return null;
- if(topicId&&!reader.query(`SELECT 1 FROM presentation_topic_chunk_refs
+ const owned=topicId?reader.query(`SELECT 1 FROM presentation_topic_chunk_refs
    WHERE generation=(SELECT generation FROM presentation_topics_meta WHERE singleton=1) AND owner=? AND hash=? LIMIT 1`)
-   .get(`topic:${topicId}`,hash))return null;
+   .get(`topic:${topicId}`,hash):reader.query(`SELECT 1 FROM presentation_topic_chunk_refs
+   WHERE generation=(SELECT generation FROM presentation_topics_meta WHERE singleton=1) AND hash=? LIMIT 1`).get(hash);
+ if(!owned)return null;
  const chunk=readPreparedTopicChunk(reader,hash,part);if(!chunk)return null;
  return {content:chunk.text,nextPart:part+1<chunk.count?part+1:null,digest:hash,complete:part+1===chunk.count};
 }

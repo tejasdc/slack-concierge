@@ -4,6 +4,7 @@ import {firstInboxAcceptanceSql,savedContextMessageSql} from './inbox-message-id
 import {retainedReplyTarget} from './inbox-reply-lineage';
 import {routedTurnResultSql} from './inbox-routing-result';
 import {answeredByPostResultSql} from './inbox-posted-result';
+import {inboxDialogueInputJoins,privateServiceDialogueSql} from './inbox-service-notice';
 import {unrequestedProgressPostSql} from './inbox-progress-post';
 import {INBOX_LINEAGE_SQL,filedInboxRoot} from './inbox-lineage-sql';
 import {readInboxThreadLink} from './inbox-thread-link-read';
@@ -13,7 +14,7 @@ export type PreparedInboxMessage={sequence:number;sessionId:number;messageId:str
   entryKind:'final'|'post'|'other'};
 
 /** This is the Inbox's retained message predicate, with a bounded event-sequence walk. */
-export const inboxMessageSourceSql=`SELECT event.sequence,event.session_id,event.event_id,event.input_id,event.kind,event.created_at,
+export const inboxMessageSourceSql=`SELECT event.sequence,event.session_id,event.event_id,COALESCE(input.id,event.input_id) AS input_id,event.kind,event.created_at,
   json_extract(owner.native_metadata_json,'$.inbox') AS is_inbox,input.origin AS input_origin,
   CASE WHEN event.kind='accepted' THEN json_extract(input.payload_json,'$.capture') IS NOT NULL ELSE 0 END AS has_capture,
   CASE WHEN event.kind='accepted' THEN json_extract(input.payload_json,'$.alreadyPostedInThread') IS 1 ELSE 0 END AS already_posted_in_thread,
@@ -29,9 +30,9 @@ export const inboxMessageSourceSql=`SELECT event.sequence,event.session_id,event
   ,CASE WHEN ${savedContextMessageSql} THEN 1 ELSE 0 END AS saved_context
   FROM session_owner_events event
   JOIN sessions owner ON owner.id=event.session_id
-  LEFT JOIN session_inputs input ON input.id=event.input_id
+  ${inboxDialogueInputJoins}
   LEFT JOIN turns turn ON turn.id=event.turn_id
-  WHERE ${firstInboxAcceptanceSql}`;
+  WHERE ${firstInboxAcceptanceSql} AND NOT (${inboxDialogueInputJoins,privateServiceDialogueSql})`;
 
 type SourceRow={sequence:number;session_id:number;event_id:string;input_id:string|null;kind:string;created_at:string;
   input_origin:string|null;saved_context:number;
@@ -47,8 +48,8 @@ export function inboxRootResolver(db:Database) {
   const resolve=(sessionId:number,messageId:string,seen=new Set<string>()):string|null=>{
     const cacheKey=`${sessionId}:${messageId}`;
     if(memo.has(cacheKey))return memo.get(cacheKey)!;
-    const row=(db.query(`SELECT event.session_id,event.input_id,event.event_id,event.kind,event.payload_json FROM session_owner_events event
-      LEFT JOIN session_inputs input ON input.id=event.input_id
+    const row=(db.query(`SELECT event.session_id,COALESCE(input.id,event.input_id) AS input_id,event.event_id,event.kind,event.payload_json FROM session_owner_events event
+      ${inboxDialogueInputJoins}
       WHERE event.session_id IN (${INBOX_LINEAGE_SQL}) AND event.event_id=? AND (event.kind IN ('result','post','request','topic_route')
         OR (${savedContextMessageSql})) ORDER BY event.sequence LIMIT 1`).get(sessionId,messageId)
       ??db.query(`SELECT event.session_id,event.input_id,event.event_id,event.kind,event.payload_json FROM session_owner_events event

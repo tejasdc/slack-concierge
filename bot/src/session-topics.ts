@@ -1,3 +1,4 @@
+import {inboxDialogueInputJoins,privateServiceDialogueSql} from './inbox-service-notice';
 import {heldMessageBinding,heldResolutionIsCurrent} from './held-message-resolution';
 import {acceptedInputAuthor,sessionAuthor,withCurrentAuthors} from './session-message-author';
 import {outsideStorageReadBudget} from './storage-observation';
@@ -118,9 +119,10 @@ export function readsForTurn(sessionId:number,turnId:number,roots:ReadonlySet<st
   if(here.length)return here.map(post=>({messageId:post.event_id,text:String(post.text),at:iso(post.created_at)!}));
   // No post: the turn's closing text, only when the input it answered is in this thread — a
   // turn can work for several threads, and another thread's answer is not his to read here.
-  const result=db.query(`SELECT event.event_id,event.input_id,event.created_at,COALESCE(json_extract(event.payload_json,'$.text'),turn.agent_text,'') AS text
+  const result=db.query(`SELECT event.event_id,COALESCE(input.id,event.input_id) AS input_id,event.created_at,COALESCE(json_extract(event.payload_json,'$.text'),turn.agent_text,'') AS text
     FROM session_owner_events event LEFT JOIN turns turn ON turn.id=event.turn_id
-    WHERE event.session_id=? AND event.turn_id=? AND event.kind='result' ORDER BY event.sequence DESC LIMIT 1`).get(sessionId,turnId) as {event_id:string;input_id:string|null;created_at:string;text:string}|null;
+    ${inboxDialogueInputJoins}
+    WHERE event.session_id=? AND event.turn_id=? AND event.kind='result' AND NOT (${privateServiceDialogueSql}) ORDER BY event.sequence DESC LIMIT 1`).get(sessionId,turnId) as {event_id:string;input_id:string|null;created_at:string;text:string}|null;
   if(!result||!String(result.text).trim()||!result.input_id)return [];
   const root=inboxThreadRoot(sessionId,result.input_id);
   return root&&roots.has(root)?[{messageId:result.event_id,text:String(result.text),at:iso(result.created_at)!}]:[];
