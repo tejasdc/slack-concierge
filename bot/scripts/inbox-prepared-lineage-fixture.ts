@@ -236,6 +236,15 @@ if(import.meta.main&&process.argv[2]!=='--child'){
     assert.ok(waiting().includes('truly-unfiled'));
     checkSortingCount();
     await stop();
+    const {preparedInboxAttention}=await import("../src/presentation-session-reader");
+    const {preparedTopicDetail}=await import("../src/presentation-topic-reader");
+    const detailHash="a".repeat(64),detailText="Retained thread detail.";
+    prepared!.query("INSERT INTO presentation_topic_chunks VALUES(?,0,?,1)").run(detailHash,detailText);
+    prepared!.query("INSERT INTO presentation_topic_chunk_refs VALUES(?,?,?)").run(generation-1,"topic:placed",detailHash);
+    assert.equal(preparedTopicDetail(detailHash,0),null,"Retained old-generation chunks are not publicly readable");
+    prepared!.query("INSERT INTO presentation_topic_chunk_refs VALUES(?,?,?)").run(generation,"topic:placed",detailHash);
+    assert.equal(preparedTopicDetail(detailHash,0)?.content,detailText);
+    assert.equal(preparedInboxAttention(current.id).coverage.complete,true);
     const rollbackInput="thread-upkeep:rollback-fixture";
     const rollbackResult="result:rollback-fixture";
     retainSessionInput({id:rollbackInput,sessionId:current.id,scope:"fixture",actionId:rollbackInput,
@@ -251,6 +260,8 @@ if(import.meta.main&&process.argv[2]!=='--child'){
       .run(generation,current.id,"placed-root","topic:placed",sourceRow.sequence,rollbackResult,rollbackInput,sourceRow.created_at,"other");
     assert.equal(meta().source_head,formerCheckpoint);
     assert.equal(meta().dialogue_visibility_source_head,-1);
+    assert.equal(preparedInboxAttention(current.id).coverage.complete,false);
+    assert.equal(preparedTopicDetail(detailHash,0),null);
     assert.ok(row(rollbackResult));
     prepared!.exec("UPDATE presentation_worker_lease SET heartbeat_ms=0");
     start();await checkpoint();
@@ -269,6 +280,6 @@ if(import.meta.main&&process.argv[2]!=='--child'){
       'Killed post-commit page may lose individual diagnostics while durable counts survive');
     console.log(JSON.stringify({fixture:'inbox-prepared-lineage',status:'passed',upgraded:105,
       initial:true,existingUpgrade:true,orphanCleanup:true,sameRootTopic:true,interruptionResume:true,semanticResume:true,
-      detach:true,relink:true,recursiveReply:true,canonicalUntouched:true,interruptedVisibilityRollback:true}));
+      detach:true,relink:true,recursiveReply:true,canonicalUntouched:true,interruptedVisibilityRollback:true,attentionAndDetailsFenced:true}));
   }finally{await stop();prepared?.close();db.close();}
 }

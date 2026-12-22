@@ -5,6 +5,7 @@ import {db} from './state';
 import {observedDatabase} from './storage-observation';
 import {isTransientDatabaseError} from './database-retry';
 import {readPreparedSessionChanges,readPreparedSessionWindow,type SessionWindow} from './prepared-session-cards';
+import {inboxVisibilityReady} from './inbox-service-notice';
 import {readPreparedInboxAttention} from './prepared-topics';
 import {labRequestPageViews,readPreparedLabRequests} from './prepared-lab-requests';
 import type {SessionSpace} from './session-space';
@@ -50,7 +51,7 @@ export function preparedSessionChanges(cursor:string,space:SessionSpace,limit?:n
 }
 export function preparedInboxAttention(sessionId:number,cursor:string|null=null,limit=20){
  const reader=prepared();
- return reader?readPreparedInboxAttention(reader,sessionId,canonicalHead(),cursor,limit):
+ return reader&&inboxVisibilityReady(reader)?readPreparedInboxAttention(reader,sessionId,canonicalHead(),cursor,limit):
   {needs:[],needsAttention:null,total:null,maxGeneration:null,nextCursor:null,
    coverage:{complete:false,code:'presentation_indexing',appliedSequence:0}};
 }
