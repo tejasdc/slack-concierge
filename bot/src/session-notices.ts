@@ -43,12 +43,13 @@ function joinLabels(labels: string[]): string {
 /** What an asker reads when an answer, a stall or the owner's own close of its request arrives. */
 export function answerNotice(input: {
     responder: string; labels: string[]; kind: string; stalled: boolean; body: string;
-    outcome?: string | null; workDisposition?: string | null; deliveryNote?: string | null;
+    resumed?: boolean; outcome?: string | null; workDisposition?: string | null; deliveryNote?: string | null;
     files: number; followUp?: string | null;
 }): string {
     const requests = joinLabels(input.labels);
     const ending = input.workDisposition ?? input.outcome ?? null;
-    const opening = input.stalled ? `${input.responder} has gone quiet on ${requests}.`
+    const opening = input.resumed ? `${input.responder} is working on ${requests} again after it was reported stalled.`
+        : input.stalled ? `${input.responder} stopped work on ${requests} with nothing set to wake it again.`
         : input.kind === 'overdue' ? `About ${requests}, still with ${input.responder}:`
         : ending === 'completed' || ending === 'answered' ? `${input.responder} answered ${requests}.`
         : ending === 'failed' ? `${input.responder} could not finish ${requests}.`

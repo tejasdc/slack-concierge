@@ -147,7 +147,7 @@ try {
       ...(owed.length ? [
       `You are ending your turn while you still owe a final reply to ${owed.length === 1 ? 'this request' : 'these requests'}. Your turn's text is never read as a reply. Send it now:`,
       ...lines,
-      'If you are not finished and are waiting on something, send --partial instead saying exactly what; unless it is a request you sent, the requester will be told this request stalled.',
+      'If you are not finished: when the work continues outside this turn (a service, a long job, an experiment, a release), register a watch that wakes you when it ends (router-actions.sh sessions watch command --cwd <dir> --until <deadline> -- tail --pid=<pid> -f /dev/null, or sessions watch file on its result file) and send --partial --waiting-on-watch <watch-id> saying what you wait on; the request then stays open and is not reported stalled. A --partial without such a watch, or a request you sent, still leaves nothing to wake you, and the requester will be told this request stalled.',
       ] : []),
     ].join('\n') }) + '\n');
     // Only after the reminder is written: these exact requests were shown to the agent in this run.

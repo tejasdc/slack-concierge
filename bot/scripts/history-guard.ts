@@ -40,6 +40,7 @@ import { dirname, join, resolve } from 'node:path';
 import { userInfo } from 'node:os';
 import { historyRewriteRefusal, toolCommand, writableCodexLaunchDirectory, type RepositoryProbe } from '../src/history-rewrite-policy';
 import { siteRunbookNotices } from '../src/site-runbook-notice';
+import { longWaitNotice } from '../src/long-wait-notice';
 import { messagesDatabaseRefusal } from '../src/messages-database-policy';
 import { recordMessagesRead } from '../src/messages-read-log';
 import { liveStoreCopyRefusal } from '../src/live-store-copy-policy';
@@ -254,6 +255,10 @@ if (refusedMessages) {
   // Not a refusal: a browser about to open a website hears about that website's runbook.
   let notices: string[] = [];
   try { notices = siteRunbookNotices(hook, toolCommand(hook.tool_input ?? {})); } catch { notices = []; }
+  try {
+    const wait = longWaitNotice(hook.tool_name ?? '', hook.tool_input ?? {}, toolCommand(hook.tool_input ?? {}));
+    if (wait) notices.push(wait);
+  } catch { /* advice only */ }
   if (notices.length) process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: notices.join('\n') } }) + '\n');
 }
 process.exit(0);

@@ -14,8 +14,8 @@ process.env.CONCIERGE_TEST_MODE='1';
 process.env.CONCIERGE_TEST_AUTHORIZATION=REQUEST_STANDING_TEST_AUTHORIZATION;
 
 const [{db,claimNextQueuedTurn,markTurnProviderAdmissionIntended,acknowledgeTurnProviderInput},
-  {SessionOwner},{SessionCommunicationCoordinator},{nativeRunId,updateSessionMetadata},{topicsCommand},{requestStanding,heldRequests,workerWork,openRequestStandings,QUIET_WAKE_MS,standingFinder},{REMINDERS_SINCE_MS},{topicCurrentWorkers}]=await Promise.all([
-  import('../src/state'),import('../src/session-owner'),import('../src/session-communication'),import('../src/session-inputs'),import('../src/session-topics'),import('../src/request-standing'),import('../src/request-liveness'),import('../src/topic-current-workers')]);
+  {SessionOwner},{SessionCommunicationCoordinator},{nativeRunId,updateSessionMetadata},{topicsCommand},{requestStanding,heldRequests,workerWork,openRequestStandings,QUIET_WAKE_MS,standingFinder},{REMINDERS_SINCE_MS},{topicCurrentWorkers},{backgroundJobNotice}]=await Promise.all([
+  import('../src/state'),import('../src/session-owner'),import('../src/session-communication'),import('../src/session-inputs'),import('../src/session-topics'),import('../src/request-standing'),import('../src/request-liveness'),import('../src/topic-current-workers'),import('../src/background-waits')]);
 
 const errors:unknown[]=[];
 let clock=Date.now();
@@ -61,11 +61,13 @@ try {
   };
 
   // Requests. Each claim takes the one queued turn just made, so a holder can ask on.
-  const [a,c,d,e,f,g,h,old,j,k,m]=[await create(),await create(),await create(),await create(),await create(),await create(),await create(),await create(),await create(),await create(),await create()];
+  const [a,c,d,e,f,g,h,old,j,k,m,p]=[await create(),await create(),await create(),await create(),await create(),await create(),await create(),await create(),await create(),await create(),await create(),await create()];
   const waitingId=await ask('thread',router.source,a,root);
   const aRun=run();assert.equal(aRun.sessionId,a.id);
   const chainId=await ask('chain',router.source,f,root);
   const fRun=run();assert.equal(fRun.sessionId,f.id);
+  const resumeId=await ask('resume',router.source,p,root);
+  const pRun=run();assert.equal(pRun.sessionId,p.id);
   await ask('chase',aRun.source,c);
   await ask('chain-dep',fRun.source,g);
   const workingId=await ask('working',router.source,d,root);
@@ -168,6 +170,39 @@ try {
   assert.equal(quietInputs(quietId)[0],`request-quiet:${quietId}:1`,'a holder with nothing to wait on is woken too');
   db.query('UPDATE session_communication_requests SET stalled_at_ms=? WHERE request_id=?').run(clock,workingId);
   assert.equal(standing(workingId).state,'stalled');assert.match(standing(workingId).text,/^Stopped without finishing/);
+
+  // A progress reply from the worker clears the stall, tells the requester once, and the standing reads live again.
+  const turnId=pRun.turnId;
+  db.query('UPDATE session_communication_requests SET stalled_at_ms=? WHERE request_id=?').run(clock,resumeId);
+  assert.equal(standing(resumeId).state,'stalled');
+  db.query("UPDATE session_communication_requests SET reminded_at_ms=?,reminded_via='hook',hook_offered_run='r' WHERE request_id=?").run(clock,resumeId);
+  const overdueEvents=()=>db.query("SELECT payload_json FROM session_communication_events WHERE request_id=? AND kind='overdue' ORDER BY rowid").all(resumeId).map((row:any)=>JSON.parse(row.payload_json));
+  const stalledBefore=overdueEvents().length;
+  (communication as any).stopped=false;
+  communication.reply({source:pRun.source,action_id:'resume-1',request_id:resumeId,final:false,text:'Back at it: the experiment runs in its own service.'});
+  const cleared=db.query('SELECT stalled_at_ms,reminded_at_ms,reminded_via,hook_offered_run FROM session_communication_requests WHERE request_id=?').get(resumeId) as any;
+  assert.deepEqual(cleared,{stalled_at_ms:null,reminded_at_ms:null,reminded_via:null,hook_offered_run:null});
+  assert.notEqual(standing(resumeId).state,'stalled');assert.equal(standing(resumeId).text,'Working now');
+  const resumed=overdueEvents().slice(stalledBefore);
+  assert.equal(resumed.length,1,'one notice per stall');assert.equal(resumed[0].resumed,true);assert.equal(resumed[0].stalled,undefined);
+  assert.match(resumed[0].text,/Back at it: the experiment runs in its own service\./);
+  communication.reply({source:pRun.source,action_id:'resume-2',request_id:resumeId,final:false,text:'Still going.'});
+  (communication as any).stopped=true;
+  assert.equal(overdueEvents().length,stalledBefore+1,'a second progress note without a new stall says nothing more');
+
+  // A holder whose run waits only on its background jobs says so, with the job and its age.
+  db.query("INSERT INTO background_job_status(turn_id,task_id,description,started_at_ms,holding_only) VALUES(?,?,?,?,1)").run(turnId,'job-1','overnight experiment',clock-95*60_000);
+  db.query("INSERT INTO background_job_status(turn_id,task_id,description,started_at_ms,holding_only) VALUES(?,?,?,?,1)").run(turnId,'job-2','second job',clock-5*60_000);
+  const parked=standing(resumeId);assert.equal(parked.state,'working');
+  assert.match(parked.text,/^Waiting on its background job “overnight experiment”, running since .* \(95 min\) and 1 more$/);
+  db.query('UPDATE background_job_status SET holding_only=0 WHERE turn_id=?').run(turnId);
+  assert.equal(standing(resumeId).text,'Working now','a run still working is not parked on its jobs');
+
+  // The 15- and 60-minute job notices name the requests this session holds with no word, and point to a watch.
+  const jobNotice=backgroundJobNotice('overnight experiment',15,p.id,clock+20*60_000);
+  assert.match(jobNotice,new RegExp(`You hold 1 open request \\(${resumeId}\\) whose requesters have had no word for at least 15 minutes\\. Send each a --partial now`));
+  assert.match(jobNotice,/--waiting-on-watch <watch-id>.*You do not need to reply to this\.$/);
+  assert.doesNotMatch(backgroundJobNotice('x',60,p.id,clock+60_000),/You hold/,'a request that heard from the worker a minute ago is not listed');
 
   // Moved from the predecessor it was handed off from.
   db.query(`INSERT INTO session_handoffs(id,predecessor_session_id,successor_session_id,state,action_id,caller_session_id,reason,requesting_input_id,requesting_run_id,inventory_json,inventory_digest,accepted_at)

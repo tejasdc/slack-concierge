@@ -158,7 +158,7 @@ export function strandedStep(owner: SessionOwner, input: { requestId: string; wo
     // before dispatching it is dispatched again, never taken for delivered.
     if (input.remindedVia === 'owner' && !getAcceptedSessionInput(`report-back:${input.requestId}`)?.turn_id) return { step: 'report-back' };
     return { step: 'stall', reason: input.remindedVia === 'hook'
-        ? 'it was sent back with the reply command when it tried to end its turn, and ended again without a final reply'
+        ? 'it was sent back with the reply command when it tried to end its turn, and ended again without a final reply or a watch to wake it'
         : input.remindedVia === 'owner'
         ? 'its run ended without a final reply, it was asked once to report back, and it ended again without one'
         : 'its turn ended without a final reply, and its end-of-turn check did not send it back (the check was unavailable, or the request arrived after it ran)' };
@@ -170,9 +170,9 @@ export const reportBackNotice = (label: string, command: string) =>
     + `Its requester has not been answered. Check what you finished and what is still open, then reply now with router-actions.sh ${command}, `
     + 'using this input\'s source pair. If the work is not finished, finish it first or say exactly what is left.';
 
-export const stalledNotice = (reason: string, lastPartial: string | null) =>
+export const stalledNotice = (reason: string, lastPartial: string | null, lastPartialTime: string | null = null) =>
     `The agent's turn ended with this request unfinished and no reliable continuation: ${reason}. `
-    + (lastPartial ? `Its last partial reply said: "${lastPartial.slice(0, 600)}". ` : 'It sent no partial reply. ')
+    + (lastPartial ? `Its last progress note${lastPartialTime ? `, at ${lastPartialTime}` : ''}, said: "${lastPartial.slice(0, 600)}". ` : 'It sent no partial reply. ')
     + 'The request stays open, and a late answer will still arrive here.';
 
 /**

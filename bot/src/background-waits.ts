@@ -92,6 +92,33 @@ export function noticeMissingBackgroundReport(turnId: number, task: BackgroundRe
   }
 }
 
+const HELD_REQUEST_QUIET_MS = 15 * 60_000;
+
+/**
+ * Open requests this session holds whose requesters have heard nothing for a quarter of an hour:
+ * a run parked on a background job otherwise sends no word on them (2026-12-22, a request read as
+ * stalled while its worker waited on its own job).
+ */
+function silentHeldRequests(sessionId: number, now: number): string[] {
+  const rows = db.query(`SELECT request.request_id FROM session_communication_requests request
+    WHERE request.target_session_id=? AND request.outcome IS NULL
+      AND NOT EXISTS (SELECT 1 FROM session_communication_events event WHERE event.request_id=request.request_id
+        AND event.kind IN ('progress','final') AND event.created_at_ms>?)
+      AND request.created_at_ms<=?
+    ORDER BY request.created_at_ms`).all(sessionId, now - HELD_REQUEST_QUIET_MS, now - HELD_REQUEST_QUIET_MS) as { request_id: string }[];
+  return rows.map(row => row.request_id);
+}
+
+export function backgroundJobNotice(description: string, mark: number, sessionId: number, now: number): string {
+  const silent = silentHeldRequests(sessionId, now);
+  const held = silent.length
+    ? ` You hold ${silent.length} open request${silent.length === 1 ? "" : "s"} (${silent.join(", ")}) whose requesters have had no word for at least 15 minutes. Send each a --partial now saying what you are waiting on.`
+    : "";
+  return `Your background job “${description}” has been running for at least ${mark} minutes. Do you still intend to keep it running? If not, stop it now.${held}`
+    + " For work that runs for hours, do not keep this run open: register a watch that wakes you when it ends (router-actions.sh sessions watch command --cwd <dir> --until <deadline> -- tail --pid=<pid> -f /dev/null, or a file watch on its result), name it with --waiting-on-watch <watch-id> in a --partial on each open request, stop this background job and end your turn."
+    + " You do not need to reply to this.";
+}
+
 /** The live owner checks jobs without adding a second durable timer or a provider turn. */
 export function startBackgroundJobWatch(admit: (input: BackgroundNoticeAdmission) => unknown): () => void {
   admitNotice = admit;
@@ -112,7 +139,7 @@ export function startBackgroundJobWatch(admit: (input: BackgroundNoticeAdmission
           const input: BackgroundNoticeAdmission = { sessionId: turn.session_id, inputId: id,
             origin: "service", threadReplyNotRequired: true, sourceInputId: id, sourceRunId: nativeRunId(turnId), requestId: id,
             delivery: "steer",
-            text: `Your background job “${task.description}” has been running for at least ${mark} minutes. Do you still intend to keep it running? If not, stop it now. You do not need to reply to this.` };
+            text: backgroundJobNotice(task.description, mark, turn.session_id, now) };
           let alreadyAccepted = false;
           try {
             admit(input);
