@@ -445,12 +445,13 @@ export function relayUnpostedAnswer(result:{sessionId:number;turnId:number;input
       JOIN session_inputs input ON input.id=event.input_id
       WHERE event.session_id=? AND event.turn_id=? AND (${routedTurnResultSql}) LIMIT 1`)
     .get(result.sessionId,result.turnId))return null;
-  const root=threadOwedByTurn(session,inboxResultInput(db,result.turnId,result.inputId));
+  const answered=inboxResultInput(db,result.turnId,result.inputId);
+  const root=threadOwedByTurn(session,answered);
   if(!root||!result.text.trim()||turnPostedInto(result.sessionId,result.turnId,root))return null;
   const eventId=`post:relay:${result.turnId}`;
   if(db.query('SELECT 1 FROM session_owner_events WHERE event_id=?').get(eventId))return root;
   recordSessionEvent({eventId,sessionId:result.sessionId,inputId:root,turnId:result.turnId,kind:'post',
-    payload:{text:result.text,replyToMessage:{kind:'message',sessionId:`concierge:${result.sessionId}`,messageId:result.inputId},
+    payload:{text:result.text,replyToMessage:{kind:'message',sessionId:`concierge:${result.sessionId}`,messageId:answered},
       postedBy:'owner-relay',relayed:true,...(result.attachments?.length?{attachments:result.attachments}:{})}});
   return root;
 }

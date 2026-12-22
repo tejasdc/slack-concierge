@@ -16,7 +16,8 @@ function prepared(){
  const path=join(realpathSync(directory),'presentation.db');
  if(!existsSync(path))return null;
  if(!connection){const raw=new Database(path,{readonly:true});raw.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=1000');connection=observedDatabase(raw);}
- return connection.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='presentation_topics' LIMIT 1").get()?connection:null;
+ return connection.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='presentation_topics' LIMIT 1").get()
+  &&inboxVisibilityReady(connection)?connection:null;
 }
 const indexing=()=>({complete:false,code:'presentation_indexing',appliedSequence:0,retryAfterMs:1000});
 export const unpreparedTopics=()=>({topics:[],nextCursor:null,asOf:'',sorting:{count:0,captures:[]},coverage:indexing()});
@@ -24,7 +25,7 @@ export function preparedTopicEventDisplays(sequences:readonly number[]){
  const reader=prepared();return reader?readPreparedTopicEvents(reader,sequences):sequences.map(()=>null);
 }
 export function preparedTopics(options:Omit<Parameters<typeof readPreparedTopics>[1],'canonicalHead'>,requiredHead=presentationHead(db)){
- const reader=prepared();return reader&&(!options.query?.trim()||inboxVisibilityReady(reader))?readPreparedTopics(reader,{...options,canonicalHead:requiredHead}):
+ const reader=prepared();return reader?readPreparedTopics(reader,{...options,canonicalHead:requiredHead}):
   unpreparedTopics();
 }
 /** Live events make the device re-read its list while the presentation worker is still applying

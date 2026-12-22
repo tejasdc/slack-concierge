@@ -16,7 +16,7 @@ turns (41498 and 41519).
 
 Neither turn had an owner-relayed post. The thread
 projection independently treated a closing result as thread dialogue because
-the notice pointed back to the open request.
+the Inbox agent had placed each notice into the thread during its upkeep turn.
 
 The wakes were successive checks of an unchecked completion. The phone OS
 session handed off the experiment, but the live continuation was outside the

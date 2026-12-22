@@ -54,13 +54,18 @@ export const serviceNoticeSql = noticeInputSql("input");
 // The owner stores a result under its opening input. If upkeep was interrupted
 // by an acknowledged message, the final answer belongs to that message.
 export const inboxDialogueInputJoins = `LEFT JOIN session_inputs opening ON opening.id=event.input_id
+  LEFT JOIN session_inputs answered ON answered.id=CASE WHEN event.kind='result'
+    THEN ${answeredInputSql("event.turn_id", "event.input_id")} END
   LEFT JOIN session_inputs input ON input.id=CASE
-    WHEN event.kind='result' AND (${noticeInputSql("opening")}) THEN ${answeredInputSql("event.turn_id", "event.input_id")}
+    WHEN answered.id IS NOT NULL AND ((${noticeInputSql("opening")}) OR (${noticeInputSql("answered")}))
+      THEN answered.id
     ELSE event.input_id END`;
 
 export function inboxResultInput(db: Database, turnId: number, openingInputId: string): string {
-  const openingIsPrivate = db.query(`SELECT 1 FROM session_inputs input WHERE input.id=? AND (${serviceNoticeSql})`).get(openingInputId);
-  return openingIsPrivate ? answeredTurnInput(db, turnId, openingInputId) : openingInputId;
+  const answered = answeredTurnInput(db, turnId, openingInputId);
+  if(answered===openingInputId)return openingInputId;
+  const privateInput = db.query(`SELECT 1 FROM session_inputs input WHERE input.id IN (?,?) AND (${serviceNoticeSql})`).get(openingInputId,answered);
+  return privateInput ? answered : openingInputId;
 }
 
 export function inboxVisibilityReady(db: Database): boolean {
