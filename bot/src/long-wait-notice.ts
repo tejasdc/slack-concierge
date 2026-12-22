@@ -7,7 +7,7 @@
  */
 export const LONG_WAIT_MINUTES = 30;
 
-const WAIT_COMMAND = /\brouter-actions\.sh\b[^\n;&|]*?\bwait\b[^\n;&|]*?--timeout[= ]\s*(\d+(?:\.\d+)?)\s*(s|m|h)?\b/;
+const WAIT_COMMAND = /(?:\brouter-actions\.sh\b|\$\{?CONCIERGE_ROUTER_ACTIONS\}?)[^\n;&|]*?\bwait\b[^\n;&|]*?--timeout[= ]\s*(\d+(?:\.\d+)?)\s*(s|m|h)?\b/;
 
 /** The minutes a `router-actions.sh wait --timeout` asks for, or null when the command is not one. */
 export function waitTimeoutMinutes(command: string): number | null {
