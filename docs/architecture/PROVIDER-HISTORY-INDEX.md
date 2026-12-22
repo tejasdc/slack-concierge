@@ -42,7 +42,11 @@ builds a derived `.next.sqlite` transaction, closes it and atomically renames it
 the derived snapshot. The verification child opens both databases read-only and
 publishes only generation-bound `.verified.json` via temporary-file rename.
 Other projection writes are derived Codex windows/marks and runner transcript copies
-with source-identity metadata. A runner copy of the same source grows in place: new
+with source-identity metadata. A Codex conversation holding saved notes opens from its kept
+window too: the notes are read from the ledger on each open and placed among the served
+window messages by the merged listing's rule, and the answer's cursor continues that merged
+listing from the next provider page (before 2026-12-22 such conversations relisted their
+newest 100 provider items on every open). A runner copy of the same source grows in place: new
 bytes are written once at their own offsets (one write for updates up to 8 MB), since a
 source's bytes never change, and the full copy is rebuilt through a temporary file only
 when the source identity changes or the copy is shorter than its record. The runner's

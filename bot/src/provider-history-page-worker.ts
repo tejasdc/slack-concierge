@@ -4,7 +4,7 @@ const parentPort={postMessage:(reply:unknown)=>process.send?.(reply)};
 import {SessionOwner} from './session-owner';
 import {log} from './log';
 import {sharedCodexAppServerClient} from './codex-app-server-client';
-import {readClaudeHistory,readCodexHistory,readCodexHistoryWindow,hasSavedContext} from './provider-history';
+import {readClaudeHistory,readCodexHistory,readCodexHistoryWindow} from './provider-history';
 import {getSessionById} from './state';
 import {sessionMetadata} from './session-inputs';
 import {notePhase,timedPhase,withHistoryReadPhases,type HistoryReadPhases} from './history-read-phases';
@@ -65,8 +65,9 @@ async function handle(input:Work):Promise<Record<string,unknown>>{
           ...(typeof (metadata as any).providerAccount==='string'?{account:(metadata as any).providerAccount}:{})};
         // The newest page of a window read is the conversation's kept window, not a listing.
         // A kept window that cannot be read or topped up falls back to the ordinary listing.
-        if(session.provider_id==='codex'&&!hasSavedContext(session.id)&&cursor===null&&input.operation==='page'&&input.want&&(input.want.dialogue||input.want.untilInput))
-          try{return await readCodexHistoryWindow({sessionUuid:session.agent_session_uuid,want:input.want,
+        // Saved notes are placed into the window's answer, so a conversation holding them uses it too.
+        if(session.provider_id==='codex'&&cursor===null&&input.operation==='page'&&input.want&&(input.want.dialogue||input.want.untilInput))
+          try{return await readCodexHistoryWindow({sessionUuid:session.agent_session_uuid,want:input.want,ownerSessionId:session.id,
             ...(typeof (metadata as any).providerRunner==='string'?{runner:(metadata as any).providerRunner}:{}),
             ...(typeof (metadata as any).providerAccount==='string'?{account:(metadata as any).providerAccount}:{})});}
           catch(error){log('warn','codex_history_window_unavailable',{session_id:session.id,error:String(error).slice(0,300)});}

@@ -243,6 +243,10 @@ export function hasSavedContext(sessionId:number):boolean {
     AND json_extract(payload_json,'$.message.responseMode')='context' LIMIT 1`).get(sessionId);
 }
 
+/** Whether a provider message is placed before (newer than) a saved note; an undated side never outranks the provider. */
+const providerFirst=(next:ProviderHistoryMessage,context:ProviderHistoryMessage)=>
+  !next.createdAt||!context.createdAt||next.createdAt>=context.createdAt;
+
 /** Merge two bounded descending streams. Provider rows without timestamps retain their
  * provider order ahead of saved context; their unknown time never establishes provenance. */
 async function readCodexContextPage(input:ProviderHistoryInput,request:CodexHistoryRequest):Promise<ProviderHistoryPage> {
@@ -272,7 +276,7 @@ async function readCodexContextPage(input:ProviderHistoryInput,request:CodexHist
     if(!pending.length&&provider.nextCursor!==null)break;
     const saved=contexts[usedContext],context=saved?JSON.parse(saved.payload_json).message as ProviderHistoryMessage:null;
     const next=pending[0];
-    if(next&&(!context||!next.createdAt||!context.createdAt||next.createdAt>=context.createdAt)) {
+    if(next&&(!context||providerFirst(next,context))) {
       merged.push(pending.shift()!);usedProvider++;
     } else if(context){merged.push(context);usedContext++;}else break;
   }
@@ -350,7 +354,7 @@ const windowDialogue=(segments:readonly CodexWindowSegment[])=>{
 };
 
 /** The kept window for one thread, topped up from the App Server; built once when none is kept. */
-export async function readCodexHistoryWindow(input:{sessionUuid:string;want?:{dialogue:number;untilInput:boolean};runner?:string;account?:string},
+export async function readCodexHistoryWindow(input:{sessionUuid:string;want?:{dialogue:number;untilInput:boolean};runner?:string;account?:string;ownerSessionId?:number},
   request:CodexHistoryRequest=codexRequest()):Promise<ProviderHistoryPage>{
   let mark=performance.now();
   const lap=(name:string)=>{const now=performance.now();notePhase(name,now-mark);mark=now;};
@@ -442,8 +446,42 @@ export async function readCodexHistoryWindow(input:{sessionUuid:string;want?:{di
   const served=window.segments.slice(0,answer);
   const messages=served.slice().reverse().flatMap(segment=>segment.entries.flatMap(entry=>entry.messages));
   const next=served.at(-1)!.next;
-  return {messages,nextCursor:next===null?null:encode({sessionUuid:thread,cursor:next}),
-    ...(window.omissions.length?{coverage:{complete:false,omissions:window.omissions}}:{})};
+  const providerNext=next===null?null:encode({sessionUuid:thread,cursor:next});
+  const coverage=window.omissions.length?{coverage:{complete:false as const,omissions:window.omissions}}:{};
+  if(input.ownerSessionId!==undefined&&hasSavedContext(input.ownerSessionId)){
+    const placed=withSavedContext(input.ownerSessionId,thread,messages,providerNext);
+    lap('saved_context_ms');
+    return {messages:placed.messages,nextCursor:placed.nextCursor,...coverage};
+  }
+  return {messages,nextCursor:providerNext,...coverage};
+}
+
+/**
+ * The kept window's answer with the conversation's saved notes placed among it by the same rule as
+ * the merged listing below it. Every served window message is placed, so the answer ends where the
+ * served pages end and its cursor continues that merged listing from the next provider page.
+ * Before this, a Codex conversation holding any saved note skipped the kept window and listed its
+ * newest 100 items on every open: 108 opens a day, p95 1.4 s against 0.3 s (nightly review, 2026-12-22).
+ */
+const SAVED_CONTEXT_BATCH=100;
+function withSavedContext(sessionId:number,thread:string,messages:readonly ProviderHistoryMessage[],providerNext:string|null){
+  const head=(ownerDb.query('SELECT MAX(sequence) AS n FROM session_owner_events').get() as {n:number|null}).n??0;
+  const read=(before:number)=>ownerDb.query(`SELECT sequence,payload_json FROM session_owner_events INDEXED BY session_owner_events_saved_context
+    WHERE session_id=? AND kind='message' AND sequence<=? AND sequence<?
+      AND json_extract(payload_json,'$.message.responseMode')='context'
+    ORDER BY sequence DESC LIMIT ?`).all(sessionId,head,before,SAVED_CONTEXT_BATCH) as {sequence:number;payload_json:string}[];
+  const pending=messages.slice().reverse();
+  const placed:ProviderHistoryMessage[]=[];
+  let before=Number.MAX_SAFE_INTEGER,contexts=read(before),used=0;
+  while(pending.length){
+    if(used===contexts.length&&contexts.length===SAVED_CONTEXT_BATCH){contexts=read(before);used=0;}
+    const saved=contexts[used],context=saved?JSON.parse(saved.payload_json).message as ProviderHistoryMessage:null;
+    if(context&&!providerFirst(pending[0]!,context)){placed.push(context);used++;before=saved!.sequence;}
+    else placed.push(pending.shift()!);
+  }
+  const moreContexts=used<contexts.length||read(before).length>0;
+  return {messages:placed.reverse(),nextCursor:providerNext===null&&!moreContexts?null:encode({sessionUuid:thread,contextMerge:true,
+    contextHead:head,contextBefore:before,providerCursor:providerNext,providerSkip:0,providerHash:null,providerDone:providerNext===null})};
 }
 
 /** An explicit detail read uses the provider's exact turn and item identity, not a history scan. */
