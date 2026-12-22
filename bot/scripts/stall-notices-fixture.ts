@@ -21,4 +21,6 @@ assert.equal(waitTimeoutMinutes('router-actions.sh wait --pid 12'),null);
 assert.ok(longWaitNotice('Bash',{run_in_background:true},'router-actions.sh wait --pid 9 --timeout 115m')?.includes('--waiting-on-watch'));
 assert.equal(longWaitNotice('Bash',{run_in_background:true},'router-actions.sh wait --pid 9 --timeout 20m'),null);
 assert.equal(longWaitNotice('Bash',{},'router-actions.sh wait --pid 9 --timeout 115m'),null,'only a background wait holds the run open');
+assert.equal(waitTimeoutMinutes('"$CONCIERGE_ROUTER_ACTIONS" wait --pid 3343569 --timeout 40m'),40,'the installed path variable agents use');
+assert.equal(waitTimeoutMinutes('${CONCIERGE_ROUTER_ACTIONS} wait --pid 1 --timeout 2h'),120);
 console.log('stall notices fixture passed');
