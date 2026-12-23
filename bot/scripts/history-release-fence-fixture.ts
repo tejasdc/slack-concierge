@@ -12,7 +12,7 @@ const [{db,claimNextQueuedTurn,markTurnProviderAdmissionIntended},{createNativeS
  {SessionExecutionHost},{ActiveTurnDispatchRegistry}]=await Promise.all([
  import('../src/state'),import('../src/session-inputs'),import('../src/session-execution-host'),import('../src/turn-dispatch-seams')]);
 let starts=0,release!:()=>void;
-const host=new SessionExecutionHost({instanceId:'fence-fixture',registry:new ActiveTurnDispatchRegistry({onStarted(){},onSettled(){}}),providers:{},defaultCwd:scratch,wake(){},thesaurusContext:async()=>'',whereaboutsContext:async()=>null,
+const host=new SessionExecutionHost({instanceId:'fence-fixture',registry:new ActiveTurnDispatchRegistry({onStarted(){},onSettled(){}}),providers:{},defaultCwd:scratch,wake(){},thesaurusContext:async()=>'',
  capabilityClient:{createChatGptProvider(){starts++;throw new Error('must not invoke');}} as any});
 try{
  const refusedSession=createNativeSession('chatgpt',{title:'local refusal',purpose:'chat',model:'his:pro',cwd:scratch,origin:'native'});

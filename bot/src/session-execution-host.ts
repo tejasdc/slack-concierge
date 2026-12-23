@@ -14,7 +14,6 @@ import {createHash,randomUUID} from 'node:crypto';
 import {ledgerDurable} from './ledger-durability-barrier';
 import {interestTurnContext} from "./interest-turn-context";
 import {thesaurusTurnContext} from './thesaurus-context';
-import {whereaboutsTurnContext} from './whereabouts-context';
 import {mkdtemp,writeFile,rm} from 'node:fs/promises';
 import {basename,join} from 'node:path';
 import {tmpdir,homedir} from 'node:os';
@@ -308,7 +307,7 @@ export class SessionExecutionHost {
   // How the last sign-in that finished on its own ended, for the screen that waited on it.
   private readonly lastSignIn=new Map<ProviderKey,{ok:boolean;detail:string|null}>();
   private readonly runnerSignIns=new Map<ProviderKey,RunnerSignInState>();
-  constructor(readonly options:{instanceId:string;registry:ActiveTurnDispatchRegistry;providers:Partial<Record<ProviderId,AgentProvider>>;defaultCwd:string;wake():void;history?:SessionOwnerRuntime['history'];sources?:SessionOwnerRuntime['sources'];capabilitySocket?:string;capabilityClient?:SessionCapabilityClient;thesaurusContext?:(text:string,author:string)=>Promise<string>;whereaboutsContext?:()=>Promise<string|null>;findForks?(pin:NativeForkPin):Promise<string[]>;providerSessionBound?(providerThreadUuid:string):Promise<void>;claudeAuthRefreshCommand?:string;custodyClientFactory?:()=>CodexAppServerClientLike & {close():Promise<void>};custodyObserveProcesses?:(threadId:string)=>Promise<CodexLeftoverProcess[]>}) {
+  constructor(readonly options:{instanceId:string;registry:ActiveTurnDispatchRegistry;providers:Partial<Record<ProviderId,AgentProvider>>;defaultCwd:string;wake():void;history?:SessionOwnerRuntime['history'];sources?:SessionOwnerRuntime['sources'];capabilitySocket?:string;capabilityClient?:SessionCapabilityClient;thesaurusContext?:(text:string,author:string)=>Promise<string>;findForks?(pin:NativeForkPin):Promise<string[]>;providerSessionBound?(providerThreadUuid:string):Promise<void>;claudeAuthRefreshCommand?:string;custodyClientFactory?:()=>CodexAppServerClientLike & {close():Promise<void>};custodyObserveProcesses?:(threadId:string)=>Promise<CodexLeftoverProcess[]>}) {
     installCodexCustodyForwardPolicy();
     for(const provider of ['codex','claude-code'] as const)if(providerRunnerTarget(provider))setRunnerAccountInUse(provider,null);
     for(const provider of ['codex','claude-code'] as const){
@@ -1853,21 +1852,19 @@ export class SessionExecutionHost {
       let canvasApplicationContext:string|null=null;
       if(nativeContext&&!adoption) {
         const runId=nativeRunId(claim.turn_id);
-        // His meanings for his own terms in these words, so no agent guesses at one (thesaurus-context.ts),
-        // and where he is now, so no agent judges by his home routine while he travels (whereabouts-context.ts).
-        const [thesaurus,interests,whereabouts]=await Promise.all([
+        // His meanings for his own terms in these words, so no agent guesses at one (thesaurus-context.ts).
+        const [thesaurus,interests]=await Promise.all([
           (this.options.thesaurusContext??thesaurusTurnContext)(prompt,humanAuthored(input)?'human':'other'),
           canvasSpeech || metadata.inbox ? null : interestTurnContext(interestRequestText(input,payload.text),this.capabilityClient,claim.turn_id),
-          (this.options.whereaboutsContext??whereaboutsTurnContext)(),
         ]);
         // On a machine configured for it (the Mac), a start while the machine is crowded says so, unless
         // the work is one he is waiting on. The notice comes at turn start; running turns are never steered.
         const crowdConfig=crowdingConfig(),crowding=crowdConfig?readCrowding(db,crowdConfig):null;
         const crowdNotice=crowding?.crowded&&!workIsHisToWaitOn(db,claim.turn_id)?crowdingNotice(crowding):null;
         canvasApplicationContext=canvasSpeechApplicationContext(input,runId,session.id);
-        if(canvasApplicationContext)canvasApplicationContext=`${canvasApplicationContext}\n\n${whereabouts?`${whereabouts}\n\n`:''}${thesaurus}${passiveContextPrompt(input)}${canvasPassiveFileContext.length?`\n\n<saved-context-files>\n${canvasPassiveFileContext.join('\n')}\n</saved-context-files>`:''}`;
+        if(canvasApplicationContext)canvasApplicationContext=`${canvasApplicationContext}\n\n${thesaurus}${passiveContextPrompt(input)}${canvasPassiveFileContext.length?`\n\n<saved-context-files>\n${canvasPassiveFileContext.join('\n')}\n</saved-context-files>`:''}`;
         else {
-          const turnContext=sessionTurnContext(input,runId,{unnamed:!metadata.title?.trim(),thesaurus,whereabouts,
+          const turnContext=sessionTurnContext(input,runId,{unnamed:!metadata.title?.trim(),thesaurus,
             budget:session.provider_id==='codex'?budgetBriefWithProviderRoom('codex',Date.now()):null,
             notice:[crowdNotice,saved?.saved_kind==='banked'?'This work was banked to use spare allowance. Follow the same delivery and approval rules as daytime work. In your final answer, say what shipped and what remains. This run may stop at its allowance or a deployment boundary and resume later.':null].filter(Boolean).join('\n\n')||null});
           if(successor)canvasApplicationContext=[`${sessionInputIdentityContext(input,runId)}\n\n${turnContext}\n\n${prompt.slice(originalProviderPrompt.length)}`,interests].filter(Boolean).join('\n\n');
