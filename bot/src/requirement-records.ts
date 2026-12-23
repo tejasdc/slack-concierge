@@ -127,11 +127,6 @@ export function scopedRecord(record:RecordCatalogue,items:string[]):RecordCatalo
   return {...record,scoped:true,items:claimed,counts,unreconciled:[],sources:[],closable:claimed.length>0&&counts.open===0&&counts['not-delivered']===0};
 }
 
-/** The claimed items of each narrowed record, as a request stores them. */
-export function requirementScopes(records:RecordCatalogue[]):Record<string,string[]>{
-  return Object.fromEntries(records.filter(record=>record.scoped).map(record=>[record.id,record.items.map(item=>item.id).sort()]));
-}
-
 /**
  * Why a narrow request may not claim a record its parent already claims whole. Naming the parent's
  * record again would hold a retry or one sub-task to every requirement of the feature.

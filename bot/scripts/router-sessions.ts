@@ -85,7 +85,7 @@ router-actions.sh sessions chatgpt-recover <original-chatgpt-request-id> <source
 router-actions.sh sessions codex-recover <original-request-id> [--custody-successor] <source-flags> --action-id A  # recover only the exact retained reminder; custody-successor preserves Astra Medium in a new native thread
 router-actions.sh sessions attention withdraw <session-address> <source-flags> --action-id A --need <exact open event ID> --reason "<why no answer is needed>"
 router-actions.sh sessions thread <inputId> <source-flags> --action-id A --thread <message-id> | --detach
-router-actions.sh sessions requirements <request-id> (--requirements <record> ... [--requirements <requirement id> ... to narrow a record to those items] | --requirements none --requirements-why "<reason>") <source-flags> --action-id A   # the requester re-declares which requirement records an open request delivers
+router-actions.sh sessions requirements <request-id> (--requirements <record> ... [--requirements <requirement id> ... to narrow a record to those items] [--whole-record-why "<reason>"] | --requirements none --requirements-why "<reason>") <source-flags> --action-id A   # the requester re-declares which requirement records an open request delivers
 router-actions.sh sessions reply <request-id> [--also <request-id> ...] [<source-flags>] --action-id A [--notify] [--also-main-thread] [--partial [--answers-question] [--waiting-on-watch <watch-id>] | --work-disposition completed|failed|needs_decision --summary "<one line>"] [--all-done (--checked "<what you ran live and saw>" | --not-checked "<why no live check>" | --nothing-changed "<what the answer rests on>")] [--only-he-can sign-in|secret|device|ambiguous|approval --his-words "<his exact words>" --why-not-answered "<what they leave open>" [--todo <his to-do id>|none] [--decision-id ID --approval-action ACTION (approval only)]] [--hand-back not-my-subject|too-loaded (with failed)] [--mine "<what of your work his thread reply is about>" (required on the answer to his thread reply)] [--quiet-because "<why he need not read this>" (with completed)] [--before "<what earlier agents did and how this differs>" (required on the first reply to a request that came with WHAT CAME BEFORE)] [--file <path> ...] [--attachment <custody-id> ...] [-- <text>]
 router-actions.sh sessions reply <request-id> [<source-flags>] --action-id A --silent --summary "<one line: what you answered, or why it is not about your work>"  (closes a request from a thread you follow: posts nothing in the thread, notifies nobody; refused on any other request)
 router-actions.sh sessions reply <request-id> [<source-flags>] --action-id A --to-inbox -- "<what his thread reply is about and why it is not your work>"  (his message reached you because you work in its thread but it is not your work, e.g. a bug or question about Concierge or thnkr.ing: posts one line in the thread, settles the request and passes his exact message to the Inbox router to route)
@@ -1126,7 +1126,7 @@ export function parseRouterSessionsArgs(argv: string[], environment: NodeJS.Proc
       || (['--daily-at','--time-zone'].includes(flag) && savedKind==='scheduled')
       || (flag === "--session-name" && operation === "ask")
       || (["--requirements","--requirements-why"].includes(flag) && (operation === "ask" || operation === "requirements"))
-      || (flag === "--whole-record-why" && operation === "ask")
+      || (flag === "--whole-record-why" && (operation === "ask" || operation === "requirements"))
       || (["--effort","--escalation-reason","--certain","--gpt","--chatgpt-project","--project","--capture-id","--requested-effect","--after-request","--after-settled","--for-task","--recovery-of","--correction-of","--purpose","--provider-reason","--resume-source-input","--resume-source-run","--transcript-corrections"].includes(flag) && operation === "ask")
       // A reply or post carries files the same way an ask does: own bytes, or already
       // retained custody a router forwards without downloading it.
@@ -1239,7 +1239,7 @@ export function parseRouterSessionsArgs(argv: string[], environment: NodeJS.Proc
   if(operation==='requirements') {
     if(separator>=0)invalid('requirements does not accept text or a -- separator.');
     if(!requirementRecords.length)invalid('requirements needs --requirements <record> ... or --requirements none --requirements-why "<reason>".');
-    return {operation:'request-requirements',body:{source,action_id:actionId,request_id:identity!,requirements:requirementRecords,...(flags.has('--requirements-why')?{requirements_why:flags.get('--requirements-why')!}:{})}};
+    return {operation:'request-requirements',body:{source,action_id:actionId,request_id:identity!,requirements:requirementRecords,...(flags.has('--requirements-why')?{requirements_why:flags.get('--requirements-why')!}:{}),...(flags.has('--whole-record-why')?{whole_record_why:flags.get('--whole-record-why')!}:{})}};
   }
   if(operation==='cancel') {
     if(separator>=0)invalid('cancel does not accept text or a -- separator.');
