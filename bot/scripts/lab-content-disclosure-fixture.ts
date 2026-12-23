@@ -82,7 +82,7 @@ async function child(){
   return {runId:run.runId,state:'completed',acknowledgedAt:new Date().toISOString(),nativeBinding:binding,error:null,
    result:{state:'completed',text:'B original after probe.',sessionId:binding.sessionId,turnId:'fixture-native-turn',nativeBinding:binding,error:null}};
  };
- const host=new SessionExecutionHost({instanceId:'lab-fixture',registry:new ActiveTurnDispatchRegistry({onStarted(){},onSettled(){}}),providers:{},defaultCwd:process.env.CONCIERGE_STATE_DIR!,wake(){},capabilityClient:client,thesaurusContext:async()=>''});
+ const host=new SessionExecutionHost({instanceId:'lab-fixture',registry:new ActiveTurnDispatchRegistry({onStarted(){},onSettled(){}}),providers:{},defaultCwd:process.env.CONCIERGE_STATE_DIR!,wake(){},capabilityClient:client,thesaurusContext:async()=>'',whereaboutsContext:async()=>null});
  const bClaim=claimNextQueuedTurn('lab-fixture')!;assert.equal(bClaim.session_id,second.id);
  const bExecution=host.run(bClaim);await providerEntered;
  const bInput=getAcceptedSessionInput(bClaim.accepted_input_id)!,bRun=nativeRunId(bClaim.turn_id);

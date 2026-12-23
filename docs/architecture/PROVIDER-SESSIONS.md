@@ -970,6 +970,19 @@ Behind that, the test preload (`bot/tests/preload.ts`) points every Thinkering c
 lookup at a scratch socket nothing listens on and removes the network entrance variables, so a
 test that forgets the fixed context gets the "could not be read" line, never his live entries.
 
+### Where he is now, in every turn
+
+Beside the thesaurus read, `bot/src/whereabouts-context.ts` reads Thinkering's `GET /about-tejas`
+("what is true about Tejas now", built from his trip checklists) through the same transport
+(`thinkeringTurnRead`: local socket, 1.5 s; `ssh remote-box` from the Mac, 6 s). Up to three
+facts whose source is `trip checklist` go first in the per-turn context, before the thesaurus,
+under one header: `Where Tejas is now (thnkr.ing, his trip checklists): …`. The sentences are
+Thinkering's (he is in Dallas until a date and his New York routine does not apply; or he is at
+home in New York). Vault standing facts are not copied, because searches already match them. A
+failed or empty read adds nothing, since a guessed place is worse than none, and logs
+`whereabouts_turn_context_unavailable`. Asked for on 2026-12-23 after an agent flagged his New
+York gym slot while he was in Dallas. Native-turn tests pass a fixed empty whereabouts context.
+
 ### Resuming with a selected provider
 
 `post`, `resume`, and `upload` accept `--provider <alias>`; [the router runbook](../runbooks/ROUTER-ACTIONS.md) gives syntax. A selected new request owns an isolated session, including in shared-session channels. A same-provider resume stays in its native session and queues a separate turn with the selected model. It cannot become steering that silently keeps the old model.

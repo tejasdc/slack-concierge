@@ -27,14 +27,14 @@ beforeEach(async()=>{
     history:async()=>({messages:[{id:'message-before',role:'assistant',content:'native history',tool:null,phase:null,turnId:'cutoff'}],nextCursor:null}),
     fork:async input=>{forks.push(input);return {text:'native child',sessionUUID:'distinct-child',toolsUsed:[]};},
     run:async input=>{runs.push(input);input.onProviderThreadStarted?.(input.sessionUUID??'native-thread');input.onProviderTurnStarted?.('native-turn');input.onInputAcknowledged?.();input.onProviderTerminal?.();return {text:'',sessionUUID:input.sessionUUID??'native-thread',providerTurnId:'native-turn',toolsUsed:[]};}};
-  host=new SessionExecutionHost({instanceId:'owner',registry:registry(),providers:{codex:provider},defaultCwd:'/tmp',wake:()=>{},thesaurusContext:fixtureThesaurusContext});
+  host=new SessionExecutionHost({instanceId:'owner',registry:registry(),providers:{codex:provider},defaultCwd:'/tmp',wake:()=>{},thesaurusContext:fixtureThesaurusContext,whereaboutsContext:async()=>null});
 });
 afterEach(()=>{clear();unlock();});
 async function request(owner:SessionOwner,path:string,body?:unknown){const response=await owner.handle(new Request(`http://owner/sessions/v1/${path}`,body===undefined?{}:{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}));expect(response).not.toBeNull();return {status:response!.status,body:await response!.json()};}
 function bound(){const session=createNativeSession('codex',{title:'Original',cwd:'/tmp',project:'original-project'});bindSessionProvider(session.id,'codex','original-thread');return getSessionById(session.id)!;}
 async function execute(){const claim=claimNextQueuedTurn('owner')!;expect(claim).not.toBeNull();await host.run(claim);return claim;}
 function uncertainChat(client:SessionCapabilityClient){
-  host=new SessionExecutionHost({instanceId:'owner',registry:registry(),providers:{},capabilityClient:client,defaultCwd:'/tmp',wake:()=>{},thesaurusContext:fixtureThesaurusContext});
+  host=new SessionExecutionHost({instanceId:'owner',registry:registry(),providers:{},capabilityClient:client,defaultCwd:'/tmp',wake:()=>{},thesaurusContext:fixtureThesaurusContext,whereaboutsContext:async()=>null});
   const created=host.owner.create({clientActionId:randomUUID(),provider:'chatgpt',purpose:'chat',firstInput:{text:'only once'}});
   registerProcessInstance('dead',4321,'previous-boot','5678');
   const claim=claimNextQueuedTurn('dead')!,operation=getAcceptedSessionInput(claim.accepted_input_id!)!;
@@ -288,7 +288,7 @@ test('ChatGPT admission pins the shared executor final prompt including interrup
     actual.onProviderThreadStarted?.('original-browser');actual.onProviderTurnStarted?.('browser-turn');actual.onInputAcknowledged?.();actual.onProviderTerminal?.();
     return {text:'pinned answer',sessionUUID:'original-browser',providerTurnId:'browser-turn',toolsUsed:[]};
   }});
-  host=new SessionExecutionHost({instanceId:'owner',registry:registry(),providers:{},capabilityClient:client,defaultCwd:'/tmp',wake:()=>{},thesaurusContext:fixtureThesaurusContext});
+  host=new SessionExecutionHost({instanceId:'owner',registry:registry(),providers:{},capabilityClient:client,defaultCwd:'/tmp',wake:()=>{},thesaurusContext:fixtureThesaurusContext,whereaboutsContext:async()=>null});
   const accepted=host.owner.submit(`concierge:${session.id}`,{clientActionId:randomUUID(),text:'current request'});await execute();
   expect(effects).toBe(1);expect(host.owner.receipt(getAcceptedSessionInput(accepted.operation.operationId)!)).toMatchObject({state:'completed',result:'pinned answer'});
 });
@@ -360,7 +360,7 @@ test.each(['failed','canceled'] as const)('reconcile settles explicit native %s 
 
 test('Claude fork uses the exact native message boundary rather than a turn alias',async()=>{
   provider.id='claude-code';provider.capabilities!.forkBoundary='message';
-  host=new SessionExecutionHost({instanceId:'owner',registry:registry(),providers:{'claude-code':provider},defaultCwd:'/tmp',wake:()=>{},thesaurusContext:fixtureThesaurusContext});
+  host=new SessionExecutionHost({instanceId:'owner',registry:registry(),providers:{'claude-code':provider},defaultCwd:'/tmp',wake:()=>{},thesaurusContext:fixtureThesaurusContext,whereaboutsContext:async()=>null});
   const session=createNativeSession('claude-code',{cwd:'/tmp',summary:'Claude fork boundary fixture'});bindSessionProvider(session.id,'claude-code','original-claude');
   const rejected=host.owner.fork(`concierge:${session.id}`,{clientActionId:randomUUID(),boundary:'cutoff'});await execute();
   expect(host.owner.receipt(getAcceptedSessionInput(rejected.operation.operationId)!).state).toBe('failed');expect(forks).toHaveLength(0);
