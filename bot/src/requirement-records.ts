@@ -15,6 +15,8 @@ import {awaitingOutside} from './storage-observation';
  */
 export type RecordCatalogue={
   id:string;title:string;link?:string|null;path?:string|null;closable:boolean;
+  /** Set by Concierge when a request claims only some of this record's items. */
+  scoped?:boolean;
   counts:{open:number;delivered:number;'not-delivered':number;withdrawn:number};
   unreconciled:string[];
   sources:{id:string;source?:string;sourceAt?:string|null;filedBy?:string|null;reconciled?:unknown;text?:string}[];
@@ -108,11 +110,63 @@ export async function readRequestRecords(ids:string[],topic:string|null):Promise
   return [...found.values()];
 }
 
+/** A requirement item id, as thnkr.ing names one; a record id is anything else. */
+export const isItemId=(id:string)=>id.startsWith('requirement:');
+
+/**
+ * A record narrowed to the items a request claims. A narrow request (a sub-task, a retry) answers for
+ * its own items only; whole-record acceptance, including reconciling the kept captures, stays with
+ * the request that claims the record whole (2026-12-22, phone OS thread: a build retry and the N15
+ * sub-task were each held to all 106 items of the phone record because a record could only be
+ * claimed whole).
+ */
+export function scopedRecord(record:RecordCatalogue,items:string[]):RecordCatalogue{
+  const claimed=record.items.filter(item=>items.includes(item.id));
+  const counts={open:0,delivered:0,'not-delivered':0,withdrawn:0};
+  for(const item of claimed)if(item.state in counts)counts[item.state as keyof typeof counts]++;
+  return {...record,scoped:true,items:claimed,counts,unreconciled:[],sources:[],closable:claimed.length>0&&counts.open===0&&counts['not-delivered']===0};
+}
+
+/** The claimed items of each narrowed record, as a request stores them. */
+export function requirementScopes(records:RecordCatalogue[]):Record<string,string[]>{
+  return Object.fromEntries(records.filter(record=>record.scoped).map(record=>[record.id,record.items.map(item=>item.id).sort()]));
+}
+
+/**
+ * Why a narrow request may not claim a record its parent already claims whole. Naming the parent's
+ * record again would hold a retry or one sub-task to every requirement of the feature.
+ */
+export function wholeRecordRefusal(parents:Map<string,string>):string{
+  const named=[...parents].map(([record,request])=>`${record} (already claimed whole by open request ${request})`).join('; ');
+  return `This request names a whole requirement record that work you are part of already claims: ${named}. Whole-record acceptance stays with that request. Nothing was sent. `
+    +'Name only the requirements this request delivers (--requirements <record id> --requirements <requirement id> ..., ids from router-actions.sh requirements show <record>), '
+    +'or for operational work such as a retry, build or check: --requirements none --requirements-why "<supports request ...>". '
+    +'If this request really takes over the whole record, add --whole-record-why "<why this request, not the parent, must deliver every requirement>".';
+}
+
+/** Each named item must belong to a named record; returns the claimed items per record (absent = whole). */
+export function itemScopes(records:RecordCatalogue[],items:string[]):Map<string,string[]>{
+  const scopes=new Map<string,string[]>();
+  for(const item of items){
+    const owner=records.find(record=>record.items.some(entry=>entry.id===item));
+    if(!owner)throw new Error(`Requirement item ${item} is not in any record this request names. Name its record too (--requirements <record id> --requirements ${item}).`);
+    scopes.set(owner.id,[...(scopes.get(owner.id)??[]),item]);
+  }
+  return scopes;
+}
+
+/** Records as a request carries them: whole, or narrowed to its claimed items. */
+export function claimedRecords(records:RecordCatalogue[],items:string[]):RecordCatalogue[]{
+  if(!items.length)return records;
+  const scopes=itemScopes(records,items);
+  return records.map(record=>scopes.has(record.id)?scopedRecord(record,scopes.get(record.id)!):record);
+}
+
 /** Reads a request's records for the reply check: thnkr.ing being unreachable is a state, never a pass. */
-export async function readRequirementState(ids:string[],topic:string|null):Promise<RequirementState|null>{
+export async function readRequirementState(ids:string[],topic:string|null,items:string[]=[]):Promise<RequirementState|null>{
   if(!ids.length&&!topic)return null;
   try{
-    const records=await readRequestRecords(ids,topic);
+    const records=claimedRecords(await readRequestRecords(ids,topic),items);
     return records.length?{available:true,records}:null;
   }catch(error){return {available:false,reason:error instanceof Error?error.message:'thnkr.ing could not be read'};}
 }
@@ -125,6 +179,7 @@ export function deliveryBlock(records:RecordCatalogue[]):string{
   const lines=['REQUIREMENT RECORDS this work carries. These are Tejas\'s own words for this feature, read from thnkr.ing now; build to them, not to a summary. Your own checks do not close this work: the record does.'];
   for(const record of records){
     lines.push('',`Record "${record.title}" (${record.id}) · ${linkOf(record)}`);
+    if(record.scoped)lines.push(`This request claims only the ${record.items.length} requirement${record.items.length===1?'':'s'} below; the rest of the record, and reconciling its kept captures, stay with the request that claims it whole.`);
     if(record.items.length){
       lines.push('Requirements, verbatim:');
       for(const item of record.items)lines.push(`- ${item.id} [${item.state}]${item.source?` (source ${item.source})`:''}: ${item.words}`);
@@ -174,5 +229,6 @@ export function declinedBlock(why:string):string{
 /** Why a work request in a thread with requirement records is refused until it declares which it delivers. */
 export function threadRecordsRefusal(records:RecordCatalogue[]):string{
   return `This thread has requirement records: ${records.map(record=>`"${record.title}" (${record.id})`).join('; ')}. A work request in it must say which it delivers; nothing is inherited. Nothing was sent. `
-    +'Add --requirements <record id> for each record this work delivers (any subset), or, for side work such as a review, sweep or question, --requirements none --requirements-why "<why this work delivers none of them>".';
+    +'Add --requirements <record id> for each record this work delivers in full; for part of a record (one sub-task), add the record and each requirement it delivers: --requirements <record id> --requirements <requirement id> ... (ids from router-actions.sh requirements show <record>); '
+    +'or, for side or operational work such as a review, sweep, question, retry or build that supports another request, --requirements none --requirements-why "<why this work delivers none of them>".';
 }

@@ -462,7 +462,20 @@ compressed into one-line titles, built to the titles, and closed on the builder'
   thread inherited that feature's record and could only close as failed (Tejas's requirement-record
   decision, 2026-11-16). Closing reads exactly the stored ids, fresh; a request open before this
   keeps what it stored.
-- `router-actions.sh sessions requirements <request-id> (--requirements <record> ... | --requirements none
+- A request claims only what its own work delivers. To take part of a record (one sub-task), name
+  the record and each requirement id it delivers: `--requirements <record> --requirements
+  requirement:<id> ...` (ids from `requirements show`). Its builder sees only those requirements,
+  and its completed reply is judged on them alone; the record's other requirements and the
+  reconciling of its kept captures stay with the request that claims it whole. A requirement id
+  whose record is not named is refused. An ask that names a record whole is refused when an open
+  work request the sender holds or sent already claims that record whole: whole-record acceptance
+  stays with that parent, and the refusal offers the item form, or `--requirements none` for
+  operational work (a retry, a build, a check) that supports it. `--whole-record-why "<reason>"`
+  is the explicit hand-over of the whole record. Why: on 2026-12-22 in the phone OS thread a
+  build retry (c406c0a2) and the N15 sub-task (301b5ac8) were each sent claiming all 106 phone
+  requirements because the refusal offered only "the whole record" or "none"; the sub-task
+  returned failed though its own fixture was verified.
+- `router-actions.sh sessions requirements <request-id> (--requirements <record> ... [--requirements requirement:<id> ...] | --requirements none
   --requirements-why "<reason>") --source-input … --source-run … --action-id A` lets the session that
   sent an open request replace its stored declaration (for a request made before declarations existed
   that still holds an inherited record). The receiving agent cannot use it, so a builder cannot drop
