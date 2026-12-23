@@ -17,7 +17,7 @@ const clear=()=>{for(const table of ['session_owner_events','session_communicati
 const provider=(terminalConfirmed:boolean):AgentProvider=>({id:'codex',fork:async()=>{throw new Error('not called');},run:async()=>{calls++;throw new ProviderDispatchError({message:'Retained native provider refusal',failureClass:'parked_terminal',terminalConfirmed});}});
 beforeEach(async()=>{
   unlock=await acquireDatabaseTestLock();clear();calls=0;
-  host=new SessionExecutionHost({instanceId:'attention-owner',registry:new ActiveTurnDispatchRegistry({onStarted:()=>{},onSettled:()=>{}}),providers:{codex:provider(true)},defaultCwd:'/tmp',wake:()=>{},thesaurusContext:fixtureThesaurusContext,whereaboutsContext:async()=>null});
+  host=new SessionExecutionHost({instanceId:'attention-owner',registry:new ActiveTurnDispatchRegistry({onStarted:()=>{},onSettled:()=>{}}),providers:{codex:provider(true)},defaultCwd:'/tmp',wake:()=>{},thesaurusContext:fixtureThesaurusContext});
   detach=installSessionProjection(host.owner);
 });
 afterEach(()=>{detach();clear();unlock();});

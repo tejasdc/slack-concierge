@@ -82,7 +82,7 @@ const instanceId=randomUUID(),identity=currentProcessIdentity();registerProcessI
 let stopping=false,active=0,starts=0,refusedOverBudget=0;
 const claimed=new Set<number>(),running=new Map<number,number>();
 const registry=new ActiveTurnDispatchRegistry({onStarted(){},onSettled(){}});
-const host=new SessionExecutionHost({instanceId,registry,providers,defaultCwd:'/root/workspace',capabilitySocket,wake(){},thesaurusContext:async()=>'',whereaboutsContext:async()=>null});
+const host=new SessionExecutionHost({instanceId,registry,providers,defaultCwd:'/root/workspace',capabilitySocket,wake(){},thesaurusContext:async()=>''});
 // Account switching is host-wide upkeep and must not run in this disposable owner.
 (host as any).stopCodexMoves();
 const owner=host.owner;
