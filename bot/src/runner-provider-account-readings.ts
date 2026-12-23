@@ -3,7 +3,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { runnerAccountHomes, runnerLiveRootMirror } from "./runner-provider-accounts";
-import { accountFolderRoot, claudeAccountFolders } from "./account-home-resolver";
+import { accountFolderRoot, claudeAccountFolders, liveRootOrphans } from "./account-home-resolver";
 import { claudeHomeKeychainMayHoldLogin } from "./claude-keychain";
 import { CLAUDE_TOKEN_USAGE_UNKNOWN, claudeHomeHasFileSignIn, claudeHomeRecordedAccount, claudeTokenRecord, usableClaudeToken,
   type ClaudeTokenRecord } from "./claude-token-login";
@@ -72,6 +72,11 @@ async function readCodex(): Promise<ProviderUsage> {
   const mirror = runnerLiveRootMirror("codex");
   const homes = runnerAccountHomes("codex").map(entry =>
     mirror && entry.account === mirror.account ? { account: entry.account, home: mirror.liveRoot } : entry);
+  // A switch moves the chosen login out of its account folder into the live root, so that account
+  // then has no folder login at all; read it from the live root instead of dropping it. On
+  // 2026-12-23 the automatic move onto the Gmail account made it vanish from Accounts.
+  for (const orphan of liveRootOrphans("codex"))
+    if (!homes.some(entry => entry.account === orphan.label)) homes.push({ account: orphan.label, home: orphan.liveRoot });
   const accounts: AccountUsage[] = [];
   for (const { account: label, home } of homes) {
     try {
