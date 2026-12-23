@@ -219,7 +219,7 @@ try {
    run:(actual:any)=>{const onStarted=actual.onProviderTurnStarted;return runCodexTurn({...actual,
      onProviderTurnStarted:(id:string)=>{onStarted?.(id);markProviderTurnRecorded();},applicationInstructions:actual.systemPrompt});},
    fork:async()=>{throw new Error('fork is outside this fixture');}}},
-   defaultCwd:workspace,wake:()=>{},thesaurusContext:async()=>'',custodyClientFactory:relayMode?undefined:()=>newCustodyClient,custodyObserveProcesses:async threadId=>{
+   defaultCwd:workspace,wake:()=>{},thesaurusContext:async()=>'',whereaboutsContext:async()=>null,custodyClientFactory:relayMode?undefined:()=>newCustodyClient,custodyObserveProcesses:async threadId=>{
      assert.equal(typeof threadId,'string');return [];
    }});
  stopHost=()=>host.stop();

@@ -84,7 +84,7 @@ describe("native turn restart recovery", () => {
     scheduleWorkingReactionCleanup: forbidSlack,
   };
   const host = () => new SessionExecutionHost({ instanceId: "replacement-runtime", providers: {}, defaultCwd: "/tmp",
-    registry: new ActiveTurnDispatchRegistry({ onStarted: () => {}, onSettled: () => {} }), wake: () => {},thesaurusContext:fixtureThesaurusContext });
+    registry: new ActiveTurnDispatchRegistry({ onStarted: () => {}, onSettled: () => {} }), wake: () => {},thesaurusContext:fixtureThesaurusContext,whereaboutsContext:async()=>null });
   const recover = (overrides: Partial<TurnRecoveryServices> = {}, extra: Record<string, unknown> = {}) => reconcileRecoverableTurns({
     client: null, nativeOnly: true, instanceId: "replacement-runtime", isOwnerAlive: () => false,
     services: { ...services, ...overrides }, ...extra,

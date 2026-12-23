@@ -63,7 +63,7 @@ async function child(){
  // names it reasoning_effort. On 2026-11-17 the check read a field that does not exist and refused
  // every Codex voice with an effort (concierge:9996).
  {const {SessionExecutionHost}=await import('../src/session-execution-host'),{ActiveTurnDispatchRegistry}=await import('../src/turn-dispatch-seams');
-  const admitting=new SessionExecutionHost({instanceId:'lab-fixture',registry:new ActiveTurnDispatchRegistry({onStarted(){},onSettled(){}}),providers:{},defaultCwd:process.env.CONCIERGE_STATE_DIR!,wake(){},thesaurusContext:async()=>''});
+  const admitting=new SessionExecutionHost({instanceId:'lab-fixture',registry:new ActiveTurnDispatchRegistry({onStarted(){},onSettled(){}}),providers:{},defaultCwd:process.env.CONCIERGE_STATE_DIR!,wake(){},thesaurusContext:async()=>'',whereaboutsContext:async()=>null});
   const row=db.query('SELECT * FROM sessions WHERE id=?').get(first.id) as any,accepted=getAcceptedSessionInput(firstClaim.accepted_input_id)!;
   assert.equal(codingFacts.participant.reasoningEffort,'low','the Codex voice carries an explicit effort');
   (admitting as any).retainAdmission(firstClaim,accepted,row,{prompt:'admission check',cwd:process.env.CONCIERGE_STATE_DIR,additionalDirs:[],
@@ -89,7 +89,7 @@ async function child(){
  (client as any).start=async(run:any)=>{providerStarts++;const binding={accountScope:'fixture-account',sessionId:'fixture-chatgpt-conversation'};
   return {runId:run.runId,state:'completed',acknowledgedAt:new Date().toISOString(),nativeBinding:binding,error:null,
    result:{state:'completed',text:'Original tool-free ChatGPT answer.\nExact second line.',sessionId:binding.sessionId,turnId:'fixture-native-turn',nativeBinding:binding,error:null}};};
- const host=new SessionExecutionHost({instanceId:'lab-fixture',registry:new ActiveTurnDispatchRegistry({onStarted(){},onSettled(){}}),providers:{},defaultCwd:process.env.CONCIERGE_STATE_DIR!,wake(){},capabilityClient:client,thesaurusContext:async()=>''});
+ const host=new SessionExecutionHost({instanceId:'lab-fixture',registry:new ActiveTurnDispatchRegistry({onStarted(){},onSettled(){}}),providers:{},defaultCwd:process.env.CONCIERGE_STATE_DIR!,wake(){},capabilityClient:client,thesaurusContext:async()=>'',whereaboutsContext:async()=>null});
  const chatClaim=claimNextQueuedTurn('lab-fixture')!;assert.equal(chatClaim.session_id,second.id);
  await host.run(chatClaim);
  const actual=db.query('SELECT status,agent_text,provider_input_acknowledged_at FROM turns WHERE id=?').get(chatClaim.turn_id) as any;

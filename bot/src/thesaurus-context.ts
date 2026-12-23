@@ -18,10 +18,10 @@ const UNREAD = 'Tejas’s own thesaurus (his meanings for his terms) could not b
 // so a turn whose lookup failed still says how to reach the thesaurus once one has succeeded.
 let lastLookup:string|null=null;
 
-function overSocket(body:Buffer):Promise<string>{
+function overSocket(path:string,body:Buffer|null):Promise<string>{
   return new Promise((resolve,reject)=>{
-    const request=thinkeringRequest('/thesaurus/mentions',{method:'POST',timeout:LOCAL_MS,
-      headers:{'content-type':'application/json','content-length':body.length}},response=>{
+    const request=thinkeringRequest(path,{method:body?'POST':'GET',timeout:LOCAL_MS,
+      headers:body?{'content-type':'application/json','content-length':body.length}:{}},response=>{
       const chunks:Buffer[]=[];let size=0;
       response.on('data',chunk=>{const part=Buffer.from(chunk as Uint8Array);size+=part.length;if(size>LIMIT)response.destroy(new Error('too large'));else chunks.push(part);});
       response.once('error',reject);
@@ -29,21 +29,28 @@ function overSocket(body:Buffer):Promise<string>{
     });
     request.once('timeout',()=>request.destroy(new Error('timeout')));
     request.once('error',reject);
-    request.end(body);
+    request.end(body??undefined);
   });
 }
 
-function overSsh(body:Buffer):Promise<string>{
+function overSsh(path:string,body:Buffer|null):Promise<string>{
   return new Promise((resolve,reject)=>{
+    const send=body?' -H content-type:application/json --data-binary @-':'';
     const child=spawn('ssh',['-o','BatchMode=yes','-o','ConnectTimeout=4','remote-box',
-      `curl -sf --max-time 3 --unix-socket ${SOCKET} -H content-type:application/json --data-binary @- http://x/thesaurus/mentions`],{stdio:['pipe','pipe','ignore']});
+      `curl -sf --max-time 3 --unix-socket ${SOCKET}${send} http://x${path}`],{stdio:[body?'pipe':'ignore','pipe','ignore']});
     const chunks:Buffer[]=[];let size=0;
     const timer=setTimeout(()=>{child.kill('SIGKILL');reject(new Error('timeout'));},MAC_MS);
-    child.stdout.on('data',chunk=>{const part=Buffer.from(chunk as Uint8Array);size+=part.length;if(size<=LIMIT)chunks.push(part);});
+    child.stdout!.on('data',chunk=>{const part=Buffer.from(chunk as Uint8Array);size+=part.length;if(size<=LIMIT)chunks.push(part);});
     child.once('error',error=>{clearTimeout(timer);reject(error);});
     child.once('close',code=>{clearTimeout(timer);code===0?resolve(Buffer.concat(chunks).toString('utf8')):reject(new Error(`exit ${code}`));});
-    child.stdin.end(body);
+    if(body)child.stdin!.end(body);
   });
+}
+
+/** One bounded read from thnkr.ing for a turn's context (GET without a body, POST JSON with one). The server reads its local
+ * socket; the Mac crosses SSH to the server, where thnkr.ing runs. Every per-turn read shares this transport. */
+export function thinkeringTurnRead(path:string,body:Buffer|null=null):Promise<string>{
+  return process.platform==='darwin'?overSsh(path,body):overSocket(path,body);
 }
 
 /** The thesaurus paragraph for this turn's words; never throws and never holds a turn past its bound. `author` is the input's
@@ -52,7 +59,7 @@ export async function thesaurusTurnContext(text:string,author:string):Promise<st
   const started=Date.now();
   try{
     const body=Buffer.from(JSON.stringify({text,author}));
-    const answer=JSON.parse(await (process.platform==='darwin'?overSsh(body):overSocket(body))) as {context?:unknown;mentions?:unknown[];lookup?:unknown};
+    const answer=JSON.parse(await thinkeringTurnRead('/thesaurus/mentions',body)) as {context?:unknown;mentions?:unknown[];lookup?:unknown};
     if(typeof answer.context!=='string'||!answer.context.trim())throw new Error('no context');
     if(typeof answer.lookup==='string'&&answer.lookup.trim())lastLookup=answer.lookup;
     log('info','thesaurus_turn_context',{mentions:Array.isArray(answer.mentions)?answer.mentions.length:0,ms:Date.now()-started});
