@@ -106,7 +106,7 @@ async function withRequirementState(input:any,sessions:SessionCommunicationCoord
   const retained=sessions.retainedReplyRequirements(rest);
   if(retained!==undefined)return {...rest,requirements_state:retained};
   const refs=sessions.requirementRefs(rest.request_id);
-  const state=refs?await readRequirementState(refs.ids,refs.topic):null;
+  const state=refs?await readRequirementState(refs.ids,refs.topic,refs.items):null;
   return {...rest,requirements_state:state};
 }
 

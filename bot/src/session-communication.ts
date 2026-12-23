@@ -101,7 +101,7 @@ import {acceptHandoff,handoffObligations,proposeHandoff,reconcileWithdrawnHandof
 import {askAsideOnce} from './session-asides';
 import {awaitingOutside} from './storage-observation';
 import {earlierWorkFor,type EarlierWork} from './request-history';
-import {closingRefusal,declinedBlock,deliveryBlock,outcomeLines,readRequestRecords,readTopicRecords,threadRecordsRefusal,type RequirementState} from './requirement-records';
+import {type RecordCatalogue,claimedRecords,closingRefusal,declinedBlock,deliveryBlock,isItemId,outcomeLines,readRequestRecords,readTopicRecords,threadRecordsRefusal,wholeRecordRefusal,type RequirementState} from './requirement-records';
 import {withBefore} from './reply-before';
 import { isHisChatGpt,parseProviderSelector,resolveProviderSelector,chatgptProjectThinking } from './aliases';
 import {humanChoseChatGptEffort,humanChoseProvider,humanChoseThinkingModel} from './model-escalation-custody';
@@ -1954,13 +1954,48 @@ export class SessionCommunicationCoordinator {
         return !['done', 'error', 'cancelled'].includes(turn.status) || awaitingBankedContinuation(turn.id);
     }
     /** The requirement records a request declared when it was created. The route reads their states fresh; nothing is inherited from its thread. */
-    requirementRefs(requestId:string):{ids:string[];topic:string|null}|null {
+    requirementRefs(requestId:string):{ids:string[];items:string[];topic:string|null}|null {
         const row=db.query('SELECT payload_json,topic_root_input_id FROM session_communication_requests WHERE request_id=?').get(requestId) as {payload_json:string;topic_root_input_id:string|null}|null;
         if(!row)return null;
-        const payload=JSON.parse(row.payload_json) as {requirements?:unknown;requestedEffect?:string};
+        const payload=JSON.parse(row.payload_json) as {requirements?:unknown;requirementItems?:unknown;requestedEffect?:string};
         if(payload.requestedEffect!=='work')return null;
-        const ids=Array.isArray(payload.requirements)?payload.requirements.filter((id):id is string=>typeof id==='string'):[];
-        return {ids,topic:null};
+        const strings=(value:unknown)=>Array.isArray(value)?value.filter((id):id is string=>typeof id==='string'):[];
+        return {ids:strings(payload.requirements),items:strings(payload.requirementItems),topic:null};
+    }
+    /**
+     * Open work requests this session holds or has sent that already claim one of these records
+     * whole. Whole-record acceptance belongs to that parent: a retry or sub-task sent from it claims
+     * its own items, or none, unless the sender says why it hands over the whole record (2026-12-22:
+     * c406c0a2 and 301b5ac8 were each sent from work whose own request already held the phone record).
+     */
+    private async wholeRecordParents(session:number,records:string[],except?:string):Promise<Map<string,string>>{
+        const found=new Map<string,string>();
+        if(!records.length)return found;
+        const rows=db.query(`SELECT request_id,payload_json FROM session_communication_requests
+            WHERE (target_session_id=? OR source_session_id=?) AND outcome IS NULL
+              AND json_extract(payload_json,'$.requestedEffect')='work'
+              AND json_extract(payload_json,'$.requirements') IS NOT NULL
+            ORDER BY created_at_ms`).all(session,session) as {request_id:string;payload_json:string}[];
+        for(const row of rows){
+            if(row.request_id===except)continue;
+            const payload=JSON.parse(row.payload_json) as {requirements?:unknown;requirementItems?:unknown};
+            const strings=(value:unknown)=>Array.isArray(value)?value.filter((id):id is string=>typeof id==='string'):[];
+            const stored=strings(payload.requirements),items=strings(payload.requirementItems);
+            // A request stores records as its sender typed them (an id or a name) and the items it
+            // claimed without their record; when either could hide a match, read the parent's records
+            // so the comparison is by canonical id. An unreadable parent refuses the ask (fails closed).
+            const byName=stored.filter(id=>!/^list:[0-9a-f]+$/.test(id));
+            if(!byName.length&&!stored.some(id=>records.includes(id)))continue;
+            let whole=stored;
+            if(byName.length||items.length){
+                let claimed:RecordCatalogue[];
+                try{claimed=claimedRecords(await readRequestRecords(stored,null),items);}
+                catch(error){throw new Error(`Could not check whether open request ${row.request_id} already claims this record whole (${error instanceof Error?error.message:'thnkr.ing could not be read'}). Nothing was sent; retry when thnkr.ing answers.`);}
+                whole=claimed.filter(record=>!record.scoped).map(record=>record.id);
+            }
+            for(const id of whole)if(records.includes(id)&&!found.has(id))found.set(id,row.request_id);
+        }
+        return found;
     }
     private row(id: string): RequestRow {
         const row = db.query('SELECT * FROM session_communication_requests WHERE request_id=?').get(id) as RequestRow | null;
@@ -2039,7 +2074,7 @@ export class SessionCommunicationCoordinator {
      * declaration and the reason stay in the request's history. Built for requests made before
      * declarations existed, which still carried a record inherited from their thread.
      */
-    async redeclareRequirements(input:{source:CommunicationSource;request_id:string;action_id:string;requirements:string[];requirements_why?:string}) {
+    async redeclareRequirements(input:{source:CommunicationSource;request_id:string;action_id:string;requirements:string[];requirements_why?:string;whole_record_why?:string}) {
         const actor=this.fenced(this.actor(input.source));
         action(input.action_id);
         const row=this.row(input.request_id);
@@ -2047,27 +2082,40 @@ export class SessionCommunicationCoordinator {
             throw new Error('Only the session that sent this request can change which requirement records it delivers; the receiving agent cannot drop its own requirements.');
         if(row.outcome)throw new Error('This request is already settled; its requirement declaration can no longer change.');
         const declaresNone=input.requirements.some(id=>id.trim()==='none');
-        const ids=[...new Set(input.requirements.map(id=>id.trim()).filter(id=>id&&id!=='none'))].sort();
+        const named=[...new Set(input.requirements.map(id=>id.trim()).filter(id=>id&&id!=='none'))].sort();
+        const ids=named.filter(id=>!isItemId(id)),items=named.filter(isItemId);
         const why=(input.requirements_why??'').trim();
-        if(declaresNone&&ids.length)throw new Error('--requirements none cannot be combined with record ids.');
+        if(declaresNone&&named.length)throw new Error('--requirements none cannot be combined with record ids.');
         if(declaresNone&&!saysSomething(why))throw new Error('--requirements none needs --requirements-why "<why this work delivers none of the thread\'s requirement records>".');
-        if(!declaresNone&&!ids.length)throw new Error('Name the records this request delivers, or declare none with a reason.');
+        if(!declaresNone&&!named.length)throw new Error('Name the records this request delivers, or declare none with a reason.');
         if(!declaresNone&&input.requirements_why!==undefined)throw new Error('--requirements-why belongs to --requirements none.');
-        if(ids.length){
-            try{await readRequestRecords(ids,null);}
+        const wholeWhy=(input.whole_record_why??'').trim();
+        if(input.whole_record_why!==undefined&&(!saysSomething(wholeWhy)||!ids.length))throw new Error('--whole-record-why needs a reason in words and a whole record named.');
+        let claimed:RecordCatalogue[]=[];
+        if(named.length){
+            try{claimed=claimedRecords(await readRequestRecords(ids,null),items);}
             catch(error){throw new Error(`${error instanceof Error?error.message:'The requirement record could not be read.'} Nothing was changed.`);}
+        }
+        // Re-declaring is held to the same rule as asking: a record the sender's other open work
+        // already claims whole is not taken over here without saying why.
+        const wholeClaims=claimed.filter(record=>!record.scoped).map(record=>record.id);
+        if(wholeClaims.length&&!wholeWhy){
+            const parents=await this.wholeRecordParents(actor.session,wholeClaims,input.request_id);
+            if(parents.size)throw new Error(wholeRecordRefusal(parents).replace('Nothing was sent.','Nothing was changed.'));
         }
         const current=this.row(input.request_id);
         const payload=JSON.parse(current.payload_json??'{}') as Record<string,unknown>;
         const history=Array.isArray(payload.requirementsHistory)?payload.requirementsHistory as {actionId?:string}[]:[];
-        if(history.some(entry=>entry.actionId===input.action_id))return {request_id:current.request_id,requirements:payload.requirements??[],none:payload.requirementsNone??null,duplicate:true};
+        if(history.some(entry=>entry.actionId===input.action_id))return {request_id:current.request_id,requirements:payload.requirements??[],items:payload.requirementItems??[],none:payload.requirementsNone??null,duplicate:true};
         history.push({actionId:input.action_id,at:new Date(this.now()).toISOString(),by:`concierge:${actor.session}`,
-            before:{requirements:payload.requirements??[],none:payload.requirementsNone??null},after:{requirements:ids,none:declaresNone?why:null}});
+            before:{requirements:payload.requirements??[],items:payload.requirementItems??[],none:payload.requirementsNone??null},after:{requirements:ids,items,none:declaresNone?why:null}});
         if(ids.length)payload.requirements=ids;else delete payload.requirements;
+        if(items.length)payload.requirementItems=items;else delete payload.requirementItems;
+        if(wholeWhy)payload.wholeRecordWhy=wholeWhy;else delete payload.wholeRecordWhy;
         if(declaresNone)payload.requirementsNone=why;else delete payload.requirementsNone;
         payload.requirementsHistory=history;
         db.query('UPDATE session_communication_requests SET payload_json=? WHERE request_id=? AND outcome IS NULL').run(JSON.stringify(payload),current.request_id);
-        return {request_id:current.request_id,requirements:ids,none:declaresNone?why:null,duplicate:false};
+        return {request_id:current.request_id,requirements:ids,items,none:declaresNone?why:null,duplicate:false};
     }
     cancel(input:{source:CommunicationSource;request_id:string;action_id:string;reason?:string}) {
         const actor=this.fenced(this.actor(input.source));
@@ -2398,6 +2446,8 @@ export class SessionCommunicationCoordinator {
         requirements?:string[];
         /** Why a work request in a record thread delivers none of its records (`--requirements none`). */
         requirements_why?:string;
+        /** Why this request takes over a whole record that its sender's own open work already claims whole. */
+        whole_record_why?:string;
         /** Exact work task that needs this ChatGPT answer when this run holds several tasks. */
         for_task?:string;
         /** The original source pair of a frozen ask whose run has ended; `source` is the live run resuming it. */
@@ -2779,17 +2829,23 @@ export class SessionCommunicationCoordinator {
         // words that it delivers none (Tejas, 2026-11-16: a review made in a feature's thread could not
         // close because it inherited that feature's record). `none` is only that declaration.
         const declaresNone=(input.requirements??[]).some(id=>id.trim()==='none');
-        const requirementIds=[...new Set((input.requirements??[]).map(id=>id.trim()).filter(id=>id!=='none'))].sort();
+        // A requirement id (`requirement:…`) next to its record narrows the claim to those items.
+        const namedRequirements=[...new Set((input.requirements??[]).map(id=>id.trim()).filter(id=>id!=='none'))].sort();
+        const requirementIds=namedRequirements.filter(id=>!isItemId(id)),requirementItems=namedRequirements.filter(isItemId);
         const noneWhy=(input.requirements_why??'').trim();
-        if(declaresNone&&requirementIds.length)throw new Error('--requirements none cannot be combined with record ids: name the records this work delivers, or declare none.');
+        const wholeRecordWhy=(input.whole_record_why??'').trim();
+        if(declaresNone&&namedRequirements.length)throw new Error('--requirements none cannot be combined with record ids: name the records this work delivers, or declare none.');
         if(declaresNone&&!saysSomething(noneWhy))throw new Error('--requirements none needs --requirements-why "<why this work delivers none of the thread\'s requirement records>".');
         if(!declaresNone&&input.requirements_why!==undefined)throw new Error('--requirements-why belongs to --requirements none.');
+        if(requirementItems.length&&!requirementIds.length)throw new Error('A requirement id needs its record named too: --requirements <record id> --requirements <requirement id>.');
+        if(input.whole_record_why!==undefined&&!saysSomething(wholeRecordWhy))throw new Error('--whole-record-why needs a reason in words.');
+        if(input.whole_record_why!==undefined&&!requirementIds.length)throw new Error('--whole-record-why belongs to a request that names a whole record.');
         const extraWith=(authorityInputId:string|undefined)=>({...(transcriptReview?{transcriptReview}:{}),...(input.attachments?{attachments:input.attachments}:{}),...(input.evidence?{evidence:input.evidence}:{}),...(input.requestedEffect?{requestedEffect:input.requestedEffect}:{}),...(input.purpose?{purpose:input.purpose}:{}),...(input.providerReason?{providerReason:input.providerReason}:{}),...(input.requestedEffect==='work'&&authorityInputId?{authorityInputId}:{}),...(localMachineNeed?{machineNeed:localMachineNeed}:{}),...(routedFrom?{routedMessage:{sourceInputId:routedFrom.messageId},routedFrom}:{})});
         const extra=extraWith(sender.authorityInputId);
         const encodedWith=(extra:ReturnType<typeof extraWith>)=>JSON.stringify({ ...(requestedRole?{role:requestedRole}:input.provider?{provider:input.provider}:{address:input.address}),
             ...((requestedRole?requestedTitle:title)===undefined?{}:{title:requestedRole?requestedTitle:title}), text: input.text, after,...(pace.length?{pace}:{}),...extra,...(threadRoot?{thread:threadRoot}:{}),
             ...(input.for_task?{forTask:input.for_task}:{}),
-            ...(requirementIds.length?{requirements:requirementIds}:{}),...(declaresNone?{requirementsNone:noneWhy}:{}),
+            ...(requirementIds.length?{requirements:requirementIds}:{}),...(requirementItems.length?{requirementItems}:{}),...(wholeRecordWhy?{wholeRecordWhy}:{}),...(declaresNone?{requirementsNone:noneWhy}:{}),
             ...(input.recovery_of?{recoveryOf:input.recovery_of}:{}),
             ...(input.correction_of?{correctionOf:input.correction_of}:{}),
             ...(input.consult===undefined?{}:{consult:input.consult}),
@@ -2881,8 +2937,14 @@ export class SessionCommunicationCoordinator {
         }
         let requirementRecords:Awaited<ReturnType<typeof readRequestRecords>>=[];
         if(requirementIds.length){
-            try{requirementRecords=await readRequestRecords(requirementIds,null);}
+            try{requirementRecords=claimedRecords(await readRequestRecords(requirementIds,null),requirementItems);}
             catch(error){throw new Error(`${error instanceof Error?error.message:'The requirement record could not be read.'} Nothing was sent.`);}
+            // Records named by name resolve to ids here; a whole claim is checked against the sender's parent work.
+            const wholeClaims=requirementRecords.filter(record=>!record.scoped).map(record=>record.id);
+            if(wholeClaims.length&&!wholeRecordWhy){
+                const parents=await this.wholeRecordParents(live.session,wholeClaims);
+                if(parents.size)throw new Error(wholeRecordRefusal(parents));
+            }
         }
         const requirementText=requirementRecords.length?deliveryBlock(requirementRecords):declaresNone?declinedBlock(noneWhy):'';
         const consultation=historical?await this.dependencies.owner!.prepareConsultation(input.address!,undefined,input.evidence):null;
