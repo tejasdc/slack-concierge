@@ -210,18 +210,39 @@ resent. See [refused agent actions](ACTION-REFUSAL-RETURNS.md).
 
 ### Quiet clock
 
-An open request that works for an Inbox thread (it names a thread root) and whose
-[standing](../contracts/native-inbox.md) is `waiting` or `quiet` wakes its holder after an hour of
-silence, without any agent or the router remembering to. The latest of the request's creation, its
-last progress or final reply, the holder's last turn end and the last wake starts the hour. The owner
-admits one service input to the holder under `request-quiet:<requestId>:<n>` (n counts up; an
-identity is never re-admitted) through the same carrier that follows handoffs for request
-reminders, and records `quiet_reminded_at_ms` on the request so the thread shows when the holder
-was woken. A request that is working or held is looked at again later; one stalled is left to the
-existing stalled path; a holder that cannot receive input is marked stalled so the Inbox router
-reassigns it. Wakes that bring no word do not go on for ever: after the third wake with no progress or final reply on the request since the first of them, the request is stalled with the reason "no word after three hourly reminders", so the Inbox router reassigns it; the count starts again only when the request is seen working or held for real (the wake's own turn does not count) or a request the holder was waiting on settles; a progress reply does not reset it, and the count sits on the request row so restarts and handoffs keep it (`quiet_streak_since_ms`, `quiet_streak_count`). A wait on something itself stuck (every request the holder sent is quiet or stalled, or its watch is gone) is woken at once and then every 15 minutes; only a wait on working or held work keeps the hour. A holder that something already in the system will wake is not quiet: a watch of the holder's own that is accepted or observing, with a deadline still ahead and no gap in its coverage (this request's named watch first, else any), makes the standing `waiting` ("Waiting for a Concierge release" or "something it is watching", `until` the watch's deadline), sends no wake and adds nothing to the streak; the clock looks again at the deadline or in an hour. The owner's stranded-request check counts the same watch. Once the watch fires, fails or expires, or has a gap, the normal rules apply. Nothing is posted into the thread and no phone notice is sent. The hour is
-`QUIET_WAKE_MS`; the sweep runs inside the request reconciliation and re-arms its own timer.
-Design: [request standing](../plans/2026-11-16-request-standing.md).
+An open request that works for an Inbox thread (it names a thread root) wakes its holder once an hour
+until his thread has an update he can read, without any agent or the router remembering to
+([decision: unanswered-threads-raised-within-the-hour]; failure record
+[followed threads silent behind quiet wakes](../incidents/2026-12-24-followed-threads-silent-behind-quiet-wakes.md)).
+The hour runs from the later of the last wake and the last visible post in the thread, or the
+request's creation: any author's post on its root or filed anchor, a final reply's forward included, a
+quiet progress forward excluded (`requestThreadPostMs`). A quiet progress reply, a turn ending or a
+progress event does not move it. The wake applies when the standing is `waiting`, `quiet` or `held`,
+and a live watch of the holder no longer suppresses it; a turn running now (`working`) is left alone,
+and a web chat holder is never woken. The owner admits one service input to the holder under
+`request-quiet:<requestId>:<n>` through the carrier that follows handoffs, and records
+`quiet_reminded_at_ms`. Its text says the thread has had no update for N minutes and gives the exact
+`sessions post --thread <root> --keep-working` command (an update, not the answer, so it never rings
+his phone), or a final reply. A turn that the wake opened cannot declare any outcome but `failed` while
+the request is open until the turn has posted into that thread (a post whose source run is this turn's);
+the refusal names the post command. A held request has at most one such wake queued behind its hold.
+After the third wake with no visible post since the first, the request is stalled ("no thread post after
+three hourly reminders") so the Inbox router reassigns it; the count lives on the request row
+(`quiet_streak_since_ms`, `quiet_streak_count`) and starts again only when a visible post lands after it
+began, when a request the holder was waiting on settles, or when the holder is seen working. A wait on
+something itself stuck is woken at once and then every 15 minutes.
+
+A request held for 30 minutes, or whose holder waits on its own watch for 30 minutes, gets exactly one
+hold wake per hold episode (`HOLD_WAKE_MS`; `hold_since_ms` and `hold_woken_at_ms` on the request row,
+cleared when the request is seen neither held nor watching, so a later hold wakes once again), under
+`request-hold:<requestId>:<n>`. A holder waiting on its own watch receives it; a holder whose next turn is
+itself held would queue it behind the same limit, so its requester receives it, naming the holder. It
+states the hold in the standing's words and asks the agent to route around it (another account, provider
+or model, a handoff, another way), to ask Tejas with a choice card only for what only he can do, or to
+say in his thread why neither is possible. Both wakes share the pacing window (`QUIET_WAKES_PER_WINDOW`
+per `QUIET_WAKE_WINDOW_MS`), and neither posts into the thread itself or sends a phone notice. The
+sweep runs inside the request reconciliation and re-arms its own timer. Design:
+[request standing](../plans/2026-11-16-request-standing.md).
 
 ### Provider-change handoff
 

@@ -85,7 +85,7 @@ import {ProviderCapabilityUnavailableError} from './provider-policy';
 import {codexAccountSwitchReply} from './codex-account-switch-receipt';
 import { log } from './log';
 import { deliverRequestReminder } from './request-reminder-carrier';
-import { QUIET_WAKE_MS, QUIET_WAKES_BEFORE_STALL, QUIET_WAKES_PER_WINDOW, QUIET_WAKE_WINDOW_MS, dependencySettledSince, dependencyStuck, liveWatchOf, quietWakeText, requestLastWordMs, requestStanding } from './request-standing';
+import { HOLD_WAKE_MS, QUIET_WAKE_MS, QUIET_WAKES_BEFORE_STALL, QUIET_WAKES_PER_WINDOW, QUIET_WAKE_WINDOW_MS, dependencySettledSince, dependencyStuck, holdWakeText, liveWatchOf, quietWakeText, requestStanding, requestThreadPostMs, requestThreadRoots, runPostedIntoRequestThread } from './request-standing';
 import { heldPrerequisite } from './request-prerequisite-hold';
 import { STEP_ASKS, finishedTodoRefusal, type TodoState } from './question-todos';
 import {boundSearchResponse,conceptQuery} from './search-response-boundary';
@@ -176,6 +176,8 @@ type RequestRow = {
     quiet_reminded_at_ms: number | null;
     quiet_streak_since_ms: number | null;
     quiet_streak_count: number;
+    hold_since_ms: number | null;
+    hold_woken_at_ms: number | null;
     created_at_ms: number;
 };
 type EventRow = {
@@ -1655,6 +1657,17 @@ export class SessionCommunicationCoordinator {
         if(owed&&input.outcome!=='failed'&&!(input.outcome==='done'&&routed)
             &&!turnPostedInto(actor.session,actor.turn,owed))
             throw new Error(`This turn answers another agent's message in a thread, and its closing text never shows there. Post the answer first: sessions post --thread ${owed} --action-id <A> -- <the answer for Tejas>. Then declare the outcome.`);
+        // A turn opened by the hourly quiet wake of a thread request owes that thread a post he can read (or the request's final
+        // reply): a quiet progress reply or a bare `done` left concierge:9427 silent for hours (2026-12-23).
+        const quietWake=input.outcome!=='failed'&&actor.inputId?/^request-quiet:([^:]+):\d+/.exec(actor.inputId):null;
+        if(quietWake){
+            const open=db.query('SELECT request_id,source_session_id,thread_root_input_id FROM session_communication_requests WHERE request_id=? AND outcome IS NULL AND thread_root_input_id IS NOT NULL')
+                .get(quietWake[1]) as {request_id:string;source_session_id:number;thread_root_input_id:string}|null;
+            if(open&&!runPostedIntoRequestThread(db,open,actor.session,nativeRunId(actor.turn))){
+                const root=requestThreadRoots(db,open.request_id,open.thread_root_input_id,open.source_session_id)[0]!;
+                throw new Error(`This turn was woken because Tejas's thread has had no update and the request is still open. Post one first: sessions post --thread ${root} --keep-working --action-id <A> -- <a finding, milestone or real blocker for Tejas>. Or close the request with a final reply. Then declare the outcome (failed is always allowed).`);
+            }
+        }
         return db.transaction(()=>{
             this.actor({input_id:actor.inputId,run_id:nativeRunId(actor.turn)});
             const saved=retainSessionInput({sessionId:actor.session,scope:`communication:${actor.inputId}`,actionId:input.action_id,
@@ -4673,56 +4686,122 @@ export class SessionCommunicationCoordinator {
         if (isWebChat(holder?.provider_id)) return recheck(now + QUIET_WAKE_MS);
         const standing = requestStanding(db, request.request_id, now);
         if (!standing) return;
-        if (standing.state !== 'waiting' && standing.state !== 'quiet') {
-            // Real work or a real hold is a continuation and starts the count again. The wake's own turn is not: otherwise every wake
-            // would reset the bound it is counted against. A progress reply is not either ("still waiting" proves nothing).
-            if (request.quiet_streak_count > 0 && !this.onlyQuietWakeLive(request))
-                db.query('UPDATE session_communication_requests SET quiet_streak_since_ms=NULL,quiet_streak_count=0 WHERE request_id=?').run(request.request_id);
+        const clearStreak = () => {
+            db.query('UPDATE session_communication_requests SET quiet_streak_since_ms=NULL,quiet_streak_count=0 WHERE request_id=?').run(request.request_id);
+            request = { ...request, quiet_streak_since_ms: null, quiet_streak_count: 0 };
+        };
+        // A turn running now is a continuation and starts the count again. The wake's own turn is not: otherwise every wake
+        // would reset the bound it is counted against.
+        if (standing.state === 'working') {
+            if (request.quiet_streak_count > 0 && !this.onlyQuietWakeLive(request)) clearStreak();
+            this.endHold(request);
             return recheck(now + STILL_WAITING_AFTER_MS);
         }
-        // A holder something already in the system will wake (a live watch of its own) is not quiet: no wake, nothing added to the
-        // streak. Look again when the watch ends, or in an hour if sooner. When the watch is gone the normal rules apply.
-        const watch = liveWatchOf(db, request.target_session_id, request.request_id, now);
-        if (watch) return recheck(Math.min(watch.deadlineMs, now + QUIET_WAKE_MS));
+        // Held, or its holder waits on a watch of its own: the one hold wake comes at thirty minutes. A live watch no longer
+        // keeps the hourly thread-post wake away: a watch that fires or expires wakes the holder, but it posts nothing in his
+        // thread (2026-12-23: concierge:12233 waited a day behind its own watch without a word).
+        const holding = standing.state === 'held' || liveWatchOf(db, request.target_session_id, request.request_id, now) !== null;
+        request = holding ? this.beginHold(request, now) : this.endHold(request);
+        const threadRoot = requestThreadRoots(db, request.request_id, request.thread_root_input_id!, request.source_session_id)[0]!;
+        let holdDue = Infinity;
+        // Whatever else is waited for, the hold wake's time is never skipped.
+        const again = (at: number) => recheck(Math.min(at, holdDue));
+        if (holding && request.hold_woken_at_ms === null) {
+            holdDue = request.hold_since_ms! + HOLD_WAKE_MS;
+            if (now >= holdDue) {
+                const sent = this.sendHoldWake(request, standing, threadRoot, now);
+                if (sent !== 'sent') return recheck(sent);
+                return recheck(now + STILL_WAITING_AFTER_MS);
+            }
+        }
+        const lastPost = requestThreadPostMs(db, request);
+        // A post he can read that came after the streak began is the only word that starts the count again, besides a dependency that settled.
+        if (request.quiet_streak_since_ms !== null && request.quiet_streak_count > 0
+            && (lastPost > request.quiet_streak_since_ms || dependencySettledSince(db, request.target_session_id, request.quiet_streak_since_ms))) clearStreak();
         // A wait on something itself stuck is actionable at once; only a wait on live or held work keeps the hour.
-        const stuck = dependencyStuck(db, request.request_id, standing, now);
-        const due = stuck ? 0 : requestLastWordMs(db, request) + QUIET_WAKE_MS;
-        if (now < due) return recheck(due);
+        const stuck = !holding && dependencyStuck(db, request.request_id, standing, now);
+        const due = stuck ? (request.quiet_reminded_at_ms ?? 0) + STILL_WAITING_AFTER_MS : Math.max(lastPost, request.quiet_reminded_at_ms ?? 0) + QUIET_WAKE_MS;
+        if (now < due) return again(Math.min(due, holding ? now + STILL_WAITING_AFTER_MS : Infinity));
         if (!holder || !this.dependencies.owner.canReceiveAgentWork(holder)) {
             this.stallRequest(request, 'the holder session is paused, archived or no longer available', `stalled:concierge:${request.target_session_id}:quiet`);
             return;
         }
-        // Wakes that brought no word do not go on for ever: after the third, the Inbox router reassigns the request.
-        // The count lives on the request row, so a restart or a handoff keeps it. It starts again only when the request is seen
-        // working or held, or when a request the holder was waiting on settled since the streak began.
-        if (request.quiet_streak_since_ms !== null && request.quiet_streak_count > 0 && dependencySettledSince(db, request.target_session_id, request.quiet_streak_since_ms)) {
-            db.query('UPDATE session_communication_requests SET quiet_streak_since_ms=NULL,quiet_streak_count=0 WHERE request_id=?').run(request.request_id);
-            request = { ...request, quiet_streak_since_ms: null, quiet_streak_count: 0 };
-        }
+        // Wakes that brought no post do not go on for ever: after the third, the Inbox router reassigns the request.
+        // The count lives on the request row, so a restart or a handoff keeps it.
         const streak = request.quiet_streak_since_ms !== null ? request.quiet_streak_count : 0;
         if (streak >= QUIET_WAKES_BEFORE_STALL) {
-            this.stallRequest(request, 'no word after three hourly reminders', `stalled:concierge:${request.target_session_id}:quiet`);
+            this.stallRequest(request, 'no thread post after three hourly reminders', `stalled:concierge:${request.target_session_id}:quiet`);
             return;
         }
         const accepted = getAcceptedSessionInput(request.target_input_id!);
-        if (!accepted?.turn_id) return recheck(now + STILL_WAITING_AFTER_MS);
+        if (!accepted?.turn_id) return again(now + STILL_WAITING_AFTER_MS);
+        // A wake still queued behind the same hold would only pile up another one.
+        if (standing.state === 'held' && this.quietWakeQueued(request)) return again(now + STILL_WAITING_AFTER_MS);
         const slot = this.quietWakeSlot(now);
-        if (slot !== null) return recheck(slot);
+        if (slot !== null) return again(slot);
         const turn = db.query('SELECT native_run_id FROM turns WHERE id=?').get(accepted.turn_id) as { native_run_id: string | null } | null;
         // The wake's identity is its number; a copy a handoff scoped to one session does not count again.
-        const sent = (db.query("SELECT count(*) AS n FROM session_inputs WHERE id LIKE ? AND id NOT LIKE '%:session:%'").get(`request-quiet:${request.request_id}:%`) as { n: number }).n;
+        const sent = this.wakesSent(request, 'request-quiet');
         try {
             deliverRequestReminder({ eventId: '', identity: `request-quiet:${request.request_id}:${sent + 1}`, acceptedInputId: null, sourceSessionId: request.target_session_id,
                 sourceInputId: request.target_input_id!, sourceRunId: turn?.native_run_id ?? nativeRunId(accepted.turn_id), requestId: request.request_id,
-                text: quietWakeText(standing, requestLabel(request.payload_json), Math.round((now - requestLastWordMs(db, request) + QUIET_WAKE_MS) / 60_000)), owner: this.dependencies.owner! });
+                text: quietWakeText(standing, requestLabel(request.payload_json), Math.round((now - lastPost) / 60_000), threadRoot), owner: this.dependencies.owner! });
             db.query('UPDATE session_communication_requests SET quiet_reminded_at_ms=?,quiet_streak_since_ms=?,quiet_streak_count=? WHERE request_id=? AND outcome IS NULL')
                 .run(now, streak === 0 ? now : request.quiet_streak_since_ms, streak + 1, request.request_id);
             this.quietWakeTimes!.push(now);
             log('info', 'session_request_quiet_wake', { request_id: request.request_id, holder_session_id: `concierge:${request.target_session_id}`, number: sent + 1, standing: standing.state });
-            recheck(now + (stuck ? STILL_WAITING_AFTER_MS : QUIET_WAKE_MS));
+            again(now + (stuck ? STILL_WAITING_AFTER_MS : QUIET_WAKE_MS));
         } catch (error) {
             log('warn', 'session_request_quiet_wake_failed', { request_id: request.request_id, error: String(error) });
-            recheck(now + STILL_WAITING_AFTER_MS);
+            again(now + STILL_WAITING_AFTER_MS);
+        }
+    }
+    private wakesSent(request: RequestRow, prefix: 'request-quiet' | 'request-hold'): number {
+        return (db.query("SELECT count(*) AS n FROM session_inputs WHERE id LIKE ? AND id NOT LIKE '%:session:%'").get(`${prefix}:${request.request_id}:%`) as { n: number }).n;
+    }
+    private quietWakeQueued(request: RequestRow): boolean {
+        return !!db.query(`SELECT 1 FROM session_inputs input JOIN turns turn ON turn.id=input.turn_id
+            WHERE input.id LIKE ? AND input.id NOT LIKE '%:session:%' AND turn.status='queued' LIMIT 1`).get(`request-quiet:${request.request_id}:%`);
+    }
+    /** A hold episode starts when a thread request is first seen held or watching; it is one episode until seen otherwise. */
+    private beginHold(request: RequestRow, now: number): RequestRow {
+        if (request.hold_since_ms !== null) return request;
+        db.query('UPDATE session_communication_requests SET hold_since_ms=?,hold_woken_at_ms=NULL WHERE request_id=?').run(now, request.request_id);
+        return { ...request, hold_since_ms: now, hold_woken_at_ms: null };
+    }
+    /** A request seen neither held nor watching ends its episode, so a later hold can wake once again. */
+    private endHold(request: RequestRow): RequestRow {
+        if (request.hold_since_ms === null && request.hold_woken_at_ms === null) return request;
+        db.query('UPDATE session_communication_requests SET hold_since_ms=NULL,hold_woken_at_ms=NULL WHERE request_id=?').run(request.request_id);
+        return { ...request, hold_since_ms: null, hold_woken_at_ms: null };
+    }
+    /**
+     * The one wake of a 30-minute hold. A holder whose own watch holds it can act, so it gets the wake; a holder whose next
+     * turn is held would only queue the wake behind the same limit, so its requester gets it and the holder is named.
+     * Returns 'sent', or the time to look again.
+     */
+    private sendHoldWake(request: RequestRow, standing: ReturnType<typeof requestStanding> & {}, threadRoot: string, now: number): 'sent' | number {
+        const holder = getSessionById(request.target_session_id);
+        const toRequester = standing.state === 'held';
+        const recipient = toRequester ? getSessionById(request.source_session_id) : holder;
+        if (!recipient || !this.dependencies.owner.canReceiveAgentWork(recipient)) return now + STILL_WAITING_AFTER_MS;
+        const slot = this.quietWakeSlot(now);
+        if (slot !== null) return slot;
+        const sourceInputId = toRequester ? request.source_input_id : request.target_input_id;
+        const accepted = sourceInputId ? getAcceptedSessionInput(sourceInputId) : null;
+        if (!sourceInputId || !accepted?.turn_id) return now + STILL_WAITING_AFTER_MS;
+        const sent = this.wakesSent(request, 'request-hold');
+        try {
+            deliverRequestReminder({ eventId: '', identity: `request-hold:${request.request_id}:${sent + 1}`, acceptedInputId: null, sourceSessionId: recipient.id,
+                sourceInputId, sourceRunId: nativeRunId(accepted.turn_id), requestId: request.request_id,
+                text: holdWakeText(standing, requestLabel(request.payload_json), Math.round((now - request.hold_since_ms!) / 60_000), threadRoot, toRequester ? standing.holder.title : null), owner: this.dependencies.owner! });
+            db.query('UPDATE session_communication_requests SET hold_woken_at_ms=? WHERE request_id=? AND outcome IS NULL').run(now, request.request_id);
+            this.quietWakeTimes!.push(now);
+            log('info', 'session_request_hold_wake', { request_id: request.request_id, recipient_session_id: `concierge:${recipient.id}`, number: sent + 1, standing: standing.state });
+            return 'sent';
+        } catch (error) {
+            log('warn', 'session_request_hold_wake_failed', { request_id: request.request_id, error: String(error) });
+            return now + STILL_WAITING_AFTER_MS;
         }
     }
     /**
@@ -4733,8 +4812,9 @@ export class SessionCommunicationCoordinator {
      */
     private quietWakeSlot(now: number): number | null {
         if (this.quietWakeTimes === null)
-            this.quietWakeTimes = (db.query('SELECT quiet_reminded_at_ms AS at FROM session_communication_requests WHERE quiet_reminded_at_ms>? ORDER BY quiet_reminded_at_ms')
-                .all(now - QUIET_WAKE_WINDOW_MS) as { at: number }[]).map(row => row.at);
+            this.quietWakeTimes = (db.query(`SELECT at FROM (SELECT quiet_reminded_at_ms AS at FROM session_communication_requests WHERE quiet_reminded_at_ms>?
+                UNION ALL SELECT hold_woken_at_ms FROM session_communication_requests WHERE hold_woken_at_ms>?) ORDER BY at`)
+                .all(now - QUIET_WAKE_WINDOW_MS, now - QUIET_WAKE_WINDOW_MS) as { at: number }[]).map(row => row.at);
         this.quietWakeTimes = this.quietWakeTimes.filter(at => at > now - QUIET_WAKE_WINDOW_MS);
         if (this.quietWakeTimes.length < QUIET_WAKES_PER_WINDOW) return null;
         return this.quietWakeTimes[this.quietWakeTimes.length - QUIET_WAKES_PER_WINDOW]! + QUIET_WAKE_WINDOW_MS;
@@ -4743,7 +4823,7 @@ export class SessionCommunicationCoordinator {
     private onlyQuietWakeLive(request: RequestRow): boolean {
         const live = db.query(`SELECT input.id FROM turns turn LEFT JOIN session_inputs input ON input.turn_id=turn.id
             WHERE turn.session_id=? AND turn.status IN ('running','delivering','queued')`).all(request.target_session_id) as { id: string | null }[];
-        return live.length > 0 && live.every(row => row.id?.startsWith('request-quiet:'));
+        return live.length > 0 && live.every(row => row.id?.startsWith('request-quiet:') || row.id?.startsWith('request-hold:'));
     }
     /** Marks a request stalled so the Inbox router reassigns it; the same record chaseStranded writes. */
     private stallRequest(request: RequestRow, reason: string, noticeGroup: string) {

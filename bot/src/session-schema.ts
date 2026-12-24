@@ -96,6 +96,9 @@ export function initializeSessionOwnerSchema(db: Database, schemaVersionAtOpen: 
       // Quiet wakes since the last word on the request: when the streak began and how many wakes it holds. Three with no word stalls the request.
       add('session_communication_requests','quiet_streak_since_ms','quiet_streak_since_ms INTEGER');
       add('session_communication_requests','quiet_streak_count','quiet_streak_count INTEGER NOT NULL DEFAULT 0');
+      // The current hold episode of a thread request (held, or its holder waiting on a live watch): when it was first seen and when its one wake went out. Both clear when the hold ends.
+      add('session_communication_requests','hold_since_ms','hold_since_ms INTEGER');
+      add('session_communication_requests','hold_woken_at_ms','hold_woken_at_ms INTEGER');
       // A reopened Inbox obligation must not be settled by attempts already linked before reopening.
       if(db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_requests'").get()) {
         add('inbox_requests','completion_floor','completion_floor INTEGER NOT NULL DEFAULT 0');
