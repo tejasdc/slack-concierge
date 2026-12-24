@@ -982,10 +982,15 @@ export async function executeAgentTurn(input: TurnExecutionInput): Promise<TurnE
                 ...(claudeChoice?{because:claudeChoice.because,expected:claudeChoice.expected}:{})}});
           } catch(error){log('warn','claude_account_record_failed',{turn_id:input.turnId,...errorFields(error)});}
         }
-        if(event.type==='started'&&input.providerId==='codex'&&runningCodexAccount
-          &&input.session.agent_session_uuid===null&&sessionMetadata(input.session).providerAccount===undefined){
+        if(event.type==='started'&&input.providerId==='codex'&&runningCodexAccount&&!accountRecorded){
+          accountRecorded=true;
           try{
-            updateSessionMetadata(input.session.id,{providerAccount:runningCodexAccount,providerRunner:runningCodexRunner});
+            // Codex runs every turn on one shared login that moves between accounts, so each turn records
+            // the account it ran on; the session's account is its latest turn's. Until 2026-12-23 only a
+            // new conversation's first turn was recorded and Codex sessions showed no account at all.
+            const birth=input.session.agent_session_uuid===null&&sessionMetadata(input.session).providerAccount===undefined;
+            updateSessionMetadata(input.session.id,{codexAccount:runningCodexAccount,
+              ...(birth?{providerAccount:runningCodexAccount,providerRunner:runningCodexRunner}:{})});
             recordSessionEvent({eventId:`provider-account:${input.turnId}:${dispatchAttempt}`,sessionId:input.session.id,turnId:input.turnId,
               kind:'account',payload:{provider:'codex',account:runningCodexAccount,runner:runningCodexRunner}});
           }catch(error){log('warn','provider_account_record_failed',{turn_id:input.turnId,...errorFields(error)});}

@@ -4,6 +4,7 @@ import { providerAccountUsage } from './provider-account-usage';
 import { accountReadingFresh,includedAllowanceWindows,refillsWithinHours,codexCreditsCanCover } from './account-allowance-observation';
 import { savedWorkAccountRooms } from './provider-account-dispatch';
 import { NOTICE_AT_PERCENT, storedUsage } from './provider-usage-forecast';
+import { codexAccountForNextTurn } from './codex-account-move-target';
 import { cachedUsageLimit, claudeAccountCachedReset, usageAttempt } from './provider-usage';
 import {AUTOMATIC_PROVIDER_ALIASES,resolveProviderAlias, providerDisplayName } from './aliases';
 import {modelCapacityRefused} from './provider-model-capacity';
@@ -51,6 +52,7 @@ export function providerTotalRoom(provider: AutomaticProvider, now = Date.now())
 /** New, unbound work only. A running session never changes provider. */
 function candidatesForNewWork(now: number,includeHeldClaude=false): Candidate[] {
   const candidates: Candidate[] = [];
+  const codexNextAccount = codexAccountForNextTurn();
   for (const provider of Object.keys(AUTOMATIC_PROVIDER_ALIASES) as AutomaticProvider[]) {
     if(provider==='claude-code'&&claudeAllowanceHeld(now)&&!includeHeldClaude)continue;
     const model=resolveProviderAlias(AUTOMATIC_PROVIDER_ALIASES[provider]).model;
@@ -69,7 +71,9 @@ function candidatesForNewWork(now: number,includeHeldClaude=false): Candidate[] 
       if (room.problem || room.tightestUsedPercent === null || (!room.home && !room.isDefault && !canWaitForReset)) continue;
       const account = usage.accounts.find(value => value.label === room.account);
       if (!account || !accountReadingFresh(provider,usage,account,now,undefined,model)) continue;
-      if (provider === 'codex' && account.label !== currentAccount('codex')?.label) continue;
+      // Codex runs on one shared login; its room is the account the next turn runs on, which is the
+      // automatic move's target while the account in use is spent (codex-account-move-target.ts).
+      if (provider === 'codex' && account.label !== codexNextAccount) continue;
       const relevant = includedAllowanceWindows(provider,account,model);
       if (!relevant.length || relevant.some(window => !Number.isFinite(window.usedPercent))) continue;
       // A new session keeps its provider for life, so it is weighed by the room that lasts

@@ -2260,12 +2260,12 @@ export class SessionCommunicationCoordinator {
         return {status:'drill_running',drill:drill.id,until:new Date(drill.until_ms).toISOString(),sessions:sessionIds.map(id=>`concierge:${id}`),
             message:'Claude work of the repair role and the named sessions is now refused as signed out. It ends by itself; end it early with sessions drill end. The repair role, once moved to another provider, stays there.'};
     }
-    control(input:{source:CommunicationSource;action_id:string;address:string;verb:'pause'|'continue'}) {
+    control(input:{source:CommunicationSource;action_id:string;address:string;verb:'pause'|'continue'|'archive'|'restore'}) {
         if(this.stopped)throw new Error('Session communication is not accepting requests.');
         const authority=this.authority(this.fenced(this.actor(input.source))),actor=authority.actor;
         action(input.action_id);
         if(authority.scope!=='work'||!actor.inputId)throw new Error('Session control needs an exact live native work request.');
-        if(input.verb!=='pause'&&input.verb!=='continue')throw new Error('Session control takes only pause or continue.');
+        if(!['pause','continue','archive','restore'].includes(input.verb))throw new Error('Session control takes pause, continue, archive or restore.');
         if(typeof input.address!=='string'||!input.address.startsWith('session:'))
             throw new Error('Use an exact discovered local session address; peer session control must run on its own machine.');
         const target=resolveSessionAddress(input.address),meta=sessionMetadata(target);
