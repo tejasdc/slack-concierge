@@ -989,7 +989,8 @@ export async function executeAgentTurn(input: TurnExecutionInput): Promise<TurnE
             // the account it ran on; the session's account is its latest turn's. Until 2026-12-23 only a
             // new conversation's first turn was recorded and Codex sessions showed no account at all.
             const birth=input.session.agent_session_uuid===null&&sessionMetadata(input.session).providerAccount===undefined;
-            updateSessionMetadata(input.session.id,{codexAccount:runningCodexAccount,
+            const changed=sessionMetadata(input.session).codexAccount!==runningCodexAccount;
+            if(changed||birth)updateSessionMetadata(input.session.id,{codexAccount:runningCodexAccount,
               ...(birth?{providerAccount:runningCodexAccount,providerRunner:runningCodexRunner}:{})});
             recordSessionEvent({eventId:`provider-account:${input.turnId}:${dispatchAttempt}`,sessionId:input.session.id,turnId:input.turnId,
               kind:'account',payload:{provider:'codex',account:runningCodexAccount,runner:runningCodexRunner}});

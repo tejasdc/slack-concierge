@@ -1554,7 +1554,8 @@ export class SessionOwner {
         :session.provider_id==='codex'?meta.codexAccount??meta.providerAccount??null:null,
       // A session that never ran and was never sent a request is not a worker: it was created and then
       // left (ItemOS concierge:12026/12029, created Dec 20, counted as open workers for days).
-      startedWork:latest!==null,
+      // Any turn counts, queued included, so a session whose first turn is still waiting is not taken for an orphan.
+      startedWork:latest!==null||!!db.query('SELECT 1 FROM turns WHERE session_id=? LIMIT 1').get(session.id),
       receivedRequest:!!db.query('SELECT 1 FROM session_communication_requests WHERE target_session_id=? LIMIT 1').get(session.id),
       createdAt:iso((session as any).created_at),updatedAt:iso((session as any).last_turn_at??(session as any).created_at),
       archived:session.status==='archived',suspended:meta.suspended??false,pinned:meta.pinned??false,saved:meta.saved??false,outcome:meta.outcome??'open',generation,space:sessionSpace(session),touch:sessionTouch(db,session.id,meta,(session as any).last_turn_at??(session as any).created_at),

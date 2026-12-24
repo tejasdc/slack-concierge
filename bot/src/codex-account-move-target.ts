@@ -7,6 +7,14 @@ export const CODEX_MOVE_RETRY_MS=15*60_000;
 const moveFailedAt=new Map<string,number>();
 
 export function recordCodexMoveRefused(label:string,now=Date.now()):void {moveFailedAt.set(label,now);}
+/** Any failed move, sign-in or not: the host retries those every minute, but they stop counting as room. */
+const moveBrokenAt=new Map<string,number>();
+export function recordCodexMoveFailed(label:string,now=Date.now()):void {moveBrokenAt.set(label,now);}
+/** A move due this long without happening (a Codex turn never let go) no longer counts as room. 20 minutes covers the
+ * Dec 23 case (spent before 4:31 AM, moved 4:46 AM across a release) while a handoff, which is permanent for a
+ * standing role, still comes when the move truly cannot happen. */
+export const CODEX_MOVE_PENDING_LIMIT_MS=20*60_000;
+let pending:{label:string;since:number}|null=null;
 export function codexMoveRecentlyRefused(label:string,now=Date.now()):boolean {
   return now-(moveFailedAt.get(label)??-Infinity)<CODEX_MOVE_RETRY_MS;
 }
@@ -60,8 +68,14 @@ export function codexAccountWithRoomWhileInUseIsSpent():{label:string;source:str
  * Codex to Claude because tejas@chann.app hit its weekly limit, and the machine moved to the Gmail
  * account with 63% left fifteen minutes later.
  */
-export function codexAccountForNextTurn():string|null {
+export function codexAccountForNextTurn(now=Date.now()):string|null {
   const target=codexAccountWithRoomWhileInUseIsSpent();
-  if(target&&!codexMoveRecentlyRefused(target.label))return target.label;
-  return currentAccount('codex')?.label??null;
+  if(!target){pending=null;return currentAccount('codex')?.label??null;}
+  if(pending?.label!==target.label)pending={label:target.label,since:now};
+  // Room that the move cannot deliver is not room: failover must still see the spent account
+  // when the move keeps failing or never gets its idle moment.
+  const healthy=!codexMoveRecentlyRefused(target.label,now)
+    &&now-(moveBrokenAt.get(target.label)??-Infinity)>=CODEX_MOVE_RETRY_MS
+    &&now-pending.since<CODEX_MOVE_PENDING_LIMIT_MS;
+  return healthy?target.label:currentAccount('codex')?.label??null;
 }

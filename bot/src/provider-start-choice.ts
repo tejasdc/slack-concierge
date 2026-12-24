@@ -52,7 +52,7 @@ export function providerTotalRoom(provider: AutomaticProvider, now = Date.now())
 /** New, unbound work only. A running session never changes provider. */
 function candidatesForNewWork(now: number,includeHeldClaude=false): Candidate[] {
   const candidates: Candidate[] = [];
-  const codexNextAccount = codexAccountForNextTurn();
+  let codexNextAccount: string | null | undefined;
   for (const provider of Object.keys(AUTOMATIC_PROVIDER_ALIASES) as AutomaticProvider[]) {
     if(provider==='claude-code'&&claudeAllowanceHeld(now)&&!includeHeldClaude)continue;
     const model=resolveProviderAlias(AUTOMATIC_PROVIDER_ALIASES[provider]).model;
@@ -73,7 +73,7 @@ function candidatesForNewWork(now: number,includeHeldClaude=false): Candidate[] 
       if (!account || !accountReadingFresh(provider,usage,account,now,undefined,model)) continue;
       // Codex runs on one shared login; its room is the account the next turn runs on, which is the
       // automatic move's target while the account in use is spent (codex-account-move-target.ts).
-      if (provider === 'codex' && account.label !== codexNextAccount) continue;
+      if (provider === 'codex' && account.label !== (codexNextAccount === undefined ? (codexNextAccount = codexAccountForNextTurn()) : codexNextAccount)) continue;
       const relevant = includedAllowanceWindows(provider,account,model);
       if (!relevant.length || relevant.some(window => !Number.isFinite(window.usedPercent))) continue;
       // A new session keeps its provider for life, so it is weighed by the room that lasts

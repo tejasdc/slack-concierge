@@ -204,7 +204,7 @@ import {noticeTime,publishProviderFreeNotice} from './provider-free-notice';
 import {accountHome,setRunnerAccountInUse,codexAccountIdForLabel} from './provider-accounts';
 import {accountStateActor} from './account-state-actor';
 import {providerRunnerTarget} from './provider-runner-target';
-import {codexAccountWithRoomWhileInUseIsSpent,codexMoveRecentlyRefused,recordCodexMoveRefused} from './codex-account-move-target';
+import {codexAccountWithRoomWhileInUseIsSpent,codexMoveRecentlyRefused,recordCodexMoveRefused,recordCodexMoveFailed} from './codex-account-move-target';
 import {claudeAccountSelection,selectClaudeAccount} from './provider-account-selection';
 import {claudeAccountCachedReset,clearClaudeAccountUsageAfterProof,clearCodexAccountUsage,releaseCodexUnboundUsageHeldWork,releaseUsageHeldWork,releaseProvenUsageHolds,usageAttempt,cachedUsageLimit} from './provider-usage';
 import {isWritingSession,WRITING_SESSION_STANDING} from './session-roles';
@@ -1176,6 +1176,7 @@ export class SessionExecutionHost {
       // Only an account that would not sign in waits before it is tried again; a failure of the
       // machine's own (an unmanaged Codex service) is retried next minute, once that is repaired.
       if((result as {needsSignIn?:boolean}).needsSignIn)recordCodexMoveRefused(target.label);
+      recordCodexMoveFailed(target.label);
       log('warn','codex_account_move_failed',{detail:String(result.detail??'').slice(0,300)});
     }
   }
