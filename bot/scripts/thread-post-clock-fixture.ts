@@ -1,0 +1,158 @@
+// Replays 2026-12-23: two followed threads went silent for hours. One was woken hourly by the quiet clock and answered
+// every wake with a quiet progress reply; the other waited about a day behind its own watch without a word. Checks that
+// a thread request is woken hourly until a post he can read lands in the thread, that the wake's turn cannot end without
+// one, that a hold of thirty minutes gets exactly one wake per episode, and that neither wake rings his phone.
+import assert from 'node:assert/strict';
+import {randomUUID} from 'node:crypto';
+import {mkdtempSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {REQUEST_STANDING_TEST_AUTHORIZATION} from '../src/test-authorizations';
+
+const scratch=mkdtempSync(join(tmpdir(),'concierge-thread-post-clock-'));
+process.env.CONCIERGE_STATE_DIR=scratch;
+process.env.CONCIERGE_CAPTURE_STATE_DIR=join(scratch,'capture');
+process.env.CONCIERGE_TEST_MODE='1';
+process.env.CONCIERGE_TEST_AUTHORIZATION=REQUEST_STANDING_TEST_AUTHORIZATION;
+
+const [{db,claimNextQueuedTurn,markTurnProviderAdmissionIntended,acknowledgeTurnProviderInput},
+  {SessionOwner},{SessionCommunicationCoordinator},{nativeRunId,updateSessionMetadata},{topicsCommand},{requestStanding,requestThreadPostMs,HOLD_WAKE_MS,QUIET_WAKE_MS}]=await Promise.all([
+  import('../src/state'),import('../src/session-owner'),import('../src/session-communication'),import('../src/session-inputs'),import('../src/session-topics'),import('../src/request-standing')]);
+
+const errors:unknown[]=[];
+let clock=Date.now();
+const HOUR=QUIET_WAKE_MS,MINUTE=60_000;
+const owner=new SessionOwner({available:()=>true,wake:()=>{},stop:async()=>false,steer:()=>false},scratch);
+const communication=new SessionCommunicationCoordinator({owner,now:()=>clock,isOwnerAlive:()=>true,onError:error=>errors.push(error)});
+owner.communication=communication;
+
+function run(){
+  const claim=claimNextQueuedTurn('thread-post-clock-fixture');
+  assert.ok(claim);
+  assert.equal(markTurnProviderAdmissionIntended(claim.turn_id,'thread-post-clock-fixture',claim.dispatch_attempt),true);
+  acknowledgeTurnProviderInput(claim.turn_id,'thread-post-clock-fixture',claim.dispatch_attempt,[]);
+  return {turnId:claim.turn_id,sessionId:claim.session_id,inputId:claim.accepted_input_id!,source:{input_id:claim.accepted_input_id!,run_id:nativeRunId(claim.turn_id)}};
+}
+const inputsLike=(prefix:string,requestId:string)=>(db.query("SELECT id,session_id FROM session_inputs WHERE id LIKE ? AND id NOT LIKE '%:session:%' ORDER BY id").all(`${prefix}:${requestId}:%`) as {id:string;session_id:number}[]);
+const quietInputs=(requestId:string)=>inputsLike('request-quiet',requestId);
+const holdInputs=(requestId:string)=>inputsLike('request-hold',requestId);
+// The owner's own chase is stopped once the requests exist, so only the clocks under test are measured.
+const scan=async()=>{
+  const live=communication as any;live.stopped=false;
+  try{await live.scanQuietRequests();await communication.idle();}finally{live.stopped=true;}
+  db.query("UPDATE turns SET status='cancelled' WHERE status='queued' AND session_id<>1 AND id IN (SELECT turn_id FROM session_inputs WHERE id LIKE 'report-back:%' OR id LIKE 'request-reminder:%' OR id LIKE 'return:%')").run();
+};
+const tick=async(ms:number)=>{clock+=ms;await scan();};
+const endTurns=(sessionId:number)=>db.query("UPDATE turns SET status='done',ended_at=CURRENT_TIMESTAMP WHERE session_id=? AND status IN ('queued','running')").run(sessionId);
+const row=(id:string)=>db.query('SELECT * FROM session_communication_requests WHERE request_id=?').get(id) as any;
+const standing=(id:string)=>requestStanding(db,id,clock)!;
+const phoneNotices=()=>(db.query("SELECT (SELECT count(*) FROM inbox_thread_notifications)+(SELECT count(*) FROM session_owner_events WHERE event_id LIKE 'needs_you:requested:%' OR kind LIKE '%notif%') AS n").get() as {n:number}).n;
+
+try {
+  communication.start();await communication.idle();
+  const inbox=await owner.create({clientActionId:randomUUID(),provider:'codex',purpose:'chat',firstInput:{text:'Thread post fixture'}});
+  updateSessionMetadata(Number(inbox.session.id.slice(10)),{inbox:true});
+  const router=run();
+  const root=router.inputId;
+  const actor={sessionId:router.sessionId,turnId:router.turnId,inputId:root,runId:router.source.run_id};
+  const area=topicsCommand(actor,{verb:'area.create',action_id:'area',name:'Thread post fixture'}).area;
+  topicsCommand(actor,{verb:'create',action_id:'topic',title:'Followed thread',roots:[root],area_ids:[area.id]});
+  const create=async()=>{const made=await owner.create({clientActionId:randomUUID(),provider:'codex',purpose:'chat'});return {id:Number(made.session.id.slice(10)),address:made.session.address};};
+  const ask=async(label:string,to:{address:string})=>{
+    const sent=await communication.ask({source:router.source,action_id:`clock-${label}`,address:to.address,thread:root,transcriptCorrections:[],summary:`Work ${label}`,text:`Do ${label}.`,requestedEffect:'work'});
+    await communication.idle();return sent.request_id as string;
+  };
+  const [held,watcher,quiet,expiring]=[await create(),await create(),await create(),await create()];
+  const heldId=await ask('held',held),watchId=await ask('watch',watcher),quietId=await ask('quiet',quiet),expiringId=await ask('expiring',expiring);
+  await communication.stop();
+  const noticesBefore=phoneNotices();
+  const addWatch=(id:string,session:number,deadlineMs:number)=>db.query(`INSERT INTO watches(watch_id,session_id,origin_input_id,origin_run_id,action_id,request_hash,kind,condition_json,baseline_json,baseline_mode,deadline_ms,state,created_at_ms)
+    VALUES(?,?,'i','r',?,'h','file','{}','{}','none',?,'observing',?)`).run(id,session,id,deadlineMs,clock);
+  // Phase 1: a held holder and a holder waiting on its own watch. The other two work meanwhile, so nothing is due for them.
+  db.query("UPDATE turns SET status='running' WHERE session_id IN (?,?)").run(quiet.id,expiring.id);
+  db.query("UPDATE turns SET dispatch_hold='usage' WHERE session_id=? AND status='queued'").run(held.id);
+  endTurns(watcher.id);addWatch('watch-own',watcher.id,clock+100*HOUR);
+  assert.equal(standing(heldId).state,'held');assert.equal(standing(watchId).state,'waiting');
+
+  // A hold that has lasted thirty minutes wakes exactly once: the requester when the holder is itself held, the holder when its own watch holds it.
+  await tick(0);
+  assert.ok(row(heldId).hold_since_ms!==null&&row(watchId).hold_since_ms!==null,'the hold episode is recorded when first seen');
+  await tick(HOLD_WAKE_MS-MINUTE);
+  assert.deepEqual([holdInputs(heldId),holdInputs(watchId)],[[],[]],'not before thirty minutes');
+  await tick(2*MINUTE);
+  const heldWake=holdInputs(heldId),watchWake=holdInputs(watchId);
+  assert.deepEqual(heldWake.map(input=>input.id),[`request-hold:${heldId}:1`]);
+  assert.equal(heldWake[0]!.session_id,router.sessionId,'held holder: the requester gets the wake, since a wake queued to the holder would wait behind the same hold');
+  assert.deepEqual(watchWake.map(input=>input.id),[`request-hold:${watchId}:1`]);
+  assert.equal(watchWake[0]!.session_id,watcher.id,'a holder waiting on its own watch gets the wake itself');
+  const wakeText=(id:string)=>(JSON.parse((db.query('SELECT payload_json FROM session_inputs WHERE id=?').get(id) as {payload_json:string}).payload_json).text as string);
+  assert.match(wakeText(heldWake[0]!.id),/held by .*: Waiting for provider usage to free up/s,'names the holder and the hold in the standing\'s own words');
+  assert.match(wakeText(heldWake[0]!.id),/another account, provider or model, a handoff.*choice card.*sessions post --thread/s);
+  await tick(5*MINUTE);await tick(16*MINUTE);
+  assert.equal(holdInputs(heldId).length,1,'another scan produces no second wake in the same hold');
+  assert.equal(holdInputs(watchId).length,1);
+  // Clearing the hold ends the episode; a later hold wakes once again.
+  db.query("UPDATE turns SET dispatch_hold=NULL WHERE session_id=? AND status='queued'").run(held.id);
+  await tick(16*MINUTE);
+  assert.equal(row(heldId).hold_since_ms,null,'an episode that ended is cleared');assert.equal(row(heldId).hold_woken_at_ms,null);
+  db.query("UPDATE turns SET dispatch_hold='usage' WHERE session_id=? AND status='queued'").run(held.id);
+  (communication as any).quietChecks.clear();
+  await tick(0);await tick(HOLD_WAKE_MS+MINUTE);
+  assert.deepEqual(holdInputs(heldId).map(input=>input.id),[`request-hold:${heldId}:1`,`request-hold:${heldId}:2`],'a new hold wakes once more');
+
+  // Phase 2: the hourly clock follows posts he can read. Everything below starts from a request created now.
+  endTurns(quiet.id);
+  db.query("UPDATE session_communication_requests SET created_at_ms=?,quiet_reminded_at_ms=NULL,quiet_streak_since_ms=NULL,quiet_streak_count=0 WHERE request_id=?").run(clock,quietId);
+  (communication as any).quietChecks.clear();
+  assert.equal(standing(quietId).state,'quiet');
+  await tick(0);await tick(59*MINUTE);
+  assert.deepEqual(quietInputs(quietId),[],'under an hour');
+  // A quiet partial reply is not a post in the thread: it does not move the hour.
+  db.query("INSERT INTO session_communication_events(event_id,request_id,kind,action_key,payload_json,created_at_ms) VALUES(?,?,'progress',NULL,?,?)").run('progress-quiet',quietId,JSON.stringify({text:'Still on it.'}),clock);
+  const before=requestThreadPostMs(db,row(quietId));
+  db.query("INSERT INTO session_owner_events(event_id,session_id,input_id,kind,payload_json,created_at) VALUES('post:forward:progress-quiet',?,?,'post',?,datetime(?/1000,'unixepoch'))")
+    .run(router.sessionId,root,JSON.stringify({text:'Still on it.',replyKind:'partial',postedBy:'owner-forward',postedBySession:`concierge:${quiet.id}`}),clock);
+  assert.equal(requestThreadPostMs(db,row(quietId)),before,'a quiet progress forward is not a visible post');
+  await tick(2*MINUTE);
+  assert.deepEqual(quietInputs(quietId).map(input=>input.id),[`request-quiet:${quietId}:1`],'woken an hour after the last post he could read, though a quiet reply came in between');
+  assert.equal(quietInputs(quietId)[0]!.session_id,quiet.id);
+  assert.match(wakeText(quietInputs(quietId)[0]!.id),/no update in Tejas's thread for \d+ minutes.*sessions post --thread \S+ --keep-working --action-id.*final reply/s);
+
+  // The wake's own turn cannot declare an outcome until it has posted into the thread.
+  db.query("UPDATE turns SET status='cancelled' WHERE status='queued' AND session_id<>?").run(quiet.id);
+  const wakeTurn=run();assert.equal(wakeTurn.sessionId,quiet.id);assert.equal(wakeTurn.inputId,`request-quiet:${quietId}:1`);
+  (communication as any).stopped=false;
+  assert.throws(()=>communication.outcome({source:wakeTurn.source,action_id:'wake-done',outcome:'done'}),/no update.*sessions post --thread \S+ --keep-working/s,'a bare done is refused');
+  assert.throws(()=>communication.outcome({source:wakeTurn.source,action_id:'wake-response',outcome:'response',text:'Still working.'}),/sessions post --thread/,'so is any outcome but failed');
+  communication.post({source:wakeTurn.source,action_id:'wake-post',thread:root,text:'The migration is at step 3 of 5; step 4 needs the other account.',keep_working:true});
+  db.query("UPDATE session_owner_events SET created_at=datetime(?/1000,'unixepoch') WHERE event_id LIKE 'post:%' AND json_extract(payload_json,'$.postSource.runId')=?").run(clock+MINUTE,wakeTurn.source.run_id);
+  assert.ok(requestThreadPostMs(db,row(quietId))>=Math.floor(clock/1000)*1000,'a post in the thread moves the hour');
+  communication.outcome({source:wakeTurn.source,action_id:'wake-done-after-post',outcome:'done'});
+  (communication as any).stopped=true;
+  endTurns(quiet.id);
+  assert.equal(row(quietId).quiet_streak_count,1);
+  await tick(HOUR+MINUTE);
+  assert.deepEqual(quietInputs(quietId).map(input=>input.id),[`request-quiet:${quietId}:1`,`request-quiet:${quietId}:2`],'an hour after the post, the next wake');
+  assert.equal(row(quietId).quiet_streak_count,1,'the post began the count again: this is the first wake since it');
+  endTurns(quiet.id);
+
+  // Phase 3: a watch that expires leaves the request with no live watch; a thread silent for an hour wakes its holder.
+  endTurns(expiring.id);
+  db.query("UPDATE session_communication_requests SET created_at_ms=?,quiet_reminded_at_ms=NULL,quiet_streak_since_ms=NULL,quiet_streak_count=0 WHERE request_id=?").run(clock,expiringId);
+  addWatch('watch-one-shot',expiring.id,clock+10*MINUTE);
+  (communication as any).quietChecks.clear();
+  assert.equal(standing(expiringId).state,'waiting');
+  await tick(0);await tick(11*MINUTE);
+  assert.equal(standing(expiringId).state,'quiet','the watch expired');
+  assert.deepEqual(quietInputs(expiringId),[],'not yet an hour');
+  assert.deepEqual(holdInputs(expiringId),[],'the hold ended with the watch, before thirty minutes');
+  await tick(50*MINUTE);
+  assert.deepEqual(quietInputs(expiringId).map(input=>({id:input.id,session:input.session_id})),[{id:`request-quiet:${expiringId}:1`,session:expiring.id}],'the holder is woken after its watch expired');
+
+  assert.equal(phoneNotices(),noticesBefore,'neither wake created a phone notification or a notify-me');
+  assert.deepEqual(errors,[]);
+  console.log('thread post clock fixture passed');
+} finally {
+  rmSync(scratch,{recursive:true,force:true});
+}
+process.exit(0);

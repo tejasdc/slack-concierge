@@ -6,6 +6,8 @@ import {signInHoldView} from './signin-hold-view';
 import {workingThrough,type CurrentWorker} from './topic-current-workers';
 import {latestWorkerProgress} from './worker-progress';
 import {noticeTime} from './notice-time';
+import {inboxRequestRoot,topicRouteAnchor} from './inbox-request-root';
+import {unrequestedProgressPostSql} from './inbox-progress-post';
 
 /**
  * Where one open request stands, computed once, for every surface (docs/plans/2026-11-16-request-standing.md).
@@ -20,6 +22,8 @@ export const QUIET_WAKES_BEFORE_STALL=3;
 /** At most this many quiet wakes start agent turns in any window, so a backlog after an install or outage is worked through gradually. */
 export const QUIET_WAKES_PER_WINDOW=3;
 export const QUIET_WAKE_WINDOW_MS=10*60_000;
+/** A hold (or a live watch) that has lasted this long on a thread's request wakes someone once, to route around it. */
+export const HOLD_WAKE_MS=30*60_000;
 
 export type StandingState='working'|'waiting'|'held'|'quiet'|'stalled';
 export type StandingPerson={sessionId:string;title:string};
@@ -186,10 +190,55 @@ export function heldRequests(source:Database,sessionId:number):{count:number;old
  return {count,oldestAt:new Date(oldest).toISOString()};
 }
 
-/** Wording of the one service input the quiet clock sends the holder. */
-export function quietWakeText(standing:RequestStanding,requestLabel:string,minutesQuiet:number):string{
- return `${requestLabel} has had no word for ${minutesQuiet} minutes and is still open. Its standing now: ${standing.text}. `
-  +'Continue it, chase or replace what it waits on, or close it with a final reply (completed, failed, or hand it back).';
+/**
+ * The thread an Inbox request works for, as the id its posts carry: the request's own root, and the anchor a filed topic
+ * route gives it. A post into either shows in the thread he reads.
+ */
+export function requestThreadRoots(source:Database,requestId:string,threadRoot:string,inboxSessionId:number):string[]{
+ const root=inboxRequestRoot(source,requestId,threadRoot)??threadRoot;
+ return [...new Set([root,threadRoot,topicRouteAnchor(source,inboxSessionId,root)].filter((id):id is string=>!!id))];
+}
+
+/**
+ * When his thread last heard from this request: its creation or the latest post a person reading the thread sees,
+ * from any author (a final reply's forward counts). A quiet progress reply, a turn ending and a progress event do not:
+ * they are not shown in the thread, so they never answer the hour of silence (2026-12-23, concierge:9427).
+ */
+export function requestThreadPostMs(source:Database,row:{request_id:string;created_at_ms:number;source_session_id:number;thread_root_input_id:string|null}):number{
+ if(!row.thread_root_input_id)return row.created_at_ms;
+ const roots=requestThreadRoots(source,row.request_id,row.thread_root_input_id,row.source_session_id);
+ const post=source.query(`SELECT max(CAST(strftime('%s',event.created_at) AS INTEGER))*1000 AS at FROM session_owner_events event
+   WHERE event.kind='post' AND event.input_id IN (SELECT value FROM json_each(?)) AND NOT (${unrequestedProgressPostSql})`).get(JSON.stringify(roots)) as {at:number|null}|null;
+ return Math.max(row.created_at_ms,post?.at??0);
+}
+
+/** Whether this run has posted into the request's thread, which is what a quiet wake's turn owes. */
+export function runPostedIntoRequestThread(source:Database,row:{request_id:string;source_session_id:number;thread_root_input_id:string|null},sessionId:number,runId:string):boolean{
+ if(!row.thread_root_input_id)return false;
+ const roots=requestThreadRoots(source,row.request_id,row.thread_root_input_id,row.source_session_id);
+ return !!source.query(`SELECT 1 FROM session_owner_events event WHERE event.kind='post' AND event.input_id IN (SELECT value FROM json_each(?))
+   AND json_extract(event.payload_json,'$.postSource.runId')=? AND json_extract(event.payload_json,'$.postedBySession')=? LIMIT 1`).get(JSON.stringify(roots),runId,`concierge:${sessionId}`);
+}
+
+const threadPostCommand=(root:string)=>`router-actions.sh sessions post --thread ${root} --keep-working --action-id <a stable id> -- <a finding, milestone or real blocker for Tejas>`;
+
+/**
+ * Wording of the hourly wake of a request that works for a thread. It asks for a post he can read in the thread:
+ * --keep-working because it is an update, not the answer, and must not ring his phone.
+ */
+export function quietWakeText(standing:RequestStanding,requestLabel:string,minutesQuiet:number,threadRoot:string):string{
+ return `${requestLabel} has had no update in Tejas's thread for ${minutesQuiet} minutes and is still open. Where it stands: ${standing.text}. `
+  +`Post one now, so he can see it: ${threadPostCommand(threadRoot)}. Or close the request with a final reply (completed, failed, or hand it back). `
+  +'A quiet progress reply does not reach his thread, and ending your turn without a post is refused.';
+}
+
+/** Wording of the one wake a 30-minute hold gets; `holderTitle` is named when the wake goes to the requester. */
+export function holdWakeText(standing:RequestStanding,requestLabel:string,minutesHeld:number,threadRoot:string,holderTitle:string|null):string{
+ const until=standing.until?` until ${standing.until.slice(11,16)} UTC`:'';
+ return `${requestLabel}${holderTitle?`, held by ${holderTitle},`:''} has been held for ${minutesHeld} minutes: ${standing.text}${until}. This is the one wake for this hold. `
+  +'Route around it: another account, provider or model, a handoff (sessions handoff), or another way to get the result. '
+  +'Ask Tejas with a choice card (needs_decision or needs_you with a ui block) only for what only he can do. '
+  +`If neither is possible, say why in his thread: ${threadPostCommand(threadRoot)}.`;
 }
 
 /** The standing of every open delivery listed under the thread's open requests. */

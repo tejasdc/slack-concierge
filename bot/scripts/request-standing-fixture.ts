@@ -108,7 +108,7 @@ try {
   endTurns(a.id);progress(waitingId);assert.equal(stalledAt(waitingId),null);
   await tick(16*60_000);
   assert.equal(quietInputs(waitingId).length,3,'no fourth wake: three answered by a partial still stall');
-  assert.equal(standing(waitingId).state,'stalled');assert.match(standing(waitingId).text,/no word after three hourly reminders/);
+  assert.equal(standing(waitingId).state,'stalled');assert.match(standing(waitingId).text,/no thread post after three hourly reminders/);
 
   // A holder with nothing it waits on keeps the hour.
   assert.deepEqual(quietInputs(quietId),[],'under an hour');
@@ -121,7 +121,9 @@ try {
   const held=standing(heldId);assert.equal(held.state,'held');assert.match(held.text,/usage/);
   const chain=standing(chainId);assert.equal(chain.state,'working');assert.match(chain.text,/^Working through /,'g is queued to run');
   await tick(3*HOUR);
-  for(const id of [workingId,heldId,chainId])assert.deepEqual(quietInputs(id),[],`no wake for ${id}`);
+  for(const id of [workingId,chainId])assert.deepEqual(quietInputs(id),[],`no wake for ${id}`);
+  // A held request is no longer left alone (2026-12-23): its thread-post wake queues once behind the hold, not once per hour.
+  assert.deepEqual(quietInputs(heldId),[`request-quiet:${heldId}:1`],'a held request is woken once and not piled up behind its hold');
 
   // Every worker has a standing, and a waiting request is not dropped while another one works.
   const routed=topicCurrentWorkers(db,[{sessionId:`concierge:${d.id}`,title:'D',requestId:workingId}],standingFinder(db,new Map(),clock));
@@ -150,21 +152,22 @@ try {
   endTurns(j.id);await tick(61*60_000);
   assert.equal(streakOf().count,1);assert.equal(stalledAt(resetId),null);
 
-  // A holder a live watch will wake is not quiet, named or not: nothing is sent and nothing is counted until the watch ends.
-  for(const [id,watch] of [[watchUnnamedId,'watch-unnamed'],[watchNamedId,'watch-named']] as const){
-    assert.deepEqual(quietInputs(id),[],`no wake so far for ${id}`);
+  // A live watch no longer keeps the hourly thread-post wake away (2026-12-23: a holder waited a day behind its own watch):
+  // its holder gets one hold wake at thirty minutes and the hourly wake like any other. Standing still reads `waiting`.
+  const holdInputs=(requestId:string)=>(db.query("SELECT id FROM session_inputs WHERE id LIKE ? AND id NOT LIKE '%:session:%' ORDER BY id").all(`request-hold:${requestId}:%`) as {id:string}[]).map(row=>row.id);
+  for(const [id,watch,session] of [[watchUnnamedId,'watch-unnamed',k.id],[watchNamedId,'watch-named',m.id]] as const){
+    assert.deepEqual(holdInputs(id),[`request-hold:${id}:1`],`one hold wake for ${id}, to the holder waiting on its own watch`);
+    endTurns(session);
     const live=standing(id);assert.equal(live.state,'waiting');assert.equal(live.text,'Waiting for something it is watching');
     db.query('UPDATE watches SET deadline_ms=? WHERE watch_id=?').run(clock+190*60_000,watch);
     assert.equal(standing(id).until,new Date(clock+190*60_000).toISOString(),'until is the watch deadline');
   }
-  (communication as any).quietChecks.clear();
-  for(let step=0;step<3;step++){await tick(HOUR);for(const id of [watchUnnamedId,watchNamedId])assert.deepEqual(quietInputs(id),[],'no wake for three hours');}
+  await tick(16*60_000);
+  for(const id of [watchUnnamedId,watchNamedId])assert.ok(quietInputs(id).length>=1,'the live watch did not suppress the hourly wake');
+  endTurns(k.id);endTurns(m.id);
   db.query("UPDATE watches SET gaps_json='[{\"gap\":1}]' WHERE watch_id='watch-named'").run();
   assert.equal(standing(watchNamedId).state,'quiet','a gap in coverage is not a live watch');
   db.query("UPDATE watches SET gaps_json='[]' WHERE watch_id='watch-named'").run();
-  await tick(11*60_000);
-  for(const id of [watchUnnamedId,watchNamedId])assert.deepEqual(quietInputs(id),[`request-quiet:${id}:1`],'woken once the watch has expired');
-  assert.equal((db.query('SELECT quiet_streak_count AS n FROM session_communication_requests WHERE request_id=?').get(watchUnnamedId) as {n:number}).n,1,'the live-watch hours added nothing to the streak');
 
   // Quiet with nothing to wait on gets its wake too; stalled says so.
   assert.equal(quietInputs(quietId)[0],`request-quiet:${quietId}:1`,'a holder with nothing to wait on is woken too');
