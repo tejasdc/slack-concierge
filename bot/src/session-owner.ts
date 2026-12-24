@@ -1550,7 +1550,13 @@ export class SessionOwner {
       standingRole:standingAgentForSession(this.defaultCwd,session),
       handoff:handoffView(session.id),
       workflowId:meta.workflowId??null,mode:meta.purpose??'chat',purpose:meta.purpose??'chat',model:presence.model,reasoningEffort:presence.reasoningEffort,
-      account:session.provider_id==='claude-code'?meta.claudeAccount??null:null,
+      account:session.provider_id==='claude-code'?meta.claudeAccount??null
+        :session.provider_id==='codex'?meta.codexAccount??meta.providerAccount??null:null,
+      // A session that never ran and was never sent a request is not a worker: it was created and then
+      // left (ItemOS concierge:12026/12029, created Dec 20, counted as open workers for days).
+      // Any turn counts, queued included, so a session whose first turn is still waiting is not taken for an orphan.
+      startedWork:latest!==null||!!db.query('SELECT 1 FROM turns WHERE session_id=? LIMIT 1').get(session.id),
+      receivedRequest:!!db.query('SELECT 1 FROM session_communication_requests WHERE target_session_id=? LIMIT 1').get(session.id),
       createdAt:iso((session as any).created_at),updatedAt:iso((session as any).last_turn_at??(session as any).created_at),
       archived:session.status==='archived',suspended:meta.suspended??false,pinned:meta.pinned??false,saved:meta.saved??false,outcome:meta.outcome??'open',generation,space:sessionSpace(session),touch:sessionTouch(db,session.id,meta,(session as any).last_turn_at??(session as any).created_at),
       // What is still open, from the owner's own record. A client that rebuilt this from
@@ -3855,7 +3861,9 @@ ${input.text}`;
     const action=object(input.action);only(action,['kind','value','generation']);
     const allowed=['title','summary','outcome','read','dismiss','archive','restore','pause','continue','pin','save','model','clear-queue'];
     if(!allowed.includes(action.kind))throw new SessionOwnerError('Unknown session action.');
-    if(actor&&!['pause','continue'].includes(action.kind))throw new SessionOwnerError('Agent session control takes only Pause or Continue.');
+    if(actor&&!['pause','continue','archive','restore'].includes(action.kind))throw new SessionOwnerError('Agent session control takes Pause, Continue, Archive or Restore.');
+    // The Inbox router is pinned and only Tejas moves it [decision: inbox-router-pinned-to-one-claude-session].
+    if(actor&&action.kind==='archive'&&holdsInbox(session))throw new SessionOwnerError('Only Tejas archives the Inbox router.',403,'INBOX_ARCHIVE_REFUSED');
     // A usage decision belongs to the provider hold, which has an account-specific release.
     // The October 10 outside steering action used a generic Pause and stranded thirteen
     // conversations after their allowance returned. Do not accept that shape again.

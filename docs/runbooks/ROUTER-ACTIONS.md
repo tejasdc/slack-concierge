@@ -23,6 +23,12 @@ router-actions.sh sessions control pause '<discovered-session-address>' --source
 router-actions.sh sessions control continue '<discovered-session-address>' --source-input '<input-id>' --source-run '<run-id>' --action-id '<different-stable-action-id>'
 ```
 
+`archive` and `restore` take the same form and do what Archive and Restore do in
+thnkr.ing; the control is recorded as agent-authored with its source run. Use it for a
+session that was created and then left: its session view shows `startedWork: false`
+and `receivedRequest: false`, which also keeps it out of worker counts. Only Tejas
+archives the Inbox router [decision: inbox-router-pinned-to-one-claude-session].
+
 Copy the address from discovery; catalogue IDs and peer addresses are refused. A Mac
 controller uses the installed command on the Mac with its own admitted source pair.
 This does not forward remote controls or change global Pause. Informational-only and
