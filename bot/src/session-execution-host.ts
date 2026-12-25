@@ -1291,13 +1291,10 @@ export class SessionExecutionHost {
       // queue: still attached to that failed attempt, or left detached by an interrupted pull.
       // Outside startup takes back only his messages; older service notices and settled agent
       // requests need their own obligation audit before anything wakes them again.
-      const unsent=db.query(`SELECT input.id,input.origin,input.request_id FROM session_inputs input
-        JOIN turn_steering_messages steering ON steering.accepted_input_id=input.id
-          AND steering.id=(SELECT MAX(latest.id) FROM turn_steering_messages latest WHERE latest.accepted_input_id=input.id)
-        WHERE input.session_id=? AND steering.status='failed' AND steering.provider_sent_at IS NULL
-          AND json_extract(input.receipt_json,'$.state') IS NULL
-          AND (?=0 OR input.origin='human')
-          AND (input.steering_id=steering.id OR input.steering_id IS NULL AND input.turn_id IS NULL)`).all(sessionId,outside?1:0) as {id:string;origin:string;request_id:string|null}[];
+      const unsent=db.query(`SELECT input.id,input.origin,input.request_id FROM native_unsent_recovery recovery
+        CROSS JOIN session_inputs input ON input.id=recovery.input_id
+        WHERE recovery.session_id=? AND (?=0 OR input.origin='human') ORDER BY input.rowid`)
+        .all(sessionId,outside?1:0) as {id:string;origin:string;request_id:string|null}[];
       for(const row of unsent) {
         const recovered=recoverUnsentSteeredInput(row.id);
         if(recovered&&recovered.session_id!==sessionId)this.pullWaitingInputs(recovered.session_id);
@@ -1328,15 +1325,11 @@ export class SessionExecutionHost {
   }
   /** A finished outside run has no live sender to trigger recovery. */
   recoverOutsideWaitingInputs() {
-    const sessions=db.query(`SELECT DISTINCT input.session_id FROM turn_steering_messages steering INDEXED BY steering_native_unsent
-      CROSS JOIN session_inputs input ON input.id=steering.accepted_input_id
+    const sessions=db.query(`SELECT DISTINCT input.session_id FROM native_unsent_recovery recovery
+      CROSS JOIN session_inputs input ON input.id=recovery.input_id
       CROSS JOIN sessions session ON session.id=input.session_id
       WHERE COALESCE(json_extract(session.native_metadata_json,'$.outside'),0)=1
-        AND input.origin='human'
-        AND steering.status='failed' AND steering.provider_sent_at IS NULL AND steering.accepted_input_id IS NOT NULL
-        AND steering.id=(SELECT MAX(latest.id) FROM turn_steering_messages latest WHERE latest.accepted_input_id=input.id)
-        AND json_extract(input.receipt_json,'$.state') IS NULL
-        AND (input.steering_id=steering.id OR input.steering_id IS NULL AND input.turn_id IS NULL)`).all() as {session_id:number}[];
+        AND input.origin='human'`).all() as {session_id:number}[];
     for(const row of sessions)this.pullWaitingInputs(row.session_id);
     if(sessions.length)log('info','outside_unsent_human_sessions_scanned',{sessions:sessions.length});
   }

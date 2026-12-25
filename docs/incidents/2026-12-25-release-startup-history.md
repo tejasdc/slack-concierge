@@ -64,3 +64,11 @@ retained results for both local and peer requests, and found the original
 in-flight input through its steering placement. The Inbox fixture exercised
 the explicit reply guard, and the adopted Codex Stop fixture covered exact
 provider history reconciliation and uncertain outcomes.
+
+The source review found four remaining cases. The correction now protects a
+retained human reply before its dialogue event, reuses exact positive evidence
+across restarts, maintains outstanding unsent steering separately from superseded
+attempts, and records completion of the old retry normalization. The disposable
+checks include both missing-event reply shapes, held and canceled replies, an
+author correction, 700 unrelated historical replies, and zero remaining steering
+candidates after 10,000 failed attempts were superseded.

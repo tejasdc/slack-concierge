@@ -1077,7 +1077,6 @@ if (!columns("turns").has("saved_fire_at_ms")) {
 // changed it told him "the last attempt failed" during a usage hold (2026-10-08, 6:06 AM).
 addColumn("turns", "dispatch_hold", "dispatch_hold TEXT");
 ensureStartPaceTables(db);
-db.exec("UPDATE turns SET dispatch_failure_class=NULL WHERE saved_kind='banked' AND status='queued' AND dispatch_failure_class='retryable'");
 db.exec("CREATE UNIQUE INDEX IF NOT EXISTS saved_turn_firing ON turns(saved_root_id,saved_sequence) WHERE saved_root_id IS NOT NULL");
 // The clock inspects one root per repeating schedule, then seeks its latest firing through
 // saved_turn_firing. Historical firings must not be re-examined on every queue wake.
@@ -1167,14 +1166,20 @@ initializeSessionOwnerSchema(db, schemaVersionAtOpen, offlineLedgerMigration);
 // Older continuations used retryable for a time deliberately chosen by the agent.
 // Preserve that intent before normalizing the old retry vocabulary. Session inputs
 // are initialized above, so this also works on checkouts with old ledger rows.
-db.exec(`UPDATE turns SET dispatch_failure_class='chosen_time'
+db.transaction(() => {
+  const migration = 'legacy-turn-retryable-v1';
+  if (db.query('SELECT 1 FROM ledger_data_migrations WHERE name=?').get(migration)) return;
+  db.exec("UPDATE turns SET dispatch_failure_class=NULL WHERE saved_kind='banked' AND status='queued' AND dispatch_failure_class='retryable'");
+  db.exec(`UPDATE turns SET dispatch_failure_class='chosen_time'
   WHERE status='queued' AND dispatch_failure_class='retryable'
     AND accepted_input_id IN (
       SELECT id FROM session_inputs WHERE scope='turn-continuation'
         AND json_extract(payload_json,'$.continuation.reason.kind')='boundary'
         AND json_extract(payload_json,'$.continuation.reason.waitUntilMs') IS NOT NULL
     )`);
-db.exec("UPDATE turns SET dispatch_failure_class='backoff' WHERE dispatch_failure_class='retryable'");
+  db.exec("UPDATE turns SET dispatch_failure_class='backoff' WHERE dispatch_failure_class='retryable'");
+  db.query('INSERT INTO ledger_data_migrations(name) VALUES (?)').run(migration);
+}).immediate();
 initializeRouterSearchIndex(db);
 }
 

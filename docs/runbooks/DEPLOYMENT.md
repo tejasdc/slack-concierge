@@ -1553,6 +1553,13 @@ eligible on retry. Live legacy writers already claim each message in the same
 transaction that establishes its turn or steering placement. Native admissions,
 including recovery, keep their own accepted-input identity.
 
+The migration also builds the outstanding unsent steering projection once
+and records the legacy retry normalization once. The latter clears the old
+banked retry label, preserves explicitly chosen continuation times, then
+normalizes any remaining old retry labels. Both completion records commit
+with their changes. The previous binary's steering index stays available for
+application rollback.
+
 The first release carrying this repair builds the recovery indexes and may still
 read historical rows in the stopped-service window. Later releases skip the
 completed backfill. The [December 25 incident](../incidents/2026-12-25-release-startup-history.md)

@@ -15,8 +15,9 @@ import {carryingTurn,getAcceptedSessionInput,humanAuthored,nativeRunId,sessionIn
 import {retainedReplyTarget} from './inbox-reply-lineage';
 import {assertInputContent} from './lab-content-disclosure';
 import {INBOX_LINEAGE_SQL} from './inbox-lineage-sql';
+import {presentationHead} from './presentation-changes';
 import {askedAnswerPostIds,askedAnswerStatus,requireAskedAnswer} from './asked-answer';
-import {BUG_REPORT_OWN_THREAD,isBugReportInput,capturePresentation,inboxMessage,inboxMessageById,inboxMessageId,inboxRowByMessageId,inboxRows,inboxSession,inboxThreadRoot,postForwardedThreadAnswer} from './session-inbox';
+import {BUG_REPORT_OWN_THREAD,isBugReportInput,capturePresentation,inboxMessage,inboxMessageById,inboxMessageId,inboxRowByMessageId,inboxRows,inboxSession,inboxThreadLink,inboxThreadRoot,postForwardedThreadAnswer} from './session-inbox';
 import {answerClosingLine} from './answer-closing-line';
 import {notSeenWorking,seenWorking} from './answers-to-tejas';
 import {inboxRequestRoot,inboxSentRequest} from './inbox-request-root';
@@ -4736,8 +4737,13 @@ export function reopenThreadForHisMessage(sessionId:number,inputId:string,replyT
   const topicId=root?topicOfRoot(root):null;
   if(!topicId)return false;
   const topic=topicRow(topicId);
-  if(topic.state!=='closed'||topic.closure?.kind==='merged')return false;
   const author=getAcceptedSessionInput(inputId)?.origin;
+  if(topic.recovered&&topic.state==='open'&&author==='human'){
+    // Admission and this evidence commit together. Recovery still rechecks the exact input,
+    // including corrections, holds, cancellation, and any later thread move.
+    db.query('INSERT OR IGNORE INTO inbox_bookkeeping_reply_proof(topic_id,input_id) VALUES(?,?)').run(topicId,inputId);
+  }
+  if(topic.state!=='closed'||topic.closure?.kind==='merged')return false;
   const at=nowIso(),why=author==='human'?'He wrote in this thread.':'An agent wrote in this thread through his entrance (a marked test).';
   const questions=restoreExpiredByClosure(topic,at);
   const next=bumped(topic,{state:'open',closure:null,setAside:null});
@@ -4767,6 +4773,7 @@ async function keepThreadsCurrentPass(admit?:(input:{sessionId:number;inputId:st
   withdraw?:WithdrawSuperseded):Promise<ThreadUpkeepResult> {
   const session=inboxSession();
   if(!session)return {threads:0,closed:0,settled:0,flagged:0};
+  if(bookkeepingVerificationInterrupted)await retireRecoveredBookkeepingRequests();
   // The pass reads the thread index (the unfiled wake, topic views). Its guard only skips while a warm
   // runs, so a pass before the startup warm began built the cold index in one synchronous read: on
   // 2026-11-17 the usage watch's first tick, thirty seconds after start and before the owner was
@@ -5210,97 +5217,165 @@ function finishedWithCheckedAnswer(dispatchId:string):boolean {
   const work=workRow(dispatchId);
   return !!work&&work.outcome==='answered'&&work.disposition!=='needs_decision'&&work.disposition!=='failed'&&!work.notCheckedReason;
 }
-/** Retire migration-created bookkeeping requests through owner events, keeping their history. */
-export function retireRecoveredBookkeepingRequests() {
+function recoveredBookkeepingCandidate(topicId:string) {
+  const roots=topicRoots(topicId);
+  if(!roots.length)return null;
+  const inputs=roots.map(root=>getAcceptedSessionInput(root));
+  // A service input is an automatic event or result for an existing request, never a new
+  // request from Tejas, whatever kind of notice it is. Agent roots stay open: their source
+  // may carry his delegated work.
+  if(inputs.some(input=>!input||input.origin!=='service'))return null;
+  const requests=topicRequests(topicId);
+  if(requests.length!==1||requests[0]!.state!=='open'||requests[0]!.sources.length!==1
+    ||!roots.includes(requests[0]!.sources[0]!.inputId)
+    ||topicQuestions(topicId).some(question=>!SETTLED_QUESTION_STATES.has(question.state)))return null;
+  const request=requests[0]!;
+  // The router may have since assigned real work to this recovered thread. Its
+  // request then owns that dispatch until the normal checked-outcome path settles
+  // it; the migration correction must only retire the original phantom row. A later
+  // dispatch whose own work lives in another thread is only a link to that thread's
+  // request, which keeps owning it.
+  const migration=db.query("SELECT json_extract(payload_json,'$.request.dispatches') AS dispatches FROM session_owner_events WHERE event_id=? AND kind='topic'")
+    .get(`topic-migration:${request.sources[0]!.inputId}`) as {dispatches:string|null}|null;
+  if(!migration?.dispatches)return null;
+  const initialIds=new Set((JSON.parse(migration.dispatches) as {requestId:string}[]).map(dispatch=>dispatch.requestId));
+  const laterIds=request.dispatches.map((dispatch:any)=>String(dispatch.requestId)).filter(id=>!initialIds.has(id));
+  if(laterIds.some(id=>!trackedInHomeThread(id,topicId)&&!finishedWithCheckedAnswer(id)))return null;
+  const input=inputs.find(candidate=>candidate?.id===request.sources[0]!.inputId)!;
+  return {roots,request,input,laterIds};
+}
+
+function bookkeepingReplyRoot(input:AcceptedSessionInput):string|null {
+  if(input.origin!=='human'||!['input','create','inbox-capture'].includes(input.kind)
+    ||db.query('SELECT 1 FROM session_input_author_corrections WHERE input_id=?').get(input.id)
+    ||db.query('SELECT 1 FROM session_input_cancellations WHERE scope=? AND action_id=?').get(input.scope,input.action_id))return null;
+  const receipt=JSON.parse(input.receipt_json??'{}')??{},payload=JSON.parse(input.payload_json)??{};
+  if(['canceled','held'].includes(receipt.state)||receipt.admissionIntent==='held'||payload.responseMode==='context')return null;
+  const target=retainedReplyTarget(input);
+  if(!target&&payload.review?.questions==null)return null;
+  const root=inboxThreadRoot(input.session_id,input.id);
+  if(root)return root;
+  // The intent and original words commit before dispatch can add the accepted dialogue event.
+  if(target&&receipt.state==null&&['live','queue'].includes(receipt.admissionIntent)
+    &&input.scope==='surface:thinkering'&&input.source_input_id===null&&input.source_run_id===null
+    &&input.turn_id===null&&input.steering_id===null&&input.request_id===null){
+    const placement=inboxThreadLink(input.session_id,input.id);
+    return placement?.attached?placement.root:inboxThreadRoot(input.session_id,target.messageId);
+  }
+  return null;
+}
+
+let bookkeepingVerificationInterrupted=false;
+/** Revalidate exact positive evidence first. Only unresolved candidates need the paged historical
+ * pass. While it runs, a change to canonical inputs or lineage invalidates negative evidence. */
+export async function retireRecoveredBookkeepingRequests(stopped:()=>boolean=()=>false) {
   const session=inboxSession();
-  if(!session)return {retired:0};
-  const by:TopicBy={kind:'owner',sessionId:`concierge:${session.id}`};
-  let retired=0;
-  // Recovered threads keep the Inbox session that converted them. A later Inbox session
-  // (provider cutover or an acting router) does not adopt them by handoff, so the correction
-  // reads every Inbox session's recovered threads and every one of those sessions' human replies.
+  if(!session||stopped())return {retired:0};
+  bookkeepingVerificationInterrupted=false;
+  const head=presentationHead(db);
   const candidates=db.query("SELECT topic_id,session_id FROM inbox_topics WHERE recovered=1 AND state='open'")
     .all() as {topic_id:string;session_id:number}[];
   if(!candidates.length)return {retired:0};
-  let replies:Set<string>|null=null;
-  for(const {topic_id:topicId,session_id:topicSessionId} of candidates) {
-    const roots=topicRoots(topicId);
-    if(!roots.length)continue;
-    const inputs=roots.map(root=>getAcceptedSessionInput(root));
-    // A service input is an automatic event or result for an existing request, never a new
-    // request from Tejas, whatever kind of notice it is. Agent roots stay open: their source
-    // may carry his delegated work.
-    if(inputs.some(input=>!input||input.origin!=='service'))continue;
-    const requests=topicRequests(topicId);
-    if(requests.length!==1||requests[0]!.state!=='open'||requests[0]!.sources.length!==1
-      ||!roots.includes(requests[0]!.sources[0]!.inputId)
-      ||topicQuestions(topicId).some(question=>!SETTLED_QUESTION_STATES.has(question.state)))continue;
-    const request=requests[0]!;
-    // The router may have since assigned real work to this recovered thread. Its
-    // request then owns that dispatch until the normal checked-outcome path settles
-    // it; the migration correction must only retire the original phantom row. A later
-    // dispatch whose own work lives in another thread is only a link to that thread's
-    // request, which keeps owning it.
-    const migration=db.query("SELECT json_extract(payload_json,'$.request.dispatches') AS dispatches FROM session_owner_events WHERE event_id=? AND kind='topic'")
-      .get(`topic-migration:${request.sources[0]!.inputId}`) as {dispatches:string|null}|null;
-    if(!migration?.dispatches)continue;
-    const initialIds=new Set((JSON.parse(migration.dispatches) as {requestId:string}[]).map(dispatch=>dispatch.requestId));
-    const laterIds=request.dispatches.map((dispatch:any)=>String(dispatch.requestId)).filter(id=>!initialIds.has(id));
-    if(laterIds.some(id=>!trackedInHomeThread(id,topicId)&&!finishedWithCheckedAnswer(id)))continue;
-    if(!replies){
-      replies=new Set<string>();
-      for(const sessionId of new Set([session.id,...candidates.map(candidate=>candidate.session_id)]))
-        for(const root of readIndex(sessionId,true).humanReplies.keys())replies.add(root);
-    }
-    if(roots.some(root=>replies?.has(root)))continue;
-    const input=inputs.find(candidate=>candidate?.id===request.sources[0]!.inputId)!;
-    const evidence=[`topic-migration:${request.sources[0]!.inputId}`,...roots];
-    if(input.id.startsWith('return:')) {
-      // A return is an event on the communication request it names. A prefix alone
-      // cannot prove that the input is a return or which obligation owns it.
-      const eventId=input.id.slice('return:'.length);
-      const event=(db.query('SELECT request_id FROM session_communication_events WHERE event_id=?').get(eventId)
-        ??db.query('SELECT request_id FROM session_peer_events WHERE event_id=?').get(eventId)) as {request_id:string}|null;
-      if(event?.request_id===input.request_id)evidence.push(eventId,`request:${event.request_id}`);
-      else if(input.id.startsWith('return:project-setup:')) {
-        const order=db.query('SELECT order_id FROM project_setup_orders WHERE return_input_id=? AND order_id=?').get(input.id,input.request_id) as {order_id:string}|null;
-        if(order)evidence.push(`project-setup:${order.order_id}`);
-      }
-    } else if(input.id.startsWith('thread-upkeep:')) {
-      // An upkeep notice points at the request it was trying to recover. Keep
-      // that request open; only retire the extra request made from the notice.
-      const source=input.source_input_id?getAcceptedSessionInput(input.source_input_id):null;
-      if(source&&source.id!==input.id) {
-        if(input.request_id===request.requestId) {
-          if(source.id.startsWith('request:')
-            &&request.dispatches.some((dispatch:any)=>dispatch.requestId===source.id.slice('request:'.length)))evidence.push(source.id);
-        } else if(input.request_id) {
-          const original=db.query('SELECT sources_json FROM inbox_requests WHERE request_id=?').get(input.request_id) as {sources_json:string}|null;
-          if(original&&JSON.parse(original.sources_json).some((item:{inputId:string})=>item.inputId===source.id))
-            evidence.push(input.request_id,source.id);
-        }
-      }
-    }
-    if(input.request_id)evidence.push(input.request_id);
-    if(input.source_input_id)evidence.push(input.source_input_id);
-    for(const id of laterIds)evidence.push(`request:${id}`);
-    const exactEvidence=[...new Set(evidence)];
-    const at=nowIso(),reason='Recovered service notice is not a separate request from Tejas.';
-    db.transaction(()=>{
-      const topic=topicRow(topicId);
-      const closedRequest={...request,state:'closed' as const,disposition:'superseded',
-        closure:{by,at,reason,evidence:exactEvidence},revision:request.revision+1,updatedAt:at};
-      const next=bumped(topic);
-      recordOwnerTopicChange(topicSessionId,`topic-bookkeeping-retired:${request.requestId}`,'topic_request',
-        {change:'request_closed',topicId,topic:next,request:closedRequest,by,reason,revision:next.revision});
-      // Request closure may automatically close the topic. If work is still running, the
-      // receipt remains available and the normal owner pass closes it after that work ends.
-      closeThreadIfFinished(topicId,'bookkeeping retired');
-    })();
-    retired++;
+  const pending=new Map<string,(typeof candidates)[number]>();
+  const rootsToTopic=new Map<string,string>();
+  const lineage=new Set<number>();
+  for(const id of new Set([session.id,...candidates.map(candidate=>candidate.session_id)]))
+    for(const row of db.query(inboxLineageSql).all(id) as {id:number}[])lineage.add(row.id);
+  for(const candidate of candidates) {
+    const topicId=candidate.topic_id, current=recoveredBookkeepingCandidate(topicId);
+    if(!current)continue;
+    const proof=db.query('SELECT input_id FROM inbox_bookkeeping_reply_proof WHERE topic_id=?').get(topicId) as {input_id:string}|null;
+    const reply=proof&&getAcceptedSessionInput(proof.input_id);
+    if(reply&&lineage.has(reply.session_id)&&current.roots.includes(bookkeepingReplyRoot(reply)??''))continue;
+    pending.set(topicId,candidate);
+    for(const root of current.roots)rootsToTopic.set(root,topicId);
   }
-  if(retired)log('info','inbox_recovered_bookkeeping_retired',{session_id:session.id,retired});
-  return {retired};
+  if(!pending.size)return {retired:0};
+  const page=db.query(`SELECT rowid AS position,* FROM session_inputs INDEXED BY session_inputs_inbox_review_or_reply
+    WHERE origin='human' AND kind IN ('input','create','inbox-capture')
+      AND (json_extract(payload_json,'$.review.questions') IS NOT NULL
+        OR json_extract(payload_json,'$.replyToMessage.messageId') IS NOT NULL)
+      AND session_id=? AND rowid>? ORDER BY rowid LIMIT 32`);
+  for(const sessionId of lineage){
+    let after=0;
+    while(pending.size&&!stopped()){
+      const rows=page.all(sessionId,after) as (AcceptedSessionInput&{position:number})[];
+      if(!rows.length)break;
+      for(const reply of rows){
+        const root=bookkeepingReplyRoot(reply),topicId=root?rootsToTopic.get(root):undefined;
+        if(!topicId||!pending.delete(topicId))continue;
+        db.query(`INSERT INTO inbox_bookkeeping_reply_proof(topic_id,input_id) VALUES(?,?)
+          ON CONFLICT(topic_id) DO UPDATE SET input_id=excluded.input_id`).run(topicId,reply.id);
+      }
+      after=rows.at(-1)!.position;
+      await new Promise<void>(resolve=>setImmediate(resolve));
+    }
+  }
+  if(stopped()||!pending.size)return {retired:0};
+  // Check under the writer reservation immediately before applying negative evidence. A change
+  // can resolve a previously unreadable target, move a thread, or admit a held reply.
+  return db.transaction(()=>{
+    if(presentationHead(db)!==head){
+      bookkeepingVerificationInterrupted=true;
+      return {retired:0,retry:true};
+    }
+    let retired=0;
+    for(const {topic_id:topicId,session_id:topicSessionId} of pending.values()){
+      const current=recoveredBookkeepingCandidate(topicId);
+      if(!current)continue;
+      const {roots,request,input,laterIds}=current;
+      retireRecoveredBookkeepingRequest(session.id,topicId,topicSessionId,roots,request,input,laterIds);
+      retired++;
+    }
+    if(retired)log('info','inbox_recovered_bookkeeping_retired',{session_id:session.id,retired});
+    return {retired};
+  }).immediate();
+}
+
+function retireRecoveredBookkeepingRequest(sessionId:number,topicId:string,topicSessionId:number,roots:string[],
+  request:StoredRequest,input:AcceptedSessionInput,laterIds:string[]){
+  const by:TopicBy={kind:'owner',sessionId:`concierge:${sessionId}`};
+  const evidence=[`topic-migration:${request.sources[0]!.inputId}`,...roots];
+  if(input.id.startsWith('return:')) {
+    // A return is an event on the communication request it names. A prefix alone
+    // cannot prove that the input is a return or which obligation owns it.
+    const eventId=input.id.slice('return:'.length);
+    const event=(db.query('SELECT request_id FROM session_communication_events WHERE event_id=?').get(eventId)
+      ??db.query('SELECT request_id FROM session_peer_events WHERE event_id=?').get(eventId)) as {request_id:string}|null;
+    if(event?.request_id===input.request_id)evidence.push(eventId,`request:${event.request_id}`);
+    else if(input.id.startsWith('return:project-setup:')) {
+      const order=db.query('SELECT order_id FROM project_setup_orders WHERE return_input_id=? AND order_id=?').get(input.id,input.request_id) as {order_id:string}|null;
+      if(order)evidence.push(`project-setup:${order.order_id}`);
+    }
+  } else if(input.id.startsWith('thread-upkeep:')) {
+    // An upkeep notice points at the request it was trying to recover. Keep
+    // that request open; only retire the extra request made from the notice.
+    const source=input.source_input_id?getAcceptedSessionInput(input.source_input_id):null;
+    if(source&&source.id!==input.id) {
+      if(input.request_id===request.requestId) {
+        if(source.id.startsWith('request:')
+          &&request.dispatches.some((dispatch:any)=>dispatch.requestId===source.id.slice('request:'.length)))evidence.push(source.id);
+      } else if(input.request_id) {
+        const original=db.query('SELECT sources_json FROM inbox_requests WHERE request_id=?').get(input.request_id) as {sources_json:string}|null;
+        if(original&&JSON.parse(original.sources_json).some((item:{inputId:string})=>item.inputId===source.id))
+          evidence.push(input.request_id,source.id);
+      }
+    }
+  }
+  if(input.request_id)evidence.push(input.request_id);
+  if(input.source_input_id)evidence.push(input.source_input_id);
+  for(const id of laterIds)evidence.push(`request:${id}`);
+  const exactEvidence=[...new Set(evidence)];
+  const at=nowIso(),reason='Recovered service notice is not a separate request from Tejas.';
+  const topic=topicRow(topicId);
+  const closedRequest={...request,state:'closed' as const,disposition:'superseded',
+    closure:{by,at,reason,evidence:exactEvidence},revision:request.revision+1,updatedAt:at};
+  const next=bumped(topic);
+  recordOwnerTopicChange(topicSessionId,`topic-bookkeeping-retired:${request.requestId}`,'topic_request',
+    {change:'request_closed',topicId,topic:next,request:closedRequest,by,reason,revision:next.revision});
+  // Request closure may automatically close the topic. If work is still running, the
+  // receipt remains available and the normal owner pass closes it after that work ends.
+  closeThreadIfFinished(topicId,'bookkeeping retired');
 }
 
 /**

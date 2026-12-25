@@ -4,6 +4,7 @@ import {SIGNIN_HOLD_SCHEMA} from './signin-hold-view';
 import {initializePresentationChanges} from './presentation-changes';
 import {initializeRunnerSchema} from './runner-leases';
 import {initializeArchiveImportObservation} from './archive-import-observation';
+import {initializeNativeUnsentRecovery} from './native-unsent-recovery';
 
 const identifier = (value: string) => `"${value.replaceAll('"', '""')}"`;
 
@@ -241,6 +242,7 @@ export function initializeSessionOwnerSchema(db: Database, schemaVersionAtOpen: 
         CREATE UNIQUE INDEX IF NOT EXISTS steering_accepted_input_live ON turn_steering_messages(accepted_input_id)
           WHERE accepted_input_id IS NOT NULL AND NOT (status='failed' AND provider_sent_at IS NULL);
         CREATE INDEX IF NOT EXISTS steering_accepted_input_attempts ON turn_steering_messages(accepted_input_id) WHERE accepted_input_id IS NOT NULL;
+        -- Retained for rollback readers from the previous release.
         CREATE INDEX IF NOT EXISTS steering_native_unsent ON turn_steering_messages(id)
           WHERE status='failed' AND provider_sent_at IS NULL AND accepted_input_id IS NOT NULL;
         CREATE UNIQUE INDEX IF NOT EXISTS communication_source_input ON session_communication_requests(source_input_id,action_id) WHERE source_input_id IS NOT NULL;
@@ -622,6 +624,10 @@ export function initializeSessionOwnerSchema(db: Database, schemaVersionAtOpen: 
         CREATE INDEX IF NOT EXISTS inbox_topics_session ON inbox_topics(session_id,state);
         CREATE INDEX IF NOT EXISTS inbox_topics_open_recovered ON inbox_topics(topic_id,session_id)
           WHERE recovered=1 AND state='open';
+        CREATE TABLE IF NOT EXISTS inbox_bookkeeping_reply_proof(
+          topic_id TEXT PRIMARY KEY NOT NULL,
+          input_id TEXT NOT NULL REFERENCES session_inputs(id) ON DELETE CASCADE
+        );
         -- Areas of interest are stable, named groups above Inbox threads. A thread may
         -- belong to several areas; neighbors are explicit undirected links.
         CREATE TABLE IF NOT EXISTS inbox_areas (
@@ -933,6 +939,7 @@ export function initializeSessionOwnerSchema(db: Database, schemaVersionAtOpen: 
           AND json_extract(native_metadata_json, '$.origin') = 'imported'
           AND json_extract(native_metadata_json, '$.source.nativeId') GLOB 'conversation:c_[0-9a-f]*';`);
       initializePresentationChanges(db);
+      initializeNativeUnsentRecovery(db);
       initializeRunnerSchema(db);
       initializeArchiveImportObservation(db);
       // The offline migrator checks affected foreign keys before commit and checks integrity

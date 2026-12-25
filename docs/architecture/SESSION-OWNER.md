@@ -537,10 +537,13 @@ During startup both owner compositions adopt surviving executions before
 reconciling orphaned turns or steering. Recovery reads pending steering through
 its partial index and compares the owner again when settling a dead attempt.
 Queued guidance becomes failed when the old owner cannot send it. Guidance
-already being sent becomes ambiguous. Outside and Antigravity recovery start
-from failed, unsent native attempts and still require the latest attempt, its
-original accepted input and its retained placement and receipt checks. A later
-attempt or an uncertain send retains custody. The turn projection looks up
+already being sent becomes ambiguous. Outside and Antigravity recovery and
+adopted-run waiting-input recovery read the same ledger projection. It retains
+only the latest failed, unsent attempt while its exact input still needs
+placement. Updating that input or steering attempt updates the projection in
+the same transaction. The original accepted input and its placement and receipt
+still decide whether it can be queued. A later attempt or an uncertain send
+retains custody. The turn projection looks up
 legacy claims by exact turn, including when a recovered turn changes after the
 request API is available. Codex adoption finds each in-flight accepted input by
 its exact steering placement before following the existing provider turn. The

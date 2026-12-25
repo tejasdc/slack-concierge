@@ -5,6 +5,7 @@ import { inboxSession } from './session-inbox';
 import { runStartupStep } from './startup-phase';
 import {applySessionPurposeEntries,fillMissingSessionPurposes,markSessionPurposeFileApplied,readSessionPurposeFile} from './session-purpose';
 import { pruneExecutionRecordsInPages } from './executions';
+import { retireRecoveredBookkeepingRequests } from './session-topics';
 
 /**
  * Startup costs what changed since the last start, not the size of history. Sweeps written for
@@ -71,8 +72,13 @@ export function scheduleSessionPurposeRepair(stateDir: string): unknown {
 
 /** Called once Concierge reports online; works through each deferred first pass page by page. */
 export function startDeferredStartupRepairs(shouldStop: () => boolean) {
-  log('info', 'startup_repairs_deferred', { names: [...deferred.map(item => item.name), 'execution-record-prune'], delay_ms: DEFERRED_START_DELAY_MS });
-  setTimeout(() => { void runDeferred(shouldStop); }, DEFERRED_START_DELAY_MS).unref?.();
+  log('info', 'startup_repairs_deferred', { names: ['inbox-bookkeeping', ...deferred.map(item => item.name), 'execution-record-prune'], delay_ms: DEFERRED_START_DELAY_MS });
+  setTimeout(() => {
+    void retireRecoveredBookkeepingRequests(shouldStop)
+      .then(result=>log('info','inbox_bookkeeping_repair_complete',result))
+      .catch(error=>log('error','inbox_bookkeeping_repair_failed',errorFields(error)))
+      .then(()=>runDeferred(shouldStop));
+  }, DEFERRED_START_DELAY_MS).unref?.();
 }
 
 async function runDeferred(shouldStop: () => boolean) {
