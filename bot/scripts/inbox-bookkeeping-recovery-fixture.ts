@@ -254,6 +254,23 @@ try {
   })();
   assert.deepEqual(await measured(),small);
   assert.deepEqual(await measuredDecisions(),decisionSmall);
+  // Use the verifier's existing stop check as a barrier. At this cursor it has
+  // already processed the last reply in the old lineage and saved that page.
+  const afterLastReply=(change:()=>void)=>{
+    const lastReply=position('unrelated-reply-699');
+    let changed=false;
+    return {
+      stopped:()=>{
+        const saved=db.query('SELECT checkpoint_json FROM inbox_bookkeeping_verification').get() as {checkpoint_json:string}|null;
+        if(!changed&&saved&&JSON.parse(saved.checkpoint_json).through[inbox.id]===lastReply){
+          change();
+          changed=true;
+        }
+        return false;
+      },
+      assertChanged:()=>assert.ok(changed,'The mutation ran after the final reply page was saved.'),
+    };
+  };
   // A corrected author cannot keep the request open through an old proof.
   db.query('INSERT INTO session_input_author_corrections(input_id,reason) VALUES (?,?)').run(acceptedOnly.id,'Fixture author correction');
   assert.deepEqual(await topics.retireRecoveredBookkeepingRequests(),{retired:1});
@@ -264,9 +281,10 @@ try {
   const movedNotice=`budget-room-v1:${randomUUID()}`;
   accepted('service',movedNotice,'A service notice whose reply is about to be moved.');
   const movedRequest=recovered(movedNotice);
-  setImmediate(()=>recordSessionEvent({eventId:`thread-link:${receiptOnly.id}`,sessionId:inbox.id,inputId:receiptOnly.id,
+  const move=afterLastReply(()=>recordSessionEvent({eventId:`thread-link:${receiptOnly.id}`,sessionId:inbox.id,inputId:receiptOnly.id,
     kind:'thread_link',payload:{root:movedNotice,thread:movedNotice,attached:true}}));
-  assert.deepEqual(await topics.retireRecoveredBookkeepingRequests(),{retired:0,retry:true});
+  assert.deepEqual(await topics.retireRecoveredBookkeepingRequests(move.stopped),{retired:0,retry:true});
+  move.assertChanged();
   assert.equal((db.query('SELECT state FROM inbox_requests WHERE request_id=?').get(movedRequest) as {state:string}).state,'open');
 
   const unverifiedNotice=`budget-room-v1:${randomUUID()}`;
@@ -290,18 +308,20 @@ try {
   assert.equal((db.query('SELECT state FROM inbox_requests WHERE request_id=?').get(unverifiedRequest) as {state:string}).state,'closed');
   assert.equal((db.query('SELECT state FROM inbox_requests WHERE request_id=?').get(receiptOnly.requestId) as {state:string}).state,'closed');
   assert.equal((db.query('SELECT state FROM inbox_requests WHERE request_id=?').get(movedRequest) as {state:string}).state,'open');
+  console.log('Thread move after the final reply page returned { retired: 0, retry: true }; revalidation kept the destination open and closed the old request.');
 
   const handoffNotice=`budget-room-v1:${randomUUID()}`;
   accepted('service',handoffNotice,'A notice that receives a reply in a new Inbox during verification.');
   const handoffRequest=recovered(handoffNotice);
-  setImmediate(()=>{
+  const handoff=afterLastReply(()=>{
     const newInbox=createNativeSession('codex',{title:'New Inbox during verification',summary:undefined,inbox:true});
     const id=`human-${randomUUID()}`;
     retainSessionInput({id,sessionId:newInbox.id,scope:'surface:thinkering',actionId:id,kind:'input',origin:'human',
       payload:{text:'A reply in the new Inbox.',replyToMessage:{kind:'message',sessionId:`concierge:${inbox.id}`,messageId:handoffNotice}}});
     db.query("UPDATE session_inputs SET receipt_json='{\"admissionIntent\":\"live\"}' WHERE id=?").run(id);
   });
-  assert.deepEqual(await topics.retireRecoveredBookkeepingRequests(),{retired:0,retry:true});
+  assert.deepEqual(await topics.retireRecoveredBookkeepingRequests(handoff.stopped),{retired:0,retry:true});
+  handoff.assertChanged();
   assert.deepEqual(await topics.retireRecoveredBookkeepingRequests(),{retired:0});
   assert.equal((db.query('SELECT state FROM inbox_requests WHERE request_id=?').get(handoffRequest) as {state:string}).state,'open');
   console.log('Inbox bookkeeping recovery fixture passed: recovered service notices retired; human, agent, questioned and thread-owned later work stayed open.');
