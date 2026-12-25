@@ -14,17 +14,20 @@ const identifier = (value: string) => `"${value.replaceAll('"', '""')}"`;
 // Earlier retained replies were already delivered through the repairing session's reply.
 export const RETAINED_WRITES_REDELIVERED_UNTIL_MS = 1790022862331;
 
-function allowAbsentAdapterFields(db: Database, table: string, names: string[]) {
+function allowAbsentAdapterFields(db: Database, table: string, names: string[], offlineMigration: boolean) {
   const fields = db.query(`PRAGMA table_info(${identifier(table)})`).all() as {name:string;notnull:number}[];
   const required = names.filter(name => fields.some(field => field.name === name && field.notnull));
   if (!required.length) return;
-  if(table==='session_peer_requests'){
+  if(offlineMigration || table==='session_peer_requests'){
     const version=(db.query('SELECT sqlite_version() AS version').get() as {version:string}).version.split('.').map(Number);
     if(version[0]!>3||version[0]===3&&version[1]!>=53){
       for(const name of required)db.exec(`ALTER TABLE ${identifier(table)} ALTER ${identifier(name)} DROP NOT NULL`);
       return;
     }
   }
+  // DROP TABLE on a live relationship can cascade, even in an outer transaction.
+  // An offline import keeps FK enforcement on, so it only uses the in-place ALTER.
+  if (offlineMigration) throw new Error(`Offline migration of ${table} requires SQLite 3.53 or newer`);
   const original = db.query("SELECT sql FROM sqlite_master WHERE type='table' AND name=?").get(table) as {sql:string};
   const auxiliary = db.query("SELECT sql FROM sqlite_master WHERE tbl_name=? AND type IN ('index','trigger') AND sql IS NOT NULL").all(table) as {sql:string}[];
   const temporary = `${table}_surface_independent`;
@@ -55,7 +58,7 @@ function allowAbsentAdapterFields(db: Database, table: string, names: string[]) 
 
 export function initializeSessionOwnerSchema(db: Database, schemaVersionAtOpen: number, offlineMigration = false) {
   const foreignKeys = (db.query('PRAGMA foreign_keys').get() as {foreign_keys:number}).foreign_keys;
-  db.exec('PRAGMA foreign_keys=OFF');
+  if (!offlineMigration) db.exec('PRAGMA foreign_keys=OFF');
   try {
     db.transaction(() => {
       const adapterFields: Array<[string, string[]]> = [
@@ -71,7 +74,7 @@ export function initializeSessionOwnerSchema(db: Database, schemaVersionAtOpen: 
       const views = needsUpgrade ? db.query("SELECT name,sql FROM sqlite_master WHERE type='view'").all() as {name:string;sql:string}[] : [];
       // SQLite validates all views during rename, while the replaced table is absent.
       for (const view of views) db.exec(`DROP VIEW ${identifier(view.name)}`);
-      for (const [table,names] of adapterFields) allowAbsentAdapterFields(db,table,names);
+      for (const [table,names] of adapterFields) allowAbsentAdapterFields(db,table,names,offlineMigration);
       for (const view of views) db.exec(view.sql);
       const add = (table:string, name:string, definition:string) => {
         const fields = db.query(`PRAGMA table_info(${identifier(table)})`).all() as {name:string}[];
@@ -959,9 +962,8 @@ export function initializeSessionOwnerSchema(db: Database, schemaVersionAtOpen: 
       initializeReturnAuditObligations(db);
       initializeRunnerSchema(db);
       initializeArchiveImportObservation(db);
-      // The offline migrator checks affected foreign keys before commit and checks integrity
-      // afterward. Scanning the entire ledger here duplicated its foreign-key check while the
-      // service was stopped. A serving owner that changes schema still performs the full check.
+      // Offline imports enforce DML foreign keys and check changed relationships separately.
+      // A serving owner that changes schema still performs the full check.
       const schemaVersionNow = (db.query('PRAGMA schema_version').get() as { schema_version: number }).schema_version;
       if (!offlineMigration && schemaVersionNow !== schemaVersionAtOpen) {
         const violation = db.query('PRAGMA foreign_key_check').get();
@@ -973,6 +975,6 @@ export function initializeSessionOwnerSchema(db: Database, schemaVersionAtOpen: 
     // claim twice on 2026-09-23 while sessions were active. Taking the write lock first waits instead.
     }).immediate();
   } finally {
-    db.exec(`PRAGMA foreign_keys=${foreignKeys ? 'ON' : 'OFF'}`);
+    if (!offlineMigration) db.exec(`PRAGMA foreign_keys=${foreignKeys ? 'ON' : 'OFF'}`);
   }
 }

@@ -7,8 +7,8 @@ export function checkSqliteBackup(database: Database): void {
   const integrity = database.query('PRAGMA integrity_check').all() as Array<{ integrity_check: string }>;
   if (integrity.length !== 1 || integrity[0]?.integrity_check !== 'ok')
     throw new Error(`SQLite integrity_check failed: ${JSON.stringify(integrity)}`);
-  const foreignKeys = database.query('PRAGMA foreign_key_check').all();
-  if (foreignKeys.length) throw new Error(`SQLite foreign_key_check failed: ${JSON.stringify(foreignKeys)}`);
+  const foreignKey = database.query('PRAGMA foreign_key_check').get();
+  if (foreignKey) throw new Error(`SQLite foreign_key_check failed: ${JSON.stringify(foreignKey)}`);
 }
 
 function syncPath(path: string): void {
@@ -95,39 +95,81 @@ export function verifyMigrationBackup(path: string): void {
  * now removed once a newer verified copy exists (it can never be a rollback source and is
  * superseded); one newer than every verified copy, or still being published, is left alone.
  */
-export function pruneVerifiedBackups(folder: string, keep: number, maxBytes = Number.POSITIVE_INFINITY): number {
+const backupStamp = (path: string) => Number(basename(path).split('.')[2]);
+
+function automaticPaths(folders: readonly string[], protectedPaths: ReadonlySet<string>) {
+  return canonicalBackupFolders(folders).flatMap(folder =>
+    readdirSync(folder).filter(name => AUTOMATIC_COPY_NAME.test(name)).map(name => join(folder, name)))
+    .filter(path => !protectedPaths.has(path)).sort((a, b) => backupStamp(b) - backupStamp(a));
+}
+
+function canonicalBackupFolders(folders: readonly string[]) {
+  return [...new Set(folders.filter(existsSync).map(folder => realpathSync(folder)))];
+}
+
+function imageIdentity(path: string) {
+  const file = lstatSync(path, {throwIfNoEntry: false});
+  return file && `${file.dev}:${file.ino}`;
+}
+
+export function excessVerifiedBackups(verified: string[], keep: number, maxBytes: number, incomingBytes?: number) {
+  let bytes = incomingBytes ?? 0;
+  let kept = incomingBytes === undefined ? 0 : 1;
+  let full = false;
+  const decisions = new Map<string, boolean>();
+  const excess: string[] = [];
+  for (const path of verified) {
+    const file = lstatSync(path, {throwIfNoEntry: false});
+    if (!file) continue;
+    const image = `${file.dev}:${file.ino}`;
+    if (!decisions.has(image)) {
+      full ||= kept >= keep || (kept > 0 && bytes + file.size > maxBytes);
+      decisions.set(image, full);
+      if (!full) { kept++; bytes += file.size; }
+    }
+    if (decisions.get(image)) excess.push(path);
+  }
+  return excess;
+}
+
+export function verifiedAutomaticBackups(folders: readonly string[], protectedPaths: ReadonlySet<string>) {
+  const protectedImages = new Set([...protectedPaths].map(imageIdentity));
+  return automaticPaths(folders, protectedPaths)
+    .filter(path => isVerifiedBackup(path) && !protectedImages.has(imageIdentity(path)));
+}
+
+export function pruneVerifiedBackups(folders: string | readonly string[], keep: number, maxBytes = Number.POSITIVE_INFINITY, protectedPaths: ReadonlySet<string> = new Set()): number {
   if (!Number.isSafeInteger(keep) || keep < 1) throw new Error('At least one verified backup must be kept.');
-  const stamp = (name: string) => Number(name.split('.')[2]);
-  const automatic = readdirSync(folder).filter(name => AUTOMATIC_COPY_NAME.test(name))
-    .sort((a, b) => stamp(b) - stamp(a));
-  const verified = automatic.filter(name => isVerifiedBackup(join(folder, name)));
-  let removed = 0, bytes = 0, kept = 0, full = false;
-  for (const name of verified) {
-    const size = lstatSync(join(folder, name)).size;
-    if (!full && kept < keep && (kept === 0 || bytes + size <= maxBytes)) { kept++; bytes += size; continue; }
-    full = true;
+  const directories = canonicalBackupFolders(typeof folders === 'string' ? [folders] : folders);
+  const automatic = automaticPaths(directories, protectedPaths);
+  const verified = automatic.filter(isVerifiedBackup);
+  let removed = 0;
+  const protectedImages = new Set([...protectedPaths].map(imageIdentity));
+  for (const path of excessVerifiedBackups(verified.filter(path => !protectedImages.has(imageIdentity(path))), keep, maxBytes)) {
     // Remove its qualification before its bytes. An interrupted prune cannot count a missing file.
-    rmSync(join(folder, `${name}.verified.json`));
-    rmSync(join(folder, name));
+    rmSync(`${path}.verified.json`);
+    rmSync(path);
     removed++;
   }
-  const newestVerified = verified.length ? stamp(verified[0]!) : null;
-  for (const name of automatic) {
-    if (verified.includes(name) || newestVerified === null || stamp(name) >= newestVerified) continue;
-    if (existsSync(join(folder, `${name}.publishing`))) continue;
+  const newestVerified = verified.length ? backupStamp(verified[0]!) : null;
+  for (const path of automatic) {
+    if (verified.includes(path) || newestVerified === null || backupStamp(path) >= newestVerified) continue;
+    if (existsSync(`${path}.publishing`)) continue;
     for (const suffix of ['.verified.json', '-wal', '-shm', '-journal', ''])
-      rmSync(join(folder, name + suffix), { force: true });
+      rmSync(path + suffix, { force: true });
     removed++;
   }
   // Staging left by a publisher killed mid-copy (it can hold gigabytes) is superseded once a newer
   // verified copy exists, like an unverified copy. A newer one may belong to a running publisher.
-  for (const name of readdirSync(folder)) {
-    if (!name.endsWith('.publishing')) continue;
-    const copy = name.slice(0, -'.publishing'.length);
-    if (AUTOMATIC_COPY_NAME.test(copy) && newestVerified !== null && stamp(copy) < newestVerified)
-      rmSync(join(folder, name), { recursive: true, force: true });
+  for (const folder of directories) {
+    for (const name of readdirSync(folder)) {
+      if (!name.endsWith('.publishing')) continue;
+      const copy = name.slice(0, -'.publishing'.length);
+      if (AUTOMATIC_COPY_NAME.test(copy) && !protectedPaths.has(join(folder, copy)) && newestVerified !== null && backupStamp(copy) < newestVerified)
+        rmSync(join(folder, name), { recursive: true, force: true });
+    }
+    syncPath(folder);
   }
-  syncPath(folder);
   return removed;
 }
 
@@ -138,6 +180,7 @@ export const PINNED_MARKER = 'pinned';
 
 /** Compressed size over ledger size for the newest verified compressed copy, or null. */
 export function lastCompressionRatio(folder: string): number | null {
+  if (!existsSync(folder)) return null;
   const stamp = (name: string) => Number(name.split('.')[2]);
   for (const name of readdirSync(folder).filter(name => AUTOMATIC_COPY_NAME.test(name) && name.endsWith('.zst'))
     .sort((a, b) => stamp(b) - stamp(a))) {

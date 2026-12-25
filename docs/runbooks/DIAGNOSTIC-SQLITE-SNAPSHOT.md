@@ -102,7 +102,7 @@ LIMIT 1"
 Use `scripts/diagnostic-sqlite-snapshot.py` only when an investigation truly needs an offline
 copy of **one** SQLite database.
 
-**It refuses a copy that would leave the destination filesystem under the host's disk floor**,
+**Ordinary diagnostic copies must leave the destination filesystem above the host's disk floor**,
 before writing anything. The server's floor is read from remote-box's `AX41DiskFillingEarly`
 alert, the rule its disk cleanup also reads (50 GiB on 2026-11-04); where that rule is absent
 (the Mac) a tenth of the filesystem stands in. The ledger's own filesystem is a sparse image on
@@ -113,6 +113,11 @@ not exist:
 ```sh
 python3 scripts/diagnostic-sqlite-snapshot.py /absolute/source.db /private/diagnostic-copy.db
 ```
+
+The [nightly migration audit](DEPLOYMENT.md#nightly-post-migration-audit) can
+explicitly select private scratch on the separate `/build` mount. That mode
+checks the mount and workspace ownership and reserves 10 GiB beyond the full
+snapshot size there. Root storage retains its configured floor.
 
 The command opens the source read-only, requires WAL mode, pins a committed read snapshot,
 and uses SQLite's native backup API to copy in bounded steps. Concurrent writers can continue;

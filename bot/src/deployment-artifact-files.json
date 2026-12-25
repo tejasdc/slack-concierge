@@ -40,6 +40,7 @@
     "control/deploy-state.js": "bot/scripts/deploy-state.ts",
     "control/release-manager.js": "bot/scripts/release-manager.ts",
     "control/migrate-deployment-repair.js": "bot/scripts/migrate-deployment-repair.ts",
+    "control/audit-deployment-migration.js": "bot/scripts/audit-deployment-migration.ts",
     "control/deployment-repair.js": "bot/scripts/deployment-repair.ts",
     "control/recover-deployment.js": "bot/scripts/recover-deployment.ts",
     "control/history-cache.js": "bot/src/provider-history-cache-maintenance.ts",
@@ -64,6 +65,7 @@
     "control/application/owner-task-watchdog-worker.js": "bot/src/owner-task-watchdog-worker.ts"
   },
   "controlFiles": {
+    "control/diagnostic-sqlite-snapshot.py": "scripts/diagnostic-sqlite-snapshot.py",
     "control/ledger-read.py": "scripts/ledger-read.py",
     "control/codex-custody-format.json": "bot/src/codex-custody-format.json",
     "control/codex-custody-control-format.json": "bot/src/codex-custody-control-format.json",
