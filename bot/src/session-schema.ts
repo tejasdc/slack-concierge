@@ -82,6 +82,9 @@ export function initializeSessionOwnerSchema(db: Database, schemaVersionAtOpen: 
       // The thread an Inbox request works for, named by the sender and resolved at admission,
       // so what comes back is filed there and never under the input that started the turn.
       add('session_communication_requests','thread_root_input_id','thread_root_input_id TEXT');
+      // The one wake of work parked behind a settled request in an open thread; set when it is sent, so it never repeats.
+      add('session_communication_requests','parked_woken_at_ms','parked_woken_at_ms INTEGER');
+      db.exec("CREATE INDEX IF NOT EXISTS session_communication_settled_thread ON session_communication_requests(created_at_ms) WHERE thread_root_input_id IS NOT NULL AND outcome IS NOT NULL AND parked_woken_at_ms IS NULL");
       add('session_communication_events','accepted_input_id','accepted_input_id TEXT');
       // A recipient's explicit final replaces an owner-inferred one (undetermined/unanswered read
       // off a finished turn). Both stay as history; only the unsuperseded final is current.
