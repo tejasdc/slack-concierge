@@ -1394,18 +1394,58 @@ only the coordinator, then runs the candidate migrator with `--schema-only --bac
 and that exact backup. The migrator checks systemd's loaded unit, inactive/failed state,
 zero main PID and zero control PID before opening a writable connection. An admission
 gate alone is insufficient: continuing agent executions still write through the owner.
-The schema phase applies only additive columns/tables inside one `BEGIN IMMEDIATE`,
-checks integrity and foreign keys after `COMMIT` on only the tables it changed (the table of
-each added index or trigger, each added table or column; the whole ledger when a change names
-something else), closes the migrator, then the runner
-starts the coordinator and checks health and adoption. Execution hosts are never stopped.
-The offline migrator emits `deployment_migration_phase` start and completion records for schema
-comparison, backup verification or a late backup, schema import and commit, integrity checks,
-and backup retention. A missing completion record identifies the phase that failed or stalled;
-durations are measured inside the migrator, so an operator can distinguish its work from the
-service stop, candidate launch and request API opening before changing a safety gate.
+The schema phase reserves the writer with `BEGIN IMMEDIATE`. Before commit it compares
+the resulting catalog against the intended schema, including the SQL of indexes, triggers
+and views. A wrong same-name object fails in that transaction. SQLite enforces foreign
+keys on migration DML and the importer checks existing child rows when an FK changes
+or the referenced parent or its key is replaced. An added index or trigger alone never
+causes a historical-row scan. The migrator records an audit obligation in the same commit,
+then reopens the ledger read-only and verifies both the schema and the obligation. The
+runner starts the coordinator and checks health and adoption. Execution hosts stay running.
+The phase log reports schema comparison, recovery pin or verification, schema import,
+commit and readback. A failure during commit is uncertain unless rollback can be proven.
 Control recovery uses the same ordering. The combined manual command also requires the
 coordinator fully stopped; it cannot run schema work against a serving owner.
+
+### Nightly post-migration audit
+
+On December 25 the request API was unavailable for 233.836 seconds. The post-commit
+structural scan took 199.696 seconds [decision: release-checks-under-two-minutes-or-nightly].
+The nightly audit uses the [SQLite Online Backup API](https://sqlite.org/backup.html)
+through the bounded diagnostic snapshot helper. One detached snapshot can cover several
+migrations when it contains each exact committed obligation. The helper pins one read cut
+while copying. It releases the cut before the audit runs full
+[`integrity_check` and `foreign_key_check`](https://sqlite.org/pragma.html) on the copy.
+The deployment runner and the snapshot step share a nonblocking lock. A busy copy
+refuses a concurrent deployment before it stops the coordinator. Detached checks
+continue without that lock.
+
+New migration recovery copies live under `backups/migration-audit/`. A verified
+copy supplied by an older controller is hard-linked into that directory with its
+verification record. The separate directory protects evidence from older releases whose
+retention only scans the normal backup directory. Current eviction, pruning and off-box
+retirement skip the exact copies with outstanding obligations. The regular retention rules
+apply after the audit passes. Pending copies can exceed the automatic cap, so insufficient
+space refuses another copy. Audit code has no operation to restore the live ledger.
+
+The existing nightly schedule belongs to remote-box. Its integration invokes
+`/usr/local/lib/slack-concierge-deployment/control migration-audit <private-workspace>`
+once per nightly cycle, independently of whether restic succeeded. The dispatcher
+locks the workspace and pins the selected sealed control artifact. The host must provide a
+mode-0700 directory on a filesystem with room for one full ledger above the host disk
+floor, outside the live ledger volume. Run with the existing low-priority backup
+resource envelope, a read cap on the backing device and enough time for a 30-minute
+copy plus the detached checks. Route nonzero exit, timeout, or interrupted execution
+through remote-box's failure notice. Monitor missed nightly invocations on the host.
+The source command and nightly integration ship through their respective projects.
+
+The copy limits are 48 GiB, 30 minutes, the host disk floor and 128 MiB of source WAL
+growth checked between SQLite backup steps. The helper flushes in chunks. The audit
+removes the private copy after checking, and the next lock holder removes any copy left
+by a killed process. A failure keeps the recovery evidence and leaves the obligation
+pending. Attempt and per-migration receipts in `migration-audit-receipts/` record release,
+schema version, snapshot identity, completion and failures. A nightly run signals earlier
+interrupted attempts or obligations older than 36 hours even when the new audit passes.
 
 The canonical connection assigns schema ownership from the actual entrypoint. Deployment
 helpers skip journal-mode changes and application/deployment schema initialization; read
@@ -1528,22 +1568,6 @@ agent launches retain the stricter inaccessible-device boundary. The candidate-o
 correction can be consumed by the installed builder without replacing sealed control.
 No tests or reviews were run for this repair; integration, activation and health proof belong
 to the external supervisor and normal detached controller.
-
-The writer reservation covers only the schema change:
-the whole-ledger checks took 32 s on the 1.9 GB ledger (2026-10-09) and about two minutes
-on the 8.4 GB ledger with Concierge stopped (2026-11-04), longer than an agent command's
-90-second wait for Concierge to come back, so only changed tables are re-checked; held inside
-the reservation, made every live owner write fail with `SQLITE_BUSY`; a FULL
-checkpoint likewise blocked writers. A post-commit check failure exits
-`migrated_check_failed` with the backup path, which stops the update. On migration
-failure it rolls the schema transaction back in place, checks the same database
-inode again, and retains the untouched backup for operator recovery.
-The offline migrator compares the actual schema before and after import. It checks foreign
-keys before commit, so a failed check rolls the import back and remains a failure on retry.
-Additive changes check their affected tables; a rebuilt or removed table, or a change that
-cannot be assigned to one table, keeps the whole-ledger foreign-key check because unchanged
-tables may reference it. Integrity checks still run after commit on affected tables, with a
-whole-ledger fallback. A serving owner that changes schema retains its full check.
 
 The legacy Slack input-claim repair runs once on each ledger through this schema
 import. Existing claims keep ownership. Missing claims are filled from the oldest

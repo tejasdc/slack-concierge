@@ -7,8 +7,8 @@ export function checkSqliteBackup(database: Database): void {
   const integrity = database.query('PRAGMA integrity_check').all() as Array<{ integrity_check: string }>;
   if (integrity.length !== 1 || integrity[0]?.integrity_check !== 'ok')
     throw new Error(`SQLite integrity_check failed: ${JSON.stringify(integrity)}`);
-  const foreignKeys = database.query('PRAGMA foreign_key_check').all();
-  if (foreignKeys.length) throw new Error(`SQLite foreign_key_check failed: ${JSON.stringify(foreignKeys)}`);
+  const foreignKey = database.query('PRAGMA foreign_key_check').get();
+  if (foreignKey) throw new Error(`SQLite foreign_key_check failed: ${JSON.stringify(foreignKey)}`);
 }
 
 function syncPath(path: string): void {
@@ -95,10 +95,10 @@ export function verifyMigrationBackup(path: string): void {
  * now removed once a newer verified copy exists (it can never be a rollback source and is
  * superseded); one newer than every verified copy, or still being published, is left alone.
  */
-export function pruneVerifiedBackups(folder: string, keep: number, maxBytes = Number.POSITIVE_INFINITY): number {
+export function pruneVerifiedBackups(folder: string, keep: number, maxBytes = Number.POSITIVE_INFINITY, protectedPaths: ReadonlySet<string> = new Set()): number {
   if (!Number.isSafeInteger(keep) || keep < 1) throw new Error('At least one verified backup must be kept.');
   const stamp = (name: string) => Number(name.split('.')[2]);
-  const automatic = readdirSync(folder).filter(name => AUTOMATIC_COPY_NAME.test(name))
+  const automatic = readdirSync(folder).filter(name => AUTOMATIC_COPY_NAME.test(name) && !protectedPaths.has(join(folder, name)))
     .sort((a, b) => stamp(b) - stamp(a));
   const verified = automatic.filter(name => isVerifiedBackup(join(folder, name)));
   let removed = 0, bytes = 0, kept = 0, full = false;
@@ -124,7 +124,7 @@ export function pruneVerifiedBackups(folder: string, keep: number, maxBytes = Nu
   for (const name of readdirSync(folder)) {
     if (!name.endsWith('.publishing')) continue;
     const copy = name.slice(0, -'.publishing'.length);
-    if (AUTOMATIC_COPY_NAME.test(copy) && newestVerified !== null && stamp(copy) < newestVerified)
+    if (AUTOMATIC_COPY_NAME.test(copy) && !protectedPaths.has(join(folder, copy)) && newestVerified !== null && stamp(copy) < newestVerified)
       rmSync(join(folder, name), { recursive: true, force: true });
   }
   syncPath(folder);

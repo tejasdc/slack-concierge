@@ -1392,6 +1392,10 @@ deploy() {
   CURRENT_DEPLOY_STAGE=candidate-restart-and-health
   DEPLOY_FAILURE_REASON="The durable verification checkpoint could not be recorded."
   record_deployment_phase verifying "{\"deployed_commit\":\"$DEPLOYED_COMMIT\"}"
+  local migration_snapshot_lock
+  DEPLOY_FAILURE_REASON="A nightly migration snapshot is still copying the ledger."
+  exec {migration_snapshot_lock}>"$STATE_DIR/.migration-snapshot.lock"
+  /usr/bin/flock -n "$migration_snapshot_lock"
   DEPLOY_FAILURE_REASON="The drained coordinator could not be stopped before schema migration."
   stop_unit "$SERVICE"
   if ! run_optional_history_cache; then
@@ -1403,11 +1407,12 @@ deploy() {
     DEPLOY_FAILURE_REASON="Offline additive schema migration failed."
     # No path means no copy was needed: the schema step re-checks with the coordinator stopped and
     # copies then if the release would change the schema after all.
-    CONCIERGE_STATE_DIR="$STATE_DIR" CONCIERGE_SERVICE="$SERVICE" "$BUN_BIN" run \
+    CONCIERGE_STATE_DIR="$STATE_DIR" CONCIERGE_SERVICE="$SERVICE" CONCIERGE_MIGRATION_RELEASE="$DEPLOYED_COMMIT" "$BUN_BIN" run \
       "$CANDIDATE_ARTIFACT_PATH/control/migrate-deployment-repair.js" --schema-only \
       ${MIGRATION_BACKUP_PATH:+--backup-path "$MIGRATION_BACKUP_PATH"}
     MIGRATION_DONE=1
   fi
+  exec {migration_snapshot_lock}>&-
   DEPLOY_FAILURE_REASON="The migrated coordinator could not start or adopt surviving agents."
   local candidate_failure="" candidate_failure_class=""
   if ! start_unit "$SERVICE"; then
@@ -1503,6 +1508,10 @@ recover_control() {
   trap 'exit 143' TERM
   trap wake_deployment_waiter USR1
   app_server_before=$(control_recovery_app_server_identity)
+  local migration_snapshot_lock
+  DEPLOY_FAILURE_REASON="A nightly migration snapshot is still copying the ledger."
+  exec {migration_snapshot_lock}>"$STATE_DIR/.migration-snapshot.lock"
+  /usr/bin/flock -n "$migration_snapshot_lock"
   recover_abandoned_gates
   CURRENT_DEPLOY_STAGE=control-recovery-drain
   claim_deployment_gate
@@ -1523,8 +1532,9 @@ recover_control() {
   CONCIERGE_RELEASE_OFFLINE=1 "$BUN_BIN" run "$RELEASE_MANAGER_SCRIPT" activate --run-id "$DEPLOY_RUN_ID" --artifact "$CANDIDATE_ARTIFACT_PATH"
   record_deployment_phase restarting
   # The owner was positively stopped before offline pointer publication.
-  CONCIERGE_STATE_DIR="$STATE_DIR" CONCIERGE_SERVICE="$SERVICE" "$BUN_BIN" run \
+  CONCIERGE_STATE_DIR="$STATE_DIR" CONCIERGE_SERVICE="$SERVICE" CONCIERGE_MIGRATION_RELEASE="$DEPLOYED_COMMIT" "$BUN_BIN" run \
     "$CANDIDATE_ARTIFACT_PATH/control/migrate-deployment-repair.js" --schema-only --backup-path "$MIGRATION_BACKUP_PATH"
+  exec {migration_snapshot_lock}>&-
   start_unit "$SERVICE"
   record_deployment_phase verifying
   CURRENT_DEPLOY_STAGE=control-recovery-health

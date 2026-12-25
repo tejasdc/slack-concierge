@@ -38,8 +38,15 @@ case "${1:-}" in
       --setenv=HOME=/root --setenv=CONCIERGE_STATE_DIR=/root/.local/state/concierge \
       "$INSTALL_ROOT/bun" "$HISTORY_RELEASE/control/history-cache.js" "$@"
     ;;
+  migration-audit)
+    shift
+    [[ $# -eq 1 && -d "$1" && ! -L "$1" ]] || { echo "Provide one private migration audit workspace." >&2; exit 2; }
+    export CONCIERGE_STATE_DIR=/root/.local/state/concierge
+    exec /usr/bin/flock -n "$1/.migration-audit.lock" \
+      "$INSTALL_ROOT/bun" "$CONTROL_ROOT/audit-deployment-migration.js" "$1"
+    ;;
   *)
-    echo "usage: $0 <deploy|repair|recover|history-cache|agent-command> [arguments]" >&2
+    echo "usage: $0 <deploy|repair|recover|history-cache|migration-audit|agent-command> [arguments]" >&2
     exit 2
     ;;
 esac

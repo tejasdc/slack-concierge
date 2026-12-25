@@ -1,13 +1,14 @@
 #!/usr/bin/env bun
 
 import { Database } from "bun:sqlite";
-import { closeSync, existsSync, fsyncSync, mkdirSync, mkdtempSync, openSync, readdirSync, rmSync, realpathSync, statSync, statfsSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, mkdtempSync, openSync, readdirSync, rmSync, realpathSync, statSync, statfsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { spawnSync } from 'node:child_process';
 import { canonicalSql } from '../src/canonical-sql';
-import {changedTables,migrationSchemaSnapshot} from '../src/migration-check-scope';
-import { AUTOMATIC_COPY_NAME, checkSqliteBackup as checks, isVerifiedBackup, lastCompressionRatio, PINNED_MARKER, publishCompressedLedgerCopy,
+import {migrationForeignKeys, checkMigrationForeignKeys, legacySlackClaimsMigration, legacyTurnRetryMigration} from '../src/migration-check-scope';
+import { auditRecoveryFolder, migrationAuditSchema, pendingMigrationBackups, recordMigrationAudit, syncAuditPath } from "../src/migration-audit";
+import { AUTOMATIC_COPY_NAME, isVerifiedBackup, lastCompressionRatio, PINNED_MARKER, publishCompressedLedgerCopy,
   publishSqliteBackup, pruneVerifiedBackups, restoreCompressedCopy, verifyMigrationBackup, zstdCommand } from '../src/verified-sqlite-backup';
 
 /**
@@ -17,7 +18,7 @@ import { AUTOMATIC_COPY_NAME, checkSqliteBackup as checks, isVerifiedBackup, las
  * table's stored SQL text differently on a fresh build and on an upgraded ledger); indexes,
  * triggers and views by their SQL.
  */
-type SchemaShape = { tables: Record<string, string[]>; objects: Record<string, string> };
+type SchemaShape = { tables: Record<string, string[]>; objects: Record<string, string>; dataMigrations: string[] };
 function schemaShape(database: Database): SchemaShape {
   const rows = database.query("SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'").all() as { type: string; name: string; sql: string }[];
   const tables: Record<string, string[]> = {}, objects: Record<string, string> = {};
@@ -25,7 +26,11 @@ function schemaShape(database: Database): SchemaShape {
     if (row.type === "table") tables[row.name] = (database.query("SELECT name FROM pragma_table_info(?)").all(row.name) as { name: string }[]).map(column => column.name).sort();
     else objects[`${row.type}:${row.name}`] = canonicalSql(row.sql);
   }
-  return { tables, objects };
+  const dataMigrations = tables.ledger_data_migrations
+    ? (database.query("SELECT name FROM ledger_data_migrations WHERE name IN (?, ?)").all(
+      legacySlackClaimsMigration, legacyTurnRetryMigration) as {name: string}[]).map(row => row.name)
+    : [];
+  return { tables, objects, dataMigrations };
 }
 
 if (process.argv.includes("--empty-schema")) {
@@ -35,6 +40,7 @@ if (process.argv.includes("--empty-schema")) {
   const { db: scratch } = await import("../src/state-database");
   await import("../src/state");
   await import("../src/deployment-state");
+  scratch.exec(migrationAuditSchema);
   console.log(JSON.stringify(schemaShape(scratch as unknown as Database)));
   process.exit(0);
 }
@@ -52,7 +58,7 @@ const backupArgument = process.argv.indexOf('--backup-path');
 const namedBackup = (backupArgument >= 0 ? process.argv[backupArgument + 1] : undefined) || process.env.CONCIERGE_DEPLOYMENT_MIGRATION_BACKUP || '';
 // An update's copy is compressed (see publishCompressedLedgerCopy); only the legacy serving-time
 // --backup-only copy, used by control recovery and older controllers, is a plain SQLite file.
-const backupPath = namedBackup || join(stateDirectory, "backups", `state.pre-deployment-repair.${Date.now()}.db${backupOnly ? '' : '.zst'}`);
+const backupPath = namedBackup || join(backupOnly ? join(stateDirectory, "backups") : auditRecoveryFolder(stateDirectory), `state.pre-deployment-repair.${Date.now()}.db${backupOnly ? '' : '.zst'}`);
 mkdirSync(dirname(backupPath), { recursive: true, mode: 0o700 });
 
 function beginOfflinePhase(phase: string): () => void {
@@ -70,7 +76,7 @@ function beginOfflinePhase(phase: string): () => void {
  * every update anyway filled the disk to 99% on 2026-10-10 (ten copies in 90 minutes) and added
  * gigabytes of writes an hour on the disk that stalls the owner.
  */
-async function schemaChanges(): Promise<string[]> {
+async function schemaPlan(): Promise<{wanted: SchemaShape; changes: string[]}> {
   const scratch = mkdtempSync(join(tmpdir(), "concierge-schema-plan-"));
   try {
     const { CONCIERGE_DEPLOYMENT_MIGRATION_BACKUP: _drop, ...environment } = process.env;
@@ -95,15 +101,20 @@ async function schemaChanges(): Promise<string[]> {
       } finally { live?.close(); }
       await Bun.sleep(1000);
     }
-    const changes: string[] = [];
-    for (const [table, columns] of Object.entries(wanted.tables)) {
-      const present = have.tables[table];
-      if (!present) { changes.push(`table ${table}`); continue; }
-      for (const column of columns) if (!present.includes(column)) changes.push(`column ${table}.${column}`);
-    }
-    for (const [key, sql] of Object.entries(wanted.objects)) if (have.objects[key] !== sql) changes.push(key);
-    return changes;
+    return { wanted, changes: compareSchema(wanted, have) };
   } finally { rmSync(scratch, { recursive: true, force: true }); }
+}
+
+function compareSchema(wanted: SchemaShape, have: SchemaShape) {
+  const changes: string[] = [];
+  for (const [table, columns] of Object.entries(wanted.tables)) {
+    const present = have.tables[table];
+    if (!present) { changes.push(`table ${table}`); continue; }
+    for (const column of columns) if (!present.includes(column)) changes.push(`column ${table}.${column}`);
+  }
+  for (const [key, sql] of Object.entries(wanted.objects)) if (have.objects[key] !== sql) changes.push(key);
+  for (const migration of wanted.dataMigrations) if (!have.dataMigrations.includes(migration)) changes.push(`data ${migration}`);
+  return changes;
 }
 
 /**
@@ -123,7 +134,10 @@ const AUTOMATIC_COPY_BYTES = 12 * 1024 ** 3;
 // the replacement is verified and durably published, including when later release checks fail.
 function pruneAutomaticCopies(keep = AUTOMATIC_COPIES_KEPT): number {
   if (process.env.CONCIERGE_DEPLOYMENT_MIGRATION_BACKUP) return 0;
-  return pruneVerifiedBackups(dirname(backupPath), keep, AUTOMATIC_COPY_BYTES);
+  const protectedPaths = pendingMigrationBackups(stateDirectory!, statePath);
+  const folders = [join(stateDirectory!, "backups"), auditRecoveryFolder(stateDirectory!)];
+  return folders.reduce((removed, folder) => removed + (existsSync(folder)
+    ? pruneVerifiedBackups(folder, keep, AUTOMATIC_COPY_BYTES, protectedPaths) : 0), 0);
 }
 
 /**
@@ -174,11 +188,15 @@ function retireCapturedCopies(now = Date.now()) {
     for (const part of companions(path)) rmSync(part, { force: true });
     removed.push(path);
   };
-  const backups = dirname(backupPath);
-  for (const name of readdirSync(backups)) {
-    if (!AUTOMATIC_COPY_NAME.test(name) || existsSync(join(backups, `${name}.publishing`))) continue;
-    if (lastChanged(companions(join(backups, name))) >= capturedBefore) continue;
-    remove(join(backups, name));
+  const protectedPaths = pendingMigrationBackups(stateDirectory!, statePath);
+  for (const backups of [join(stateDirectory!, "backups"), auditRecoveryFolder(stateDirectory!)]) {
+    if (!existsSync(backups)) continue;
+    for (const name of readdirSync(backups)) {
+      if (protectedPaths.has(join(backups, name))) continue;
+      if (!AUTOMATIC_COPY_NAME.test(name) || existsSync(join(backups, `${name}.publishing`))) continue;
+      if (lastChanged(companions(join(backups, name))) >= capturedBefore) continue;
+      remove(join(backups, name));
+    }
   }
   const incidents = join(stateDirectory!, 'incidents');
   for (const incident of existsSync(incidents) ? readdirSync(incidents) : []) {
@@ -237,9 +255,10 @@ const COPY_MARGIN_BYTES = 10 * 1024 ** 3;
 function copiesTheNewCopyEvicts(newCopyBytes: number): string[] {
   if (process.env.CONCIERGE_DEPLOYMENT_MIGRATION_BACKUP) return [];
   const folder = dirname(backupPath);
+  const protectedPaths = pendingMigrationBackups(stateDirectory!, statePath);
   const stamp = (name: string) => Number(name.split('.')[2]);
   const verified = readdirSync(folder).filter(name => AUTOMATIC_COPY_NAME.test(name))
-    .filter(name => isVerifiedBackup(join(folder, name))).sort((a, b) => stamp(b) - stamp(a));
+    .filter(name => !protectedPaths.has(join(folder, name)) && isVerifiedBackup(join(folder, name))).sort((a, b) => stamp(b) - stamp(a));
   let kept = 1, bytes = newCopyBytes, full = false;
   const evicted: string[] = [];
   for (const name of verified) {
@@ -427,13 +446,13 @@ if (process.argv.includes('--pinned-copy')) {
 
 if (process.argv.includes('--plan')) {
   // Read-only: what this release's schema step would add to the live ledger.
-  console.log(JSON.stringify({ status: 'planned', changes: await schemaChanges() }));
+  console.log(JSON.stringify({ status: 'planned', changes: (await schemaPlan()).changes }));
   process.exit(0);
 }
 if (backupIfNeeded) {
   // Run from the release being installed, before the coordinator stops: its own code says what its
   // schema step would add, and only then is the ledger copied.
-  const changes = await schemaChanges();
+  const changes = (await schemaPlan()).changes;
   if (changes.length) await planCompressedCopy();
   else pruneAutomaticCopies();
   // backup_path names the copy the stopped schema step writes there.
@@ -444,12 +463,12 @@ if (backupIfNeeded) {
 // What this migration will add, read with the coordinator stopped. The actual before/after
 // schema comparison below, rather than this preflight plan, bounds the custody checks.
 const finishSchemaComparison = beginOfflinePhase('schema_comparison');
-const changes = backupOnly ? [] : await schemaChanges();
+const plan = backupOnly ? null : await schemaPlan();
 finishSchemaComparison();
 if (schemaOnly && !namedBackup) {
   // No copy was taken because the release would change nothing. Confirm that with the coordinator
   // stopped; if it no longer holds, copy now rather than change the schema without one.
-  if (!changes.length) {
+  if (!plan!.changes.length) {
     console.log(JSON.stringify({ status: 'unchanged', backup_path: null }));
     process.exit(0);
   }
@@ -474,82 +493,58 @@ if (backupOnly) {
   process.exit(0);
 }
 
-const finishSchemaImport = beginOfflinePhase('schema_import');
-const { db: migrationDatabase } = await import("../src/state-database");
-let migrationTables:string[]|null=[];
-const migrationConnection=migrationDatabase as unknown as Database;
-function checkForeignKeys(database:Database,tables:string[]|null) {
-  if(tables===null) {
-    const violation=database.query('PRAGMA foreign_key_check').get();
-    if(violation)throw new Error(`SQLite foreign_key_check failed: ${JSON.stringify(violation)}`);
-    return;
-  }
-  for(const table of tables) {
-    const quoted=`"${table.replaceAll('"','""')}"`;
-    const violation=database.query(`PRAGMA foreign_key_check(${quoted})`).get();
-    if(violation)throw new Error(`SQLite foreign_key_check(${table}) failed: ${JSON.stringify(violation)}`);
-  }
+// Keep a verified copy supplied by an older controller outside its automatic retention
+// namespace too. Hard links retain the already-verified bytes without copying the ledger.
+let recoveryPath = backupPath;
+if (dirname(backupPath) !== auditRecoveryFolder(stateDirectory)) {
+  const folder = auditRecoveryFolder(stateDirectory);
+  mkdirSync(folder, { recursive: true, mode: 0o700 });
+  recoveryPath = join(folder, `state.pre-deployment-repair.${Date.now()}.db${backupPath.endsWith(".zst") ? ".zst" : ""}`);
+  linkSync(backupPath, recoveryPath);
+  linkSync(`${backupPath}.verified.json`, `${recoveryPath}.verified.json`);
+  syncAuditPath(folder);
 }
+
+const finishSchemaImport = beginOfflinePhase("schema_import");
+const { db: migrationDatabase } = await import("../src/state-database");
+const migrationConnection = migrationDatabase as unknown as Database;
+let commitAttempted = false;
+let auditId: string;
 try {
-  // Reserve the writer before either schema owner loads. Importing state first and
-  // beginning here left a lock hand-off where the live service could win the writer,
-  // making this deployment-owned migration fail after its idle gate was claimed.
   migrationDatabase.exec("BEGIN IMMEDIATE");
-  const schemaBefore=migrationSchemaSnapshot(migrationConnection);
+  const before = migrationForeignKeys(migrationConnection);
   await import("../src/state");
   await import("../src/deployment-state");
+  migrationDatabase.exec(migrationAuditSchema);
   if (process.argv.includes("--force-failure")) throw new Error("forced deployment repair migration failure");
-  migrationTables=changedTables(schemaBefore,migrationSchemaSnapshot(migrationConnection));
-  checkForeignKeys(migrationConnection,migrationTables);
+  const remaining = compareSchema(plan!.wanted, schemaShape(migrationConnection));
+  if (remaining.length) throw new Error(`Migration did not produce the intended schema: ${remaining.join(", ")}`);
+  checkMigrationForeignKeys(migrationConnection, before);
+  auditId = recordMigrationAudit(migrationConnection, recoveryPath, process.env.CONCIERGE_MIGRATION_RELEASE ?? null);
+  commitAttempted = true;
   migrationDatabase.exec("COMMIT");
   finishSchemaImport();
 } catch (error) {
-  try { migrationDatabase.exec("ROLLBACK"); } catch {}
-  const restored = new Database(statePath, { readonly: true });
-  let ledgerCheckError:string|null=null;
-  try { checks(restored); }
-  catch (checkError) { ledgerCheckError=checkError instanceof Error?checkError.message:String(checkError); }
-  finally { restored.close(); }
+  let rolledBack = false;
+  try { migrationDatabase.exec("ROLLBACK"); rolledBack = true; } catch {}
   console.error(JSON.stringify({
-    status: "rolled_back",
-    backup_path: backupPath,
+    status: rolledBack ? "rolled_back" : commitAttempted ? "commit_uncertain" : "migration_failed",
+    backup_path: recoveryPath,
     error: error instanceof Error ? error.message : String(error),
-    ...(ledgerCheckError?{ledger_check_error:ledgerCheckError}:{}),
   }));
   process.exit(1);
 }
 
-function checkTables(database: Database, tables: string[]) {
-  for (const table of tables) {
-    const quoted = `"${table.replaceAll('"', '""')}"`;
-    const integrity = database.query(`PRAGMA integrity_check(${quoted})`).all() as Array<{ integrity_check: string }>;
-    if (integrity.length !== 1 || integrity[0]?.integrity_check !== 'ok')
-      throw new Error(`SQLite integrity_check(${table}) failed: ${JSON.stringify(integrity)}`);
-  }
-}
-
-// Foreign keys are checked before COMMIT so a violation rolls back and fails every retry.
-// Integrity checks run after COMMIT, on a read transaction. When those full scans ran inside
-// the writer reservation while the service was live, they held every owner write for 32 s
-// (2026-10-09). The resulting schema identifies
-// the tables to recheck, including rebuilds invisible to the preflight column comparison.
-// The same import also runs the row updates every
-// Concierge start runs unchecked, and the backup's checks cover the copy, not this file; a
-// release with no schema change was never whole-checked here either. Checking all 8.4 GB here
-// took about two minutes with Concierge stopped on 2026-11-04, longer than an agent's command
-// waits for it to come back. A failure here stops the deployment with that backup named.
+// Reopen the committed image as a reader, independently of the schema owner connection.
+const finishReadiness = beginOfflinePhase("schema_readiness");
+const ready = new Database(statePath, { readonly: true });
 try {
-  const finishIntegrityChecks = beginOfflinePhase('integrity_checks');
-  if (migrationTables) checkTables(migrationConnection, migrationTables);
-  else checks(migrationDatabase);
-  finishIntegrityChecks();
-} catch (error) {
-  console.error(JSON.stringify({ status: "migrated_check_failed", backup_path: backupPath,
-    error: error instanceof Error ? error.message : String(error) }));
-  process.exit(1);
+  const remaining = compareSchema(plan!.wanted, schemaShape(ready));
+  if (remaining.length || !ready.query("SELECT 1 FROM deployment_migration_audits WHERE id=?").get(auditId))
+    throw new Error("Committed migration schema or audit obligation could not be read back");
+} finally {
+  ready.close();
+  migrationDatabase.close();
 }
-const finishBackupRetention = beginOfflinePhase('backup_retention');
-const pruned = pruneAutomaticCopies();
-finishBackupRetention();
-console.log(JSON.stringify({ status: "migrated", backup_path: backupPath, pruned }));
-migrationDatabase.close();
+finishReadiness();
+console.log(JSON.stringify({ status: "migrated", backup_path: recoveryPath, audit_id: auditId }));

@@ -1,0 +1,45 @@
+---
+failure: Concierge's request API was unavailable for 233.836 seconds during release 33f4fb6d.
+date: 2026-12-25
+fix_commits: []
+cause_status: confirmed
+---
+
+# Post-commit structural check delayed release startup
+
+## What was seen
+
+The request surfaces closed at 14:54:33.124 UTC and reopened at 14:58:26.960 UTC.
+Schema comparison took 915 ms, the recovery pin 135 ms, and the schema import
+26.083 seconds. The post-commit structural checks took 199.696 seconds. Backup
+retention took 11 ms and new service recovery took 181 ms.
+
+## Cause
+
+The old check scanned old data and index pages for tables affected by new indexes
+or triggers. The transaction had already committed.
+
+## Fix
+
+The repair validates the intended
+catalog and changed foreign-key relationships before commit, records the nightly audit
+obligation in that transaction, and reopens the verified schema. The separate audit
+checks the full structure and foreign keys on a detached, consistent SQLite snapshot.
+
+## Acceptance scenario
+
+- **Seed:** A disposable ledger with historical turns, a wrong trigger, and an orphan.
+- **Action:** Try to migrate the wrong trigger, then add the correct trigger and kill
+  the migration process after commit. Audit a detached copy while issuing later writes.
+- **Expected:** The wrong trigger rolls back. The committed obligation survives the
+  crash. The audit reports the orphan, retains recovery evidence and preserves later writes.
+- **Replayable offline:** yes, using the fixtures below.
+
+Run `bun run bot/scripts/migration-check-scope-fixture.ts` and
+`bun run bot/scripts/migration-audit-acceptance.ts` from the repository root. The
+fixtures use disposable ledgers and check rejection of a wrong same-name object,
+scoped foreign-key refusal, a trigger added over historical rows, a killed migrator
+with a durable committed obligation, and a failed snapshot audit. They also measure
+write latency and WAL growth during the subsequent audit and verify later writes
+survive it. The fixture uses a disposable disk-floor rule. Production runs use the
+host rule and need sufficient storage before an installed check can start.

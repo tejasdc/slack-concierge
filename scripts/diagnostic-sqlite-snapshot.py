@@ -104,6 +104,8 @@ def parse_args():
     parser.add_argument("--max-seconds", type=positive_int, default=120,
                         help="whole copy including its flushes to disk (default 120)")
     parser.add_argument("--max-bytes", type=positive_int, default=8 * 1024**3)
+    parser.add_argument("--max-wal-growth", type=positive_int,
+                        help="stop if the pinned source WAL grows by this many bytes")
     return parser.parse_args()
 
 
@@ -125,7 +127,7 @@ def flush_written(fd):
         os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
 
 
-def snapshot(source_path, destination_path, max_seconds, max_bytes):
+def snapshot(source_path, destination_path, max_seconds, max_bytes, max_wal_growth=None):
     if not source_path.is_absolute() or not destination_path.is_absolute():
         raise SnapshotError("both paths must be absolute")
     if not stat.S_ISREG(source_path.lstat().st_mode):
@@ -151,6 +153,15 @@ def snapshot(source_path, destination_path, max_seconds, max_bytes):
         journal_mode = source.execute("PRAGMA journal_mode").fetchone()[0].lower()
         if journal_mode != "wal":
             raise SnapshotError("source must use WAL mode")
+        wal = Path(str(source_path) + "-wal")
+
+        def wal_size():
+            try:
+                return wal.stat().st_size
+            except FileNotFoundError:
+                return 0
+
+        wal_limit = wal_size() + max_wal_growth if max_wal_growth is not None else None
         source.execute("BEGIN")
         # BEGIN alone does not acquire a snapshot. This read pins one committed cut.
         source.execute("SELECT count(*) FROM sqlite_schema").fetchone()
@@ -185,18 +196,23 @@ def snapshot(source_path, destination_path, max_seconds, max_bytes):
                 copied = {"bytes": 0, "flushed_at": 0}
 
                 def check_progress(_status, remaining, total):
+                    if wal_limit is not None and wal_size() >= wal_limit:
+                        raise SnapshotError("source WAL growth exceeded the snapshot budget")
                     copied["bytes"] = (total - remaining) * page_size
                     if total * page_size > max_bytes:
                         raise SnapshotError("snapshot limit exceeded")
                     if copied["bytes"] - copied["flushed_at"] >= FLUSH_BYTES:
                         flush_written(staged_fd)
                         copied["flushed_at"] = copied["bytes"]
+                        if wal_limit is not None:
+                            refuse_below_floor(destination_parent, remaining * page_size)
                     if time.monotonic() >= deadline:
                         raise SnapshotError(
                             f"snapshot deadline exceeded after copying {copied['bytes']} of "
                             f"{total_bytes} bytes in {max_seconds}s; raise --max-seconds for this source")
 
                 source.backup(destination, pages=BACKUP_STEP_PAGES, progress=check_progress, sleep=0)
+                source.rollback()
                 destination.close()
                 destination = None
                 flush_written(staged_fd)
@@ -228,7 +244,7 @@ def main():
     args = parse_args()
     signal.signal(signal.SIGTERM, stop_on_terminate)
     try:
-        seconds = snapshot(args.source, args.destination, args.max_seconds, args.max_bytes)
+        seconds = snapshot(args.source, args.destination, args.max_seconds, args.max_bytes, args.max_wal_growth)
     except (SnapshotError, OSError, sqlite3.Error, ValueError) as error:
         print(f"snapshot failed: {error}", file=sys.stderr)
         return 1
