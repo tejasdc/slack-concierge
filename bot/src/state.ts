@@ -27,7 +27,7 @@ import {CodexAdmissionHolds,codexAdmissionHoldFact,codexHoldKind,expiredCodexRun
 import {sameRuntimeMaintenanceBinding,type RuntimeMaintenanceBinding,type RuntimeMaintenanceState} from './codex-runtime-maintenance';
 import {isProcessIdentity} from './runtime-identity';
 import {astraModelSqlPredicate} from './aliases';
-import {settledRequestTargetSql} from './native-unsent-recovery';
+import {nativeRecoveryBlockedSql} from './native-unsent-recovery';
 
 // Only the canonical writer owns schema upgrades. Read executors open a physically read-only
 // connection and must never run migration code during module initialization.
@@ -981,6 +981,7 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS slack_input_turn_claims ON slack_user_input_claims(turn_id,slack_user_msg_ts)
     WHERE kind IN ('turn','steering') AND turn_id IS NOT NULL;
   CREATE INDEX IF NOT EXISTS steering_unsettled ON turn_steering_messages(id) WHERE status IN ('queued', 'sending');
+  CREATE INDEX IF NOT EXISTS steering_unsettled_turn ON turn_steering_messages(turn_id) WHERE status IN ('queued','sending');
   CREATE INDEX IF NOT EXISTS steering_sending_turn ON turn_steering_messages(turn_id) WHERE status='sending';
   CREATE INDEX IF NOT EXISTS steering_notice_pending ON turn_steering_messages(id)
     WHERE notice_status='pending' AND status IN ('sent', 'failed', 'ambiguous');
@@ -1913,11 +1914,11 @@ export function interruptOrphanedTurn(turnId: number, observedOwnerId: string | 
     if (!turn) return;
     db.query(`UPDATE turns SET status='interrupted', agent_text=?, delivery_status='not_available',
               delivery_error=?, ended_at=CURRENT_TIMESTAMP WHERE id=?`).run(reason, reason, turnId);
-    db.query(`UPDATE turn_steering_messages
+    db.query(`UPDATE turn_steering_messages INDEXED BY steering_unsettled_turn
               SET status=CASE WHEN status='sending' THEN 'ambiguous' ELSE 'failed' END,
                   error=?, notice_status=CASE WHEN slack_user_msg_ts IS NULL THEN 'not_needed' ELSE 'pending' END, notice_next_attempt_ms=0
-              WHERE turn_id=? AND status IN ('queued', 'sending')`).run(reason, turnId);
-    db.query(`UPDATE turn_steering_messages
+              WHERE turn_id=? AND status IN ('queued','sending')`).run(reason, turnId);
+    db.query(`UPDATE turn_steering_messages INDEXED BY steering_notice_deferred
               SET notice_status=CASE WHEN slack_user_msg_ts IS NULL THEN 'not_needed' ELSE 'pending' END, notice_next_attempt_ms=0
               WHERE turn_id=? AND status='ambiguous' AND notice_status='deferred'`).run(turnId);
     queueTurnReactionCleanup(turnId);
@@ -3912,7 +3913,7 @@ export function markTurnSteeringMessageSending(steeringMessageId: number) {
   const result = db.query(`UPDATE turn_steering_messages SET status='sending'
             WHERE id=? AND status='queued' AND NOT EXISTS (
               SELECT 1 FROM session_inputs input WHERE input.id=turn_steering_messages.accepted_input_id
-                AND (${settledRequestTargetSql('input')} OR json_extract(input.receipt_json,'$.state') IN ('held','canceled'))
+                AND (${nativeRecoveryBlockedSql('input')} OR json_extract(input.receipt_json,'$.state') IN ('held','canceled'))
             )`).run(steeringMessageId);
   if (result.changes !== 1 && steeringStatus(steeringMessageId) !== "sending") {
     throw new Error(`Steering ${steeringMessageId} could not enter sending state.`);

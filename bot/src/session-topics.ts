@@ -5310,13 +5310,21 @@ function bookkeepingEvidenceChanged(checkpoint:BookkeepingCheckpoint):boolean {
       WHERE kind IN ('thread_link','topic_route','session_route') AND sequence>? LIMIT 1`).get(checkpoint.events))return true;
   if(db.query(`SELECT 1 FROM presentation_change_log INDEXED BY presentation_changes_inbox_lineage
       WHERE source_table IN ('inbox_topic_roots','session_handoffs') AND sequence>? LIMIT 1`).get(checkpoint.head))return true;
+  // An ordinary human root cannot supply reply evidence for a service root. Named
+  // replies, reviews and linked inputs can, as can changes to their source messages.
+  const mayAffectReplies=`NOT EXISTS (SELECT 1 FROM session_inputs input WHERE input.id=change.input_id
+    AND input.origin='human' AND json_extract(input.payload_json,'$.replyToMessage.messageId') IS NULL
+    AND json_extract(input.payload_json,'$.review.questions') IS NULL
+    AND NOT EXISTS (SELECT 1 FROM session_owner_events link WHERE link.input_id=input.id AND link.kind='thread_link'))`;
   const changed=db.query(`SELECT 1 FROM presentation_change_log change INDEXED BY presentation_changes_session
     WHERE change.session_id=? AND change.sequence>? AND (
-      change.source_table IN ('session_inputs','session_input_author_corrections','session_input_cancellations',
+      (change.source_table='session_inputs' AND ${mayAffectReplies})
+      OR change.source_table IN ('session_input_author_corrections','session_input_cancellations',
         'session_communication_requests','session_peer_requests')
       OR (change.source_table='session_owner_events' AND EXISTS(
         SELECT 1 FROM session_owner_events event WHERE event.sequence=CAST(change.row_key AS INTEGER)
-          AND event.kind IN ('accepted','inbox_capture','receipt','request','post','result')))
+          AND (event.kind IN ('request','post','result')
+            OR (event.kind IN ('accepted','inbox_capture','receipt') AND ${mayAffectReplies}))))
     ) LIMIT 1`);
   return checkpoint.lineage.some(id=>!!changed.get(id,checkpoint.head));
 }

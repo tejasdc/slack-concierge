@@ -90,3 +90,19 @@ from the original release schema rolled back on forced failure and rebuilt the
 exact obligations on retry. Post-serving conversation preparation and the filing
 watch still read historical Inbox messages. These are separate from adoption and
 request recovery. Installed first-rollout and repeat-rollout timing remain open.
+
+The final source review reproduced three remaining cases. The owner now
+checks the exact request before recovering or sending a prompt reminder.
+The Inbox verifier keeps its checkpoint when an ordinary top-level input
+cannot provide reply evidence, and still revalidates after a thread move.
+Adoption and orphan reconciliation use the indexes for the in-flight
+steering identity, unsettled steering and direct attention inputs.
+
+The disposable adoption fixture delivered one reminder for the open control
+and one cancellation notice for the canceled request. Neither original
+request was sent again. With 100 and 10,000 sent attempts, SQLite used
+24 VM steps for the adoption lookup, 620 for the orphan turn update and
+413 for the orphan steering update at both sizes. The exact sending attempt
+became ambiguous and the only attention obligation was for the direct
+parent input. The Inbox fixture resumed at reply 33 after unrelated input
+arrived in the same Inbox and retired the verified request.

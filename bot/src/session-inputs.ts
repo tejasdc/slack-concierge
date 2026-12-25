@@ -15,10 +15,10 @@ import {homedir} from 'node:os';
 import {join} from 'node:path';
 import {projectCoordinates} from './session-projects';
 import {currentInboxHolder,holdsInbox,INBOX_PIN_REFUSAL} from './inbox-session-pin';
-import {settledRequestTargetSql} from './native-unsent-recovery';
+import {nativeRecoveryBlockedSql} from './native-unsent-recovery';
 
-export function isSettledRequestTarget(inputId:string):boolean {
-  return !!db.query(`SELECT 1 FROM session_inputs input WHERE input.id=? AND ${settledRequestTargetSql('input')}`).get(inputId);
+function isNativeRecoveryBlocked(inputId:string):boolean {
+  return !!db.query(`SELECT 1 FROM session_inputs input WHERE input.id=? AND ${nativeRecoveryBlockedSql('input')}`).get(inputId);
 }
 
 const eventWriteCounts=new Map<string,{writes:number;rootCommits:number}>();
@@ -467,7 +467,7 @@ export function enqueueSessionInput(inputId:string) {
     if (!input) throw new Error('Accepted input does not exist.');
     if (input.turn_id!==null) return input;
     if (input.receipt_json&&JSON.parse(input.receipt_json).state) return input;
-    if(isSettledRequestTarget(inputId))return input;
+    if(isNativeRecoveryBlocked(inputId))return input;
     const session=getSessionById(input.session_id);
     if (!session) throw new Error('Accepted session does not exist.');
     if (sessionMetadata(session).canvasObservation) throw new Error('CANVAS_OBSERVATION_ONLY');
@@ -711,7 +711,7 @@ export function attachSessionSteering(inputId:string,turnId:number) {
     const input=getAcceptedSessionInput(inputId);
     if (!input) throw new Error('Unknown accepted input.');
     if(JSON.parse(input.payload_json).responseMode==='context')throw new Error('Saved context cannot be steered into a provider turn.');
-    if(isSettledRequestTarget(inputId)||['held','canceled'].includes(JSON.parse(input.receipt_json??'{}')?.state))return input;
+    if(isNativeRecoveryBlocked(inputId)||['held','canceled'].includes(JSON.parse(input.receipt_json??'{}')?.state))return input;
     if (input.steering_id!==null) return input;
     // Every attempt keeps its row as history; one that may have reached the provider is never repeated.
     if(steeringMayHaveReachedProvider(input.id))return input;
@@ -797,7 +797,7 @@ function releaseWaiting(sessionId:number,laterInputId:string|null,canJoin:(input
         AND NOT EXISTS (SELECT 1 FROM turn_steering_messages prior WHERE prior.accepted_input_id=input.id
           AND ${STEERING_MAY_HAVE_REACHED_PROVIDER})
         AND NOT EXISTS (SELECT 1 FROM turn_dependencies dependency WHERE dependency.turn_id=turn.id)
-        AND NOT ${settledRequestTargetSql('input')}
+        AND NOT ${nativeRecoveryBlockedSql('input')}
         AND (? IS NULL OR input.rowid<(SELECT rowid FROM session_inputs WHERE id=?))
       ORDER BY input.rowid`).all(sessionId,laterInputId,laterInputId,laterInputId,laterInputId) as {id:string;turn_id:number}[];
     // Ask before withdrawing: a refused message keeps its queued turn and is not touched again.
@@ -879,7 +879,7 @@ function continueUnsentAfterHandoff(input:AcceptedSessionInput):AcceptedSessionI
 export function recoverUnsentSteeredInput(inputId:string) {
   return db.transaction(()=>{
     const input=getAcceptedSessionInput(inputId);
-    if(!input||isSettledRequestTarget(inputId))return input;
+    if(!input||isNativeRecoveryBlocked(inputId))return input;
     // A message can have several attempts; the latest decides where it stands.
     const prior=db.query(`SELECT id,turn_id,status,provider_sent_at,slack_user_msg_ts FROM turn_steering_messages
       WHERE accepted_input_id=? ORDER BY id DESC LIMIT 1`).get(input.id) as {id:number;turn_id:number;status:string;provider_sent_at:string|null;slack_user_msg_ts:string|null}|null;

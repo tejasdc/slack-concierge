@@ -61,6 +61,33 @@ try {
     }
     return requestId;
   };
+  // Verify a complete page boundary in the active Inbox itself, not just a
+  // mutation from another conversation. The saved position must advance to
+  // reply 33 even when his ordinary top-level message arrives in between.
+  const pageNotice=`budget-room-v1:${randomUUID()}`;
+  accepted('service',pageNotice,'A service notice awaiting verification.');
+  const pageRequest=recovered(pageNotice);
+  for(let i=1;i<=33;i++){
+    const id=`page-reply-${i}`;
+    retainSessionInput({id,sessionId:inbox.id,scope:'surface:thinkering',actionId:id,kind:'input',origin:'human',
+      payload:{text:'An unrelated reply.',replyToMessage:{kind:'message',sessionId:`concierge:${inbox.id}`,messageId:human}}});
+    recordSessionEvent({eventId:`accepted:${id}`,sessionId:inbox.id,inputId:id,kind:'accepted',payload:{text:'An unrelated reply.'}});
+  }
+  const verification=()=>JSON.parse((db.query('SELECT checkpoint_json FROM inbox_bookkeeping_verification').get() as {checkpoint_json:string}).checkpoint_json);
+  const position=(id:string)=>(db.query('SELECT rowid AS position FROM session_inputs WHERE id=?').get(id) as {position:number}).position;
+  let pageBudget=0;
+  assert.deepEqual(await topics.retireRecoveredBookkeepingRequests(()=>++pageBudget>2),{retired:0});
+  const firstPage=verification();
+  assert.equal(firstPage.through[inbox.id],position('page-reply-32'));
+  accepted('human','ordinary-active-inbox-input','An ordinary top-level input in this same Inbox.');
+  pageBudget=0;
+  assert.deepEqual(await topics.retireRecoveredBookkeepingRequests(()=>++pageBudget>2),{retired:0});
+  const finalPage=verification();
+  assert.equal(finalPage.head,firstPage.head);
+  assert.equal(finalPage.through[inbox.id],position('page-reply-33'));
+  assert.deepEqual(await topics.retireRecoveredBookkeepingRequests(),{retired:1});
+  assert.equal((db.query('SELECT state FROM inbox_requests WHERE request_id=?').get(pageRequest) as {state:string}).state,'closed');
+
   const serviceReturn=recovered(returned,[groupedUpkeep]);
   const serviceUpkeep=recovered(upkeep);
   const laterUpkeep=`thread-upkeep:${randomUUID()}`;

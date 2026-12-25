@@ -553,10 +553,16 @@ still settles from the exact retained final reply.
 The original target of a settled local, peer or external request cannot
 reenter a queue or be sent as steering. Recovery, live handoff and the final
 sending transition check that exact binding. A separate service notice can
-carry the request ID without becoming its target. The owner tracks pending
+carry the request ID without becoming its target. A prompt reminder depends
+on its exact request still being open and, for local requests, unanswered.
+An unstarted obsolete reminder is removed from recovery and cannot enter
+sending. The separate cancellation notice can still reach the adopted run.
+The owner tracks pending
 steering, attention receipts and failed return handling from source writes in
 the same ledger transaction. The exact recorded attention receipt removes
-the corresponding work. Older settled rows stay available as history.
+the corresponding work. Orphan reconciliation looks up only unsettled
+steering and direct inputs eligible for attention. Older settled rows stay
+available as history.
 
 Thinkering's existing process serves the configured root-private capability socket. The source reader retains original bytes, exact version/branch/event/role/locator/hash and coverage. Partial inventory stays partial. Importing history creates searchable source provenance, not an execution owner. Historical candidates visibly carry `consultation-only` and separate availability before context/contact.
 
