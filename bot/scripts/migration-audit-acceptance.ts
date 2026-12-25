@@ -320,6 +320,17 @@ try {
   assert(!existsSync(automatic[0]!) && automatic.slice(1).every(existsSync));
   ok(run(audit, work));
 
+  const nextAutomatic = join(state, "backups", `state.pre-deployment-repair.${automaticStamp + 4}.db`);
+  publishSqliteBackup(source, nextAutomatic);
+  const nextWriter = ledgerWriteResults(new Database(source));
+  recordMigrationAudit(nextWriter, nextAutomatic, "certified-retention-fixture");
+  nextWriter.close();
+  const certified = run(audit, work);
+  ok(certified);
+  assert.match(certified.stdout.toString(), /migration_audit_passed/);
+  assert.match(certified.stdout.toString(), /migration_audit_retention/);
+  assert(!existsSync(automatic[1]!) && existsSync(automatic[2]!) && existsSync(nextAutomatic));
+
   const restart = performance.now();
   ok(run(migrations, "--schema-only"));
   console.log(JSON.stringify({migrationMs, restartReadMs: Math.round(performance.now() - restart),
