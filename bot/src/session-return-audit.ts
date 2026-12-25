@@ -26,7 +26,7 @@ const REQUESTER_CANCELLATION = `e.kind='final' AND r.outcome IS 'canceled'
       OR coalesce(json_extract(e.payload_json,'$.text'),'') GLOB
         '*, which now holds the requester''s place, canceled this request. The worker is told to stop.')`;
 const UNDELIVERED = (events: string, requests: string, extra: string) => `SELECT e.event_id, e.request_id, e.status, e.created_at_ms, r.source_session_id
-    FROM ${events} e JOIN ${requests} r ON r.request_id=e.request_id
+    FROM ${events} e INDEXED BY ${events}_undelivered_age CROSS JOIN ${requests} r ON r.request_id=e.request_id
     WHERE (e.kind='final' AND r.outcome IS NOT NULL OR json_extract(e.payload_json,'$.stalled')=1) AND e.accepted_input_id IS NULL
       AND NOT (${REQUESTER_CANCELLATION})
       AND e.status NOT IN ('held','retained','received') AND e.created_at_ms<=? ${extra}`;
@@ -48,18 +48,20 @@ export function undeliveredReturnRows(now=Date.now(),limit?:number):UndeliveredR
  * the ledger said `received` while nobody had read a word. A turn whose unacknowledged
  * input was later carried into another turn's context is excluded — that one did arrive.
  */
-const UNHANDLED = (events: string, requests: string, extra: string, cursor = false) => `SELECT ${cursor?'e.rowid AS reconciliation_rowid,':''}e.event_id, e.request_id, e.status, e.accepted_input_id, e.created_at_ms, r.source_session_id, turn.id AS turn_id, turn.status AS turn_status
-    FROM ${events} e JOIN ${requests} r ON r.request_id=e.request_id
-      JOIN session_inputs input ON input.id=e.accepted_input_id
-      JOIN turns turn ON turn.id=input.turn_id
-    WHERE (e.kind='final' AND r.outcome IS NOT NULL OR json_extract(e.payload_json,'$.stalled')=1)
+const UNHANDLED = (events: string, requests: string, extra: string) => `SELECT pending.event_position AS reconciliation_rowid,e.event_id, e.request_id, e.status, e.accepted_input_id, e.created_at_ms, r.source_session_id, turn.id AS turn_id, turn.status AS turn_status
+    FROM pending_return_audit pending INDEXED BY pending_return_audit_position
+      CROSS JOIN ${events} e ON e.event_id=pending.event_id AND e.accepted_input_id=pending.input_id
+      CROSS JOIN ${requests} r ON r.request_id=e.request_id
+      CROSS JOIN session_inputs input ON input.id=pending.input_id
+      CROSS JOIN turns turn ON turn.id=input.turn_id
+    WHERE pending.source=? AND (e.kind='final' AND r.outcome IS NOT NULL OR json_extract(e.payload_json,'$.stalled')=1)
       AND turn.status IN ('error','parked') AND turn.input_context_received_by_turn_id IS NULL
       AND NOT (${threadOnlyReturnInputSql('input')}) ${extra}`;
 const reported = new Set<string>();
 const reportedUnhandled = new Set<string>();
 const loggedUnhandled = new Set<string>();
 /**
- * Both scans read every settled result, and the communication wake runs many times a second
+ * The communication wake runs many times a second
  * under load; nothing here can be reported before a ten-minute grace, so once a minute is enough.
  * On 2026-10-07 the audit was a tenth of the owner's busy time while Tejas's replies waited.
  */
@@ -67,16 +69,19 @@ const AUDIT_EVERY_MS = 60 * 1000;
 let auditedAt = -Infinity;
 let incidentAuditTraceRemaining = 20;
 
-async function scanAuditRows<T>(table:string,sql:string,args:unknown[],visit:(row:T)=>void,stopped:()=>boolean) {
+async function scanAuditRows<T>(table:string,source:'peer'|'local',sql:string,visit:(row:T)=>void,stopped:()=>boolean) {
     if (incidentAuditTraceRemaining-- > 0)
         log('warn', 'incident_reconciliation_scan', { table, sql: sql.replace(/\s+/g, ' ').slice(0, 400) });
-    const highWater=(db.query(`SELECT max(rowid) AS value FROM ${table}`).get() as {value:number|null}).value??0;
+    const highWater=(db.query('SELECT max(event_position) AS value FROM pending_return_audit WHERE source=?')
+      .get(source) as {value:number|null}).value??0;
     const query=db.query(sql);
     let cursor=0;
+    let cursorId='';
     while(!stopped()) {
-        const row=query.get(...args,highWater,cursor) as (T&{reconciliation_rowid:number})|null;
+        const row=query.get(source,highWater,cursor,cursorId) as (T&{reconciliation_rowid:number;event_id:string})|null;
         if(!row)return true;
         cursor=row.reconciliation_rowid;
+        cursorId=row.event_id;
         visit(row);
         await new Promise<void>(resolve=>setImmediate(resolve));
     }
@@ -100,8 +105,9 @@ export async function auditUndeliveredReturns(now = Date.now(),stopped:()=>boole
         ['session_communication_events','session_communication_requests','AND r.source_input_id IS NOT NULL',false],
         ['session_peer_events','session_peer_requests','',true],
     ] as const) {
-      const complete=await scanAuditRows<any>(events,
-        `${UNHANDLED(events,requests,extra,true)} AND e.rowid<=? AND e.rowid>? ORDER BY e.rowid LIMIT 1`,[],row=>{
+      const complete=await scanAuditRows<any>(events,peer?'peer':'local',
+        `${UNHANDLED(events,requests,extra)} AND pending.event_position<=?
+          AND (pending.event_position,pending.event_id)>(?,?) ORDER BY pending.event_position,pending.event_id LIMIT 1`,row=>{
         if (seenInputs.has(row.accepted_input_id)) { reportedUnhandled.add(row.event_id); return; }
         seenInputs.add(row.accepted_input_id);
         if (reportedUnhandled.has(row.event_id)) return;

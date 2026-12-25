@@ -15,6 +15,11 @@ import {homedir} from 'node:os';
 import {join} from 'node:path';
 import {projectCoordinates} from './session-projects';
 import {currentInboxHolder,holdsInbox,INBOX_PIN_REFUSAL} from './inbox-session-pin';
+import {settledRequestTargetSql} from './native-unsent-recovery';
+
+export function isSettledRequestTarget(inputId:string):boolean {
+  return !!db.query(`SELECT 1 FROM session_inputs input WHERE input.id=? AND ${settledRequestTargetSql('input')}`).get(inputId);
+}
 
 const eventWriteCounts=new Map<string,{writes:number;rootCommits:number}>();
 setInterval(()=>{
@@ -462,6 +467,7 @@ export function enqueueSessionInput(inputId:string) {
     if (!input) throw new Error('Accepted input does not exist.');
     if (input.turn_id!==null) return input;
     if (input.receipt_json&&JSON.parse(input.receipt_json).state) return input;
+    if(isSettledRequestTarget(inputId))return input;
     const session=getSessionById(input.session_id);
     if (!session) throw new Error('Accepted session does not exist.');
     if (sessionMetadata(session).canvasObservation) throw new Error('CANVAS_OBSERVATION_ONLY');
@@ -647,9 +653,12 @@ export function discardQueuedTurnContinuations(sessionId:number,why:'new_input'|
 
 /** One startup pass for recent provider refusals that predate automatic continuation. */
 export function recoverProviderRefusalContinuations():Array<{turnId:number;provider:'codex'|'claude-code';reason:TurnContinuationReason}>{
+  return db.transaction(()=>{
+  const migration='legacy-provider-refusal-continuations-v1';
+  if(db.query('SELECT 1 FROM ledger_data_migrations WHERE name=?').get(migration))return [];
   const rows=db.query(`SELECT turn.id,turn.agent_text,turn.ended_at,turn.dispatch_attempt,
       session.provider_id AS provider
-    FROM turns turn JOIN sessions session ON session.id=turn.session_id
+    FROM turns turn INDEXED BY turns_recent_refusal CROSS JOIN sessions session ON session.id=turn.session_id
     WHERE turn.status='error' AND turn.ended_at>=datetime('now','-24 hours')
       AND turn.stop_requested_at IS NULL AND session.provider_id IN ('codex','claude-code')
       AND session.status<>'archived' AND COALESCE(json_extract(session.native_metadata_json,'$.suspended'),0)=0
@@ -672,7 +681,9 @@ export function recoverProviderRefusalContinuations():Array<{turnId:number;provi
     const input=queueTurnContinuation(row.id,reason);
     if(input?.turn_id!==null && input?.turn_id!==undefined)created.push({turnId:input.turn_id,provider:row.provider,reason});
   }
+  db.query('INSERT INTO ledger_data_migrations(name) VALUES (?)').run(migration);
   return created;
+  }).immediate();
 }
 /**
  * Whether an earlier live hand-off of this message could have reached the provider: sent, being
@@ -700,6 +711,7 @@ export function attachSessionSteering(inputId:string,turnId:number) {
     const input=getAcceptedSessionInput(inputId);
     if (!input) throw new Error('Unknown accepted input.');
     if(JSON.parse(input.payload_json).responseMode==='context')throw new Error('Saved context cannot be steered into a provider turn.');
+    if(isSettledRequestTarget(inputId)||['held','canceled'].includes(JSON.parse(input.receipt_json??'{}')?.state))return input;
     if (input.steering_id!==null) return input;
     // Every attempt keeps its row as history; one that may have reached the provider is never repeated.
     if(steeringMayHaveReachedProvider(input.id))return input;
@@ -769,8 +781,9 @@ export function releaseWaitingInputs(sessionId:number,canJoin:(input:AcceptedSes
 }
 function releaseWaiting(sessionId:number,laterInputId:string|null,canJoin:(input:AcceptedSessionInput)=>boolean):AcceptedSessionInput[] {
   return db.transaction(()=>{
-    const rows=db.query(`SELECT input.id AS id,turn.id AS turn_id FROM session_inputs input JOIN turns turn ON turn.id=input.turn_id
-      WHERE input.session_id=? AND (? IS NULL OR input.id<>?) AND input.kind='input' AND input.steering_id IS NULL
+    const rows=db.query(`SELECT input.id AS id,turn.id AS turn_id FROM turns turn INDEXED BY turns_session_queued
+      CROSS JOIN session_inputs input ON input.id=turn.accepted_input_id AND input.turn_id=turn.id
+      WHERE turn.session_id=? AND input.session_id=turn.session_id AND (? IS NULL OR input.id<>?) AND input.kind='input' AND input.steering_id IS NULL
         AND json_extract(input.receipt_json,'$.state') IS NULL
         AND json_extract(input.receipt_json,'$.forwardTarget') IS NULL
         AND (json_extract(input.payload_json,'$.delivery') IS NULL
@@ -784,6 +797,7 @@ function releaseWaiting(sessionId:number,laterInputId:string|null,canJoin:(input
         AND NOT EXISTS (SELECT 1 FROM turn_steering_messages prior WHERE prior.accepted_input_id=input.id
           AND ${STEERING_MAY_HAVE_REACHED_PROVIDER})
         AND NOT EXISTS (SELECT 1 FROM turn_dependencies dependency WHERE dependency.turn_id=turn.id)
+        AND NOT ${settledRequestTargetSql('input')}
         AND (? IS NULL OR input.rowid<(SELECT rowid FROM session_inputs WHERE id=?))
       ORDER BY input.rowid`).all(sessionId,laterInputId,laterInputId,laterInputId,laterInputId) as {id:string;turn_id:number}[];
     // Ask before withdrawing: a refused message keeps its queued turn and is not touched again.
@@ -865,7 +879,7 @@ function continueUnsentAfterHandoff(input:AcceptedSessionInput):AcceptedSessionI
 export function recoverUnsentSteeredInput(inputId:string) {
   return db.transaction(()=>{
     const input=getAcceptedSessionInput(inputId);
-    if(!input)return input;
+    if(!input||isSettledRequestTarget(inputId))return input;
     // A message can have several attempts; the latest decides where it stands.
     const prior=db.query(`SELECT id,turn_id,status,provider_sent_at,slack_user_msg_ts FROM turn_steering_messages
       WHERE accepted_input_id=? ORDER BY id DESC LIMIT 1`).get(input.id) as {id:number;turn_id:number;status:string;provider_sent_at:string|null;slack_user_msg_ts:string|null}|null;
@@ -914,11 +928,6 @@ export function recoverUnsentAntigravityInputs() {
     ORDER BY input.rowid`).all() as {id:string;request_id:string|null}[];
   let queued=0;
   for(const row of rows) {
-    // A later answer or cancellation already settled this exact obligation. A closed Inbox
-    // request has no thread upkeep left to perform; neither should consume another model turn.
-    if(row.request_id&&db.query('SELECT 1 FROM session_communication_requests WHERE request_id=? AND outcome IS NOT NULL').get(row.request_id))continue;
-    if(row.request_id&&db.query('SELECT 1 FROM session_external_requests WHERE request_id=? AND outcome IS NOT NULL').get(row.request_id))continue;
-    if(row.request_id&&db.query('SELECT 1 FROM session_peer_deliveries WHERE request_id=? AND closed_at_ms IS NOT NULL').get(row.request_id))continue;
     if(row.id.startsWith('thread-upkeep:')&&row.request_id
       &&db.query("SELECT 1 FROM inbox_requests WHERE request_id=? AND state='closed'").get(row.request_id))continue;
     const recovered=recoverUnsentSteeredInput(row.id);

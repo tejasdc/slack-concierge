@@ -1151,8 +1151,11 @@ request from its retained admission and reply target before it has a dialogue
 event. A held or canceled input, or an author correction, cannot supply that
 proof. When there is no valid proof, the correction checks older explicit
 replies and question reviews in pages after the request API is ready. It keeps
-unverified requests open and retries through normal Inbox upkeep if the ledger
-changes while it reads.
+unverified requests open and excludes them from automatic stuck-work admission.
+The verifier checkpoints its progress. A change to the relevant Inbox evidence
+invalidates the affected verification pass. Ordinary activity in another
+conversation leaves its checkpoint usable. Thread upkeep looks for replies by
+the exact messages and reviewed question named in a decision.
 An owner-ledger correction retires previously recovered service-notice requests (returns, upkeep,
 allowance, area, cut-off turn, background-job and watch notices alike) only when every
 root in their topic is a service-origin input, there is one request sourced to one of those

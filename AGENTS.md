@@ -41,6 +41,8 @@ wording and Tejas's quoted reasons as dated evidence, not current operating auth
 - Legacy input-claim repair commits its completion through the
   [migration gate](docs/runbooks/DEPLOYMENT.md#state-migration-and-backups).
   Both startup paths adopt surviving executions before reconciling orphaned work.
+  Recovery verifies exact request targets and reads maintained outstanding work.
+  See [session ownership](docs/architecture/SESSION-OWNER.md).
 - Merge a checked pull request with `scripts/merge-pr.sh <number>`, which serialises
   merges so concurrent fixes stop invalidating each other's required check; see
   [merge lane](docs/runbooks/DEPLOYMENT.md#merge-lane).

@@ -15,7 +15,7 @@ import {carryingTurn,getAcceptedSessionInput,humanAuthored,nativeRunId,sessionIn
 import {retainedReplyTarget} from './inbox-reply-lineage';
 import {assertInputContent} from './lab-content-disclosure';
 import {INBOX_LINEAGE_SQL} from './inbox-lineage-sql';
-import {presentationHead} from './presentation-changes';
+import {presentationEpoch,presentationHead} from './presentation-changes';
 import {askedAnswerPostIds,askedAnswerStatus,requireAskedAnswer} from './asked-answer';
 import {BUG_REPORT_OWN_THREAD,isBugReportInput,capturePresentation,inboxMessage,inboxMessageById,inboxMessageId,inboxRowByMessageId,inboxRows,inboxSession,inboxThreadLink,inboxThreadRoot,postForwardedThreadAnswer} from './session-inbox';
 import {answerClosingLine} from './answer-closing-line';
@@ -981,6 +981,30 @@ function questionView(question:StoredQuestion,replies:HumanReply[]) {
   const reading=db.query('SELECT kind,revision,at,by_json FROM inbox_topic_reading WHERE topic_id=? AND item_id=? ORDER BY at').all(question.topicId,question.questionId) as any[];
   const reads=readsFor(question);
   return {...questionDisplay(question,replies,reading,reads),...(question.kind==='asked'?{answerStatus:askedAnswerStatus(db,question,reads.length>0)}:{})};
+}
+function repliesToQuestion(question:StoredQuestion,read?:ReadIndex):HumanReply[] {
+  const roots=topicRoots(question.topicId);
+  if(read)return latestHumanReply(read,roots);
+  if(!OPEN_QUESTION_STATES.includes(question.state)||!roots.length)return [];
+  const candidates=db.query(`WITH named(id) AS (
+    SELECT input_id FROM inbox_review_reply_keys WHERE question_id=?
+    UNION SELECT id FROM session_inputs INDEXED BY session_inputs_inbox_reply_target
+      WHERE origin='human' AND kind IN ('input','create','inbox-capture')
+        AND json_extract(payload_json,'$.replyToMessage.messageId') IN (SELECT value FROM json_each(?))
+  ) SELECT input.* FROM named CROSS JOIN session_inputs input ON input.id=named.id
+    WHERE input.session_id IN (${inboxLineageSql}) ORDER BY input.created_at DESC,input.rowid DESC`)
+    .all(question.questionId,JSON.stringify(question.sources),inboxSession()?.id??topicRow(question.topicId).sessionId) as AcceptedSessionInput[];
+  for(const input of candidates){
+    const at=iso(input.created_at);
+    if(!at||at<=question.updatedAt)continue;
+    const root=bookkeepingReplyRoot(input);
+    if(root&&roots.includes(root)){
+      const reviews=JSON.parse(input.payload_json)?.review?.questions;
+      return [{inputId:input.id,at,replyTo:retainedReplyTarget(input)?.messageId??null,
+        reviews:Array.isArray(reviews)?reviews.map(review=>String(review?.id??'')):[]}];
+    }
+  }
+  return [];
 }
 /**
  * A dispatch as it stands now, not as it stood when the router linked it: the linked record is a
@@ -4463,6 +4487,8 @@ function recoverySource(request:StoredRequest):{inputId:string;runId:string;unce
 }
 /** A recovery remains due until another dispatch is linked or a checked completion closes it. */
 function nextRecoveryAttempt(item:Stuck):number|null {
+  const bookkeeping=recoveredBookkeepingCandidate(item.topicId);
+  if(bookkeeping?.request.requestId===item.requestId&&!bookkeepingHasReply(item.topicId,bookkeeping.roots))return null;
   const prefix=`topic-recovery:${item.key}:`;
   const latest=db.query(`SELECT event_id,payload_json,created_at FROM session_owner_events WHERE event_id>=? AND event_id<? ORDER BY sequence DESC LIMIT 1`)
     .get(prefix,`${prefix}\uffff`) as {event_id:string;payload_json:string;created_at:string}|null;
@@ -4536,13 +4562,13 @@ function questionAgents(question:StoredQuestion,routerAddress:string):string[] {
  * requests sent to the writing agent while it waited on "Please unlock your Mac" were flagged as
  * dropped every half hour).
  */
-function agentWaitingOnHim(latest:Work,read:ReadIndex,routerAddress:string):string|null {
+function agentWaitingOnHim(latest:Work,read:ReadIndex|undefined,routerAddress:string):string|null {
   if(!latest.target)return null;
   const questions=(db.query(`SELECT * FROM inbox_questions WHERE kind='decision' AND state IN ('open','partial')
     AND context='ready' AND created_at<=?`).all(new Date(latest.createdAtMs).toISOString()) as any[]).map(toStoredQuestion);
   for(const question of questions) {
     if(!questionAgents(question,routerAddress).includes(latest.target))continue;
-    if(awaitingHim(questionView(question,latestHumanReply(read,topicRoots(question.topicId)))))return question.questionId;
+    if(awaitingHim(questionView(question,repliesToQuestion(question,read))))return question.questionId;
   }
   return null;
 }
@@ -4609,10 +4635,9 @@ function supersededWaitingAttempts(request:StoredRequest,works:Work[]):{requestI
  * Settles open requests with checked completion or an explicit human Stop. Returns all other
  * obligations with no live attempt or ready question to the router for recovery.
  */
-function settleEndedRequests(topicId:string,read:ReadIndex,superseded:{requestId:string;replacedBy:string}[]=[]):{stuck:Stuck[];settled:number} {
+function settleEndedRequests(topicId:string,read:ReadIndex|undefined,superseded:{requestId:string;replacedBy:string}[]=[]):{stuck:Stuck[];settled:number} {
   const stuck:Stuck[]=[];
   let settled=0;
-  const replies=latestHumanReply(read,topicRoots(topicId));
   for(const request of topicRequests(topicId).filter(item=>item.state==='open')) {
     const topic=topicRow(topicId);
     if(topic.state==='closed'&&topic.closure?.by?.kind==='human'
@@ -4639,10 +4664,10 @@ function settleEndedRequests(topicId:string,read:ReadIndex,superseded:{requestId
     const latestHeld=latest?heldAttemptSince(latest):null;
     const dispatchIds=new Set(request.dispatches.map((dispatch:any)=>String(dispatch?.requestId??'')));
     const decisionViews=questionsOfRequest(topicId,request).filter(question=>question.kind==='decision')
-      .map(question=>questionView(question,replies));
+      .map(question=>questionView(question,repliesToQuestion(question,read)));
     const openRequests=topicRequests(topicId).filter(candidate=>candidate.state==='open');
     const legacyViews=topicQuestions(topicId).filter(question=>question.kind==='decision'&&OPEN_QUESTION_STATES.includes(question.state)
-      &&unlinkedQuestionImplies(question,request,openRequests)).map(question=>questionView(question,replies));
+      &&unlinkedQuestionImplies(question,request,openRequests)).map(question=>questionView(question,repliesToQuestion(question,read)));
     const pendingAnswer=[...decisionViews,...legacyViews].find(question=>!!question.pendingReply)?.pendingReply;
     const sharedDecisionWaiting=latest?.disposition==='needs_decision'&&request.dispatches.some((dispatch:any)=>dispatch.sharedAcrossTopic&&dispatch.requestId===latest.id)
       &&!!db.query(`SELECT 1 FROM inbox_questions WHERE kind='decision' AND state IN ('open','partial','deferred')
@@ -4716,7 +4741,7 @@ function settleEndedRequests(topicId:string,read:ReadIndex,superseded:{requestId
  * Links his replies, settles ended requests and closes the thread when that left nothing in it.
  * `answered` marks an agent's final answer having just arrived here, itself an ending.
  */
-function keepThreadCurrent(topicId:string,forwards=forwardedReplies(),answered=false,read=readIndex(inboxOrThrow().id),
+function keepThreadCurrent(topicId:string,forwards=forwardedReplies(),answered=false,read?:ReadIndex,
   superseded:{requestId:string;replacedBy:string}[]=[]):Stuck[] {
   return db.transaction(()=>{
     linkForwardedReplies(topicId,forwards);
@@ -4774,17 +4799,8 @@ async function keepThreadsCurrentPass(admit?:(input:{sessionId:number;inputId:st
   const session=inboxSession();
   if(!session)return {threads:0,closed:0,settled:0,flagged:0};
   if(bookkeepingVerificationInterrupted)await retireRecoveredBookkeepingRequests();
-  // The pass reads the thread index (the unfiled wake, topic views). Its guard only skips while a warm
-  // runs, so a pass before the startup warm began built the cold index in one synchronous read: on
-  // 2026-11-17 the usage watch's first tick, thirty seconds after start and before the owner was
-  // online, held the owner 8.5 s and left the warm nothing to do. It now waits for the yielding warm.
-  await warmedEntryIndex();
   refreshRootMemo();
   const forwards=forwardedReplies();
-  const hasOpenDecision=!!db.query(`SELECT 1 FROM inbox_questions question
-    JOIN inbox_requests request ON request.topic_id=question.topic_id AND request.state='open'
-    WHERE question.state IN ('open','partial') AND question.kind='decision' LIMIT 1`).get();
-  const read=hasOpenDecision?readIndex(session.id,true):{humanReplies:new Map<string,HumanReply[]>()};
   const running=new Set(forwards.filter(forward=>forward.outcome===null&&forward.root).map(forward=>topicOfRoot(forward.root!)).filter((id):id is string=>!!id));
   const open=(db.query(`SELECT topic_id FROM inbox_topics WHERE session_id IN (${inboxLineageSql}) AND state='open'`).all(session.id) as {topic_id:string}[]).map(row=>row.topic_id);
   const closedWithOpenRequests=(db.query(`SELECT DISTINCT request.topic_id FROM inbox_requests request
@@ -4798,7 +4814,7 @@ async function keepThreadsCurrentPass(admit?:(input:{sessionId:number;inputId:st
   const superseded:{requestId:string;replacedBy:string}[]=[];
   let nextYield=Date.now()+40;
   for(const topicId of new Set([...open,...running,...closedWithOpenRequests])) {
-    try{stuck.push(...keepThreadCurrent(topicId,forwards,false,read,superseded));}
+    try{stuck.push(...keepThreadCurrent(topicId,forwards,false,undefined,superseded));}
     catch(error){log('error','inbox_thread_upkeep_failed',{topic_id:topicId,message:error instanceof Error?error.message:String(error)});}
     if(Date.now()>=nextYield){await yieldThreadUpkeep();nextYield=Date.now()+40;}
   }
@@ -4831,7 +4847,7 @@ async function keepThreadsCurrentPass(admit?:(input:{sessionId:number;inputId:st
       // answers before admitting recovery from an earlier view of this thread.
       const members:(Stuck&{attempt:number})[]=[];
       for(const snapshot of group) {
-        const current=keepThreadCurrent(snapshot.topicId,forwards,false,readIndex(session.id,true))
+        const current=keepThreadCurrent(snapshot.topicId,forwards,false)
           .find(candidate=>candidate.requestId===snapshot.requestId);
         if(!current||current.work!==snapshot.work||nextRecoveryAttempt(current)!==snapshot.attempt)continue;
         members.push({...current,attempt:snapshot.attempt});
@@ -4870,7 +4886,12 @@ async function keepThreadsCurrentPass(admit?:(input:{sessionId:number;inputId:st
       flagged++;
     } catch(error) {log('error','inbox_thread_upkeep_flag_failed',{request_id:group[0].requestId,requests:group.length,message:error instanceof Error?error.message:String(error)});}
   }
-  if(admit)try{wakeRouterForUnfiled(session,admit);}
+  if(admit)try{
+    // Independent of request recovery: the filing watch needs the conversation index. It must
+    // finish a cold rebuild in yielding steps before inspecting unfiled roots.
+    await warmedEntryIndex();
+    wakeRouterForUnfiled(session,admit);
+  }
     catch(error){log('error','inbox_unfiled_wake_failed',errorFields(error));}
   const closed=(db.query(`SELECT count(*) AS count FROM inbox_topics WHERE session_id IN (${inboxLineageSql}) AND state='closed'`).get(session.id) as {count:number}).count-closedBefore;
   const settled=openRequestsBefore-(db.query("SELECT count(*) AS count FROM inbox_requests WHERE state='open'").get() as {count:number}).count;
@@ -5218,6 +5239,7 @@ function finishedWithCheckedAnswer(dispatchId:string):boolean {
   return !!work&&work.outcome==='answered'&&work.disposition!=='needs_decision'&&work.disposition!=='failed'&&!work.notCheckedReason;
 }
 function recoveredBookkeepingCandidate(topicId:string) {
+  if(!db.query("SELECT 1 FROM inbox_topics WHERE topic_id=? AND recovered=1 AND state='open'").get(topicId))return null;
   const roots=topicRoots(topicId);
   if(!roots.length)return null;
   const inputs=roots.map(root=>getAcceptedSessionInput(root));
@@ -5266,6 +5288,38 @@ function bookkeepingReplyRoot(input:AcceptedSessionInput):string|null {
 }
 
 let bookkeepingVerificationInterrupted=false;
+function bookkeepingHasReply(topicId:string,roots:string[],lineage?:ReadonlySet<number>):boolean {
+  const proof=db.query('SELECT input_id FROM inbox_bookkeeping_reply_proof WHERE topic_id=?').get(topicId) as {input_id:string}|null;
+  const reply=proof&&getAcceptedSessionInput(proof.input_id);
+  if(!reply)return false;
+  const session=lineage?null:inboxSession();
+  if(lineage?!lineage.has(reply.session_id):!session
+    ||!db.query(`SELECT 1 FROM (${inboxLineageSql}) WHERE id=?`).get(session.id,reply.session_id))return false;
+  return roots.includes(bookkeepingReplyRoot(reply)??'');
+}
+type BookkeepingCheckpoint={head:number;epoch:number;events:number;lineage:number[];inboxes:number[];roots:Record<string,string[]>;through:Record<number,number>};
+function bookkeepingInboxIds():number[] {
+  return (db.query("SELECT id FROM sessions INDEXED BY sessions_inbox WHERE json_extract(native_metadata_json,'$.inbox')=1 ORDER BY id")
+    .all() as {id:number}[]).map(row=>row.id);
+}
+function bookkeepingEvidenceChanged(checkpoint:BookkeepingCheckpoint):boolean {
+  const epoch=presentationEpoch(db);
+  if(epoch.epoch!==checkpoint.epoch||epoch.retained_after>checkpoint.head)return true;
+  if(JSON.stringify(bookkeepingInboxIds())!==JSON.stringify(checkpoint.inboxes))return true;
+  if(db.query(`SELECT 1 FROM session_owner_events INDEXED BY session_owner_events_bookkeeping_topology
+      WHERE kind IN ('thread_link','topic_route','session_route') AND sequence>? LIMIT 1`).get(checkpoint.events))return true;
+  if(db.query(`SELECT 1 FROM presentation_change_log INDEXED BY presentation_changes_inbox_lineage
+      WHERE source_table IN ('inbox_topic_roots','session_handoffs') AND sequence>? LIMIT 1`).get(checkpoint.head))return true;
+  const changed=db.query(`SELECT 1 FROM presentation_change_log change INDEXED BY presentation_changes_session
+    WHERE change.session_id=? AND change.sequence>? AND (
+      change.source_table IN ('session_inputs','session_input_author_corrections','session_input_cancellations',
+        'session_communication_requests','session_peer_requests')
+      OR (change.source_table='session_owner_events' AND EXISTS(
+        SELECT 1 FROM session_owner_events event WHERE event.sequence=CAST(change.row_key AS INTEGER)
+          AND event.kind IN ('accepted','inbox_capture','receipt','request','post','result')))
+    ) LIMIT 1`);
+  return checkpoint.lineage.some(id=>!!changed.get(id,checkpoint.head));
+}
 /** Revalidate exact positive evidence first. Only unresolved candidates need the paged historical
  * pass. While it runs, a change to canonical inputs or lineage invalidates negative evidence. */
 export async function retireRecoveredBookkeepingRequests(stopped:()=>boolean=()=>false) {
@@ -5273,31 +5327,42 @@ export async function retireRecoveredBookkeepingRequests(stopped:()=>boolean=()=
   if(!session||stopped())return {retired:0};
   bookkeepingVerificationInterrupted=false;
   const head=presentationHead(db);
+  const epoch=presentationEpoch(db).epoch;
+  const inboxes=bookkeepingInboxIds();
+  const events=(db.query('SELECT COALESCE(MAX(sequence),0) AS head FROM session_owner_events').get() as {head:number}).head;
   const candidates=db.query("SELECT topic_id,session_id FROM inbox_topics WHERE recovered=1 AND state='open'")
     .all() as {topic_id:string;session_id:number}[];
   if(!candidates.length)return {retired:0};
   const pending=new Map<string,(typeof candidates)[number]>();
   const rootsToTopic=new Map<string,string>();
+  const roots:Record<string,string[]>={};
   const lineage=new Set<number>();
   for(const id of new Set([session.id,...candidates.map(candidate=>candidate.session_id)]))
     for(const row of db.query(inboxLineageSql).all(id) as {id:number}[])lineage.add(row.id);
   for(const candidate of candidates) {
     const topicId=candidate.topic_id, current=recoveredBookkeepingCandidate(topicId);
     if(!current)continue;
-    const proof=db.query('SELECT input_id FROM inbox_bookkeeping_reply_proof WHERE topic_id=?').get(topicId) as {input_id:string}|null;
-    const reply=proof&&getAcceptedSessionInput(proof.input_id);
-    if(reply&&lineage.has(reply.session_id)&&current.roots.includes(bookkeepingReplyRoot(reply)??''))continue;
+    if(bookkeepingHasReply(topicId,current.roots,lineage))continue;
     pending.set(topicId,candidate);
+    roots[topicId]=[...current.roots].sort();
     for(const root of current.roots)rootsToTopic.set(root,topicId);
   }
   if(!pending.size)return {retired:0};
+  const snapshot=(db.query('SELECT checkpoint_json FROM inbox_bookkeeping_verification WHERE singleton=1').get() as {checkpoint_json:string}|null);
+  const saved=snapshot?JSON.parse(snapshot.checkpoint_json) as BookkeepingCheckpoint:null;
+  const sessions=[...lineage].sort((a,b)=>a-b);
+  const checkpoint=saved&&JSON.stringify(saved.lineage)===JSON.stringify(sessions)
+    &&Object.entries(roots).every(([topicId,topicRoots])=>JSON.stringify(saved.roots[topicId])===JSON.stringify(topicRoots))
+    &&!bookkeepingEvidenceChanged(saved)?saved:{head,epoch,events,lineage:sessions,inboxes,roots,through:{}};
+  const save=db.query(`INSERT INTO inbox_bookkeeping_verification(singleton,checkpoint_json) VALUES(1,?)
+    ON CONFLICT(singleton) DO UPDATE SET checkpoint_json=excluded.checkpoint_json`);
   const page=db.query(`SELECT rowid AS position,* FROM session_inputs INDEXED BY session_inputs_inbox_review_or_reply
     WHERE origin='human' AND kind IN ('input','create','inbox-capture')
       AND (json_extract(payload_json,'$.review.questions') IS NOT NULL
         OR json_extract(payload_json,'$.replyToMessage.messageId') IS NOT NULL)
       AND session_id=? AND rowid>? ORDER BY rowid LIMIT 32`);
-  for(const sessionId of lineage){
-    let after=0;
+  for(const sessionId of sessions){
+    let after=checkpoint.through[sessionId]??0;
     while(pending.size&&!stopped()){
       const rows=page.all(sessionId,after) as (AcceptedSessionInput&{position:number})[];
       if(!rows.length)break;
@@ -5308,6 +5373,8 @@ export async function retireRecoveredBookkeepingRequests(stopped:()=>boolean=()=
           ON CONFLICT(topic_id) DO UPDATE SET input_id=excluded.input_id`).run(topicId,reply.id);
       }
       after=rows.at(-1)!.position;
+      checkpoint.through[sessionId]=after;
+      save.run(JSON.stringify(checkpoint));
       await new Promise<void>(resolve=>setImmediate(resolve));
     }
   }
@@ -5315,10 +5382,11 @@ export async function retireRecoveredBookkeepingRequests(stopped:()=>boolean=()=
   // Check under the writer reservation immediately before applying negative evidence. A change
   // can resolve a previously unreadable target, move a thread, or admit a held reply.
   return db.transaction(()=>{
-    if(presentationHead(db)!==head){
+    if(bookkeepingEvidenceChanged(checkpoint)){
       bookkeepingVerificationInterrupted=true;
       return {retired:0,retry:true};
     }
+    db.query('DELETE FROM inbox_bookkeeping_verification WHERE singleton=1').run();
     let retired=0;
     for(const {topic_id:topicId,session_id:topicSessionId} of pending.values()){
       const current=recoveredBookkeepingCandidate(topicId);

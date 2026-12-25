@@ -72,3 +72,21 @@ attempts, and records completion of the old retry normalization. The disposable
 checks include both missing-event reply shapes, held and canceled replies, an
 author correction, 700 unrelated historical replies, and zero remaining steering
 candidates after 10,000 failed attempts were superseded.
+
+The second review found two custody gaps. A recovered bookkeeping request could
+generate a new turn before reply verification, and taking back a live execution
+could reintroduce a canceled request on that run. Automatic Inbox recovery now
+requires verified work, and queue recovery and steering check the exact request
+target through the final sending transition. Return and cancellation notices
+retain their own input identities. Reply verification checkpoints its pages
+and ignores unrelated conversation writes.
+
+The disposable follow-up exercised upkeep before bookkeeping verification,
+an interrupted pass resumed after an unrelated write, canceled steering,
+and zero outstanding recovery across 10,000 historical steering entries and
+10,000 historical return events. Bun SQLite plans used indexed queue, sending,
+notification, status, outbox, attention and return populations. A guarded import
+from the original release schema rolled back on forced failure and rebuilt the
+exact obligations on retry. Post-serving conversation preparation and the filing
+watch still read historical Inbox messages. These are separate from adoption and
+request recovery. Installed first-rollout and repeat-rollout timing remain open.

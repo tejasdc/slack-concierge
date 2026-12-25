@@ -1369,7 +1369,8 @@ export class SessionExecutionHost {
         if(input.steering_id!==null)return true;
         if(steeringMayHaveReachedProvider(input.id))return false;
         const attached=attachSessionSteering(input.id,target.turnId);
-        const steeringId=attached.steering_id!;
+        const steeringId=attached.steering_id;
+        if(steeringId===null)return false;
         // A follow-up's delivery changes mid-turn with no other owner event on it, so each
         // change is announced on that input; surfaces refresh its receipt at once instead
         // of showing it queued until their next periodic check.
@@ -2129,7 +2130,7 @@ export class SessionExecutionHost {
     const current=getSessionById(session.id)!;
     const turn=db.query('SELECT provider_turn_id FROM turns WHERE id=?').get(adoption.claim.turn_id) as {provider_turn_id:string|null}|null;
     if(!current.agent_session_uuid)throw new ProviderDispatchError({message:'The Codex thread this run started is unknown; it cannot be followed.',terminalConfirmed:false,toolsUsed:[]});
-    const sending=(db.query(`SELECT input.id FROM turn_steering_messages steering
+    const sending=(db.query(`SELECT input.id FROM turn_steering_messages steering INDEXED BY steering_sending_turn
       CROSS JOIN session_inputs input INDEXED BY session_inputs_steering ON input.steering_id=steering.id
       WHERE steering.turn_id=? AND steering.status='sending'`).all(adoption.claim.turn_id) as {id:string}[]).map(row=>row.id);
     const appServerClient=adoption.processor.agentTestDedicatedCodex===true?ownerCodexAppServerClient():undefined;

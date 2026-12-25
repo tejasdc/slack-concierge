@@ -7,9 +7,10 @@ const scratch=mkdtempSync(join(tmpdir(),'concierge-startup-recovery-'));
 process.env.CONCIERGE_STATE_DIR=scratch;
 process.env.CONCIERGE_CAPTURE_STATE_DIR=join(scratch,'capture');
 
-const {db,recoverUnsettledSteeringMessages}=await import('../src/state');
+const {db,markTurnSteeringMessageSending,recoverUnsettledSteeringMessages}=await import('../src/state');
 const inputs=await import('../src/session-inputs');
 const {SessionExecutionHost}=await import('../src/session-execution-host');
+const {auditUndeliveredReturns}=await import('../src/session-return-audit');
 try{
   const outside=inputs.createNativeSession('codex',{title:'Outside',summary:undefined,outside:true});
   const google=inputs.createNativeSession('antigravity',{title:'Google',summary:undefined});
@@ -50,6 +51,32 @@ try{
   assert.notEqual(inputs.getAcceptedSessionInput(waiting.id)!.turn_id,outsideTurn);
   assert.equal(inputs.getAcceptedSessionInput(waiting.id)!.steering_id,null);
 
+  const canceled=inputs.retainSessionInput({id:'canceled-target',sessionId:google.id,scope:'fixture-agent',
+    actionId:'canceled-target',kind:'input',origin:'agent',requestId:'cancel-request',payload:{text:'Canceled target'}}).input;
+  const canceledAttempt=inputs.attachSessionSteering(canceled.id,googleTurn);
+  const source=inputs.getAcceptedSessionInput('outside-turn')!;
+  const request=db.query(`INSERT INTO session_communication_requests(request_id,source_input_id,source_turn_id,source_session_id,
+      target_session_id,target_input_id,action_id,payload_json,payload_hash,due_at_ms,created_at_ms)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?)`);
+  request.run('cancel-request',source.id,outsideTurn,outside.id,google.id,canceled.id,'cancel-request','{}','test',0,Date.now());
+  db.query("UPDATE session_communication_requests SET outcome='canceled' WHERE request_id='cancel-request'").run();
+  assert.throws(()=>markTurnSteeringMessageSending(canceledAttempt.steering_id!),/could not enter sending state/);
+  recoverUnsettledSteeringMessages(()=>false);
+  assert.deepEqual(candidates(),[]);
+  assert.equal(inputs.recoverUnsentSteeredInput(canceled.id)!.steering_id,canceledAttempt.steering_id);
+  const delivered:string[]=[];
+  Object.assign(host,{steer:(input:{id:string})=>{
+    delivered.push(input.id);
+    return inputs.attachSessionSteering(input.id,googleTurn).steering_id!==null;
+  }});
+  const pull=host as unknown as {pullWaitingInputs(sessionId:number):void};
+  pull.pullWaitingInputs(google.id);
+  assert(!delivered.includes(canceled.id));
+  assert.equal((db.query('SELECT count(*) AS n FROM turn_steering_messages WHERE accepted_input_id=?').get(canceled.id) as {n:number}).n,1);
+  const notice=inputs.retainSessionInput({id:'cancel-notice',sessionId:google.id,scope:'fixture-service',
+    actionId:'cancel-notice',kind:'input',origin:'service',requestId:'cancel-request',payload:{text:'Control receipt'}}).input;
+  assert(inputs.enqueueSessionInput(notice.id).turn_id);
+
   const settled=inputs.attachSessionSteering(retain('settled',google.id).id,googleTurn);
   const fail=db.query("UPDATE turn_steering_messages SET status='failed' WHERE id=?");
   fail.run(settled.steering_id);
@@ -76,7 +103,7 @@ try{
       place.run(turn,sent,id);
     }
   })();
-  assert.equal((db.query("SELECT count(*) AS n FROM turn_steering_messages WHERE status='failed'").get() as {n:number}).n,10003);
+  assert.equal((db.query("SELECT count(*) AS n FROM turn_steering_messages WHERE status='failed'").get() as {n:number}).n,10004);
   assert.deepEqual(candidates(),[]);
   assert.equal(inputs.recoverUnsentAntigravityInputs(),0);
   host.recoverOutsideWaitingInputs();
@@ -84,7 +111,38 @@ try{
   const plan=db.query('EXPLAIN QUERY PLAN SELECT input_id FROM native_unsent_recovery WHERE session_id=?')
     .all(outside.id) as {detail:string}[];
   assert(plan.some(row=>row.detail.includes('native_unsent_recovery_session')&&row.detail.includes('session_id=?')));
-  console.log('Startup custody fixture passed: exact unsent recovery, uncertain placement, rollback, and zero candidates across 10,000 superseded failures.');
+  const receiving=inputs.enqueueSessionInput(retain('received-return',outside.id).id);
+  request.run('finished-request',source.id,outsideTurn,outside.id,google.id,canceled.id,'finished-request','{}','test',0,Date.now());
+  db.query("UPDATE session_communication_requests SET outcome='answered' WHERE request_id='finished-request'").run();
+  db.query(`INSERT INTO session_peer_requests(request_id,peer,source_session_id,source_turn_id,source_input_id,action_id,payload_json,
+    payload_hash,remote_session_id,remote_address,remote_operation_id,outcome,due_at_ms,created_at_ms)
+    VALUES('past-peer','fixture',?,?,?,'past-peer','{}','fixture','1','peer/1','past-peer','answered',0,?)`)
+    .run(outside.id,outsideTurn,source.id,Date.now());
+  db.transaction(()=>{
+    const localEvent=db.query(`INSERT INTO session_communication_events(event_id,request_id,kind,payload_json,status,accepted_input_id,created_at_ms)
+      VALUES (?,'finished-request','progress','{"stalled":1}','retained',?,?)`);
+    const peerEvent=db.query(`INSERT INTO session_peer_events(event_id,request_id,kind,payload_json,status,accepted_input_id,created_at_ms)
+      VALUES (?,'past-peer','progress','{"stalled":1}','received',?,?)`);
+    for(let i=0;i<10000;i++)
+      (i%2?localEvent:peerEvent).run(`history-event-${i}`,`fixture-history-${i}`,Date.now());
+  })();
+  assert.deepEqual(db.query('SELECT event_id FROM pending_return_audit').all(),[]);
+  assert.deepEqual(db.query(`SELECT rowid FROM session_communication_events INDEXED BY session_communication_events_pending_delivery
+    WHERE status NOT IN ('received','retained') ORDER BY rowid LIMIT 1`).all(),[]);
+  assert.deepEqual(inputs.recoverProviderRefusalContinuations(),[]);
+  assert.deepEqual(inputs.recoverProviderRefusalContinuations(),[]);
+  db.query(`INSERT INTO session_communication_events(event_id,request_id,kind,payload_json,status,accepted_input_id,created_at_ms)
+    VALUES ('finished-return','finished-request','final','{}','received',?,?)`).run(receiving.id,Date.now());
+  assert.deepEqual(db.query('SELECT event_id FROM pending_return_audit').all(),[]);
+  db.query("UPDATE turns SET status='error' WHERE id=?").run(receiving.turn_id);
+  assert.deepEqual(db.query('SELECT event_id FROM pending_return_audit').all(),[{event_id:'finished-return'}]);
+  assert.deepEqual(db.query('SELECT input_id FROM startup_attention').all(),[{input_id:receiving.id}]);
+  inputs.recordSessionInputAttention(receiving.id);
+  assert.deepEqual(db.query('SELECT input_id FROM startup_attention').all(),[]);
+  await auditUndeliveredReturns();
+  assert.deepEqual(db.query('SELECT event_id FROM pending_return_audit').all(),[]);
+  assert(db.query("SELECT 1 FROM session_owner_events WHERE event_id='return_unhandled:finished-return'").get());
+  console.log('Startup custody fixture passed: cancellation, uncertain placement, rollback, attention, and zero outstanding probes across 10,000 steering and return history rows.');
 } finally {
   db.close();
   rmSync(scratch,{recursive:true,force:true});

@@ -1560,6 +1560,12 @@ normalizes any remaining old retry labels. Both completion records commit
 with their changes. The previous binary's steering index stays available for
 application rollback.
 
+The first rollout also seeds pending native attention, failed-return audits and
+explicit Inbox review selections from retained history. Subsequent owner
+starts use the maintained records. The legacy recent provider-refusal catch-up
+records completion on its first owner pass. Normal provider failures already
+retain their continuation in the same transaction as the failed turn.
+
 The first release carrying this repair builds the recovery indexes and may still
 read historical rows in the stopped-service window. Later releases skip the
 completed backfill. The [December 25 incident](../incidents/2026-12-25-release-startup-history.md)

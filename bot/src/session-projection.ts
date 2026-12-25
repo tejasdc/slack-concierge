@@ -204,20 +204,9 @@ export function installSessionProjection(owner:SessionOwner) {
     progressExitHookInstalled=true;
     process.on('exit',saveOrSpillProviderProgressEventsAtExit);
   }
-  // The bound and unbound populations cannot overlap. Drive the first from failed native
-  // turns and the second from failed/uncertain pre-turn receipts, using their partial indexes.
-  // The continuation exclusion and exact attempt marker still govern whether attention is owed.
-  for(const input of db.query(`SELECT input.id FROM turns turn INDEXED BY turns_attention_recovery
-    CROSS JOIN session_inputs input INDEXED BY session_inputs_turn ON input.turn_id=turn.id
-    WHERE turn.turn_kind='native' AND turn.status IN ('error','parked','interrupted','delivery_parked')
-      AND input.steering_id IS NULL AND input.kind IN ('create','input','consultation','fork')
-      AND NOT EXISTS(SELECT 1 FROM session_inputs continuation WHERE continuation.id='turn-continuation:' || turn.id)
-      AND NOT EXISTS(SELECT 1 FROM session_owner_events event WHERE event.event_id='attention:' || input.id || ':' || COALESCE(turn.dispatch_attempt,0))
-    UNION ALL
-    SELECT input.id FROM session_inputs input INDEXED BY session_inputs_attention_unbound
-    WHERE input.turn_id IS NULL AND input.steering_id IS NULL AND input.kind IN ('create','input','consultation','fork')
-      AND json_extract(input.receipt_json,'$.state') IN ('failed','uncertain')
-      AND NOT EXISTS(SELECT 1 FROM session_owner_events event WHERE event.event_id='attention:' || input.id || ':0')`).all() as {id:string}[])recordSessionInputAttention(input.id);
+  // The exact receipt closes the obligation in the same ledger transaction.
+  for(const input of db.query("SELECT input_id FROM startup_attention ORDER BY input_id").all() as {input_id:string}[])
+    recordSessionInputAttention(input.input_id);
   return observeTurnFacts((turnId,kind)=>{
     const turn=db.query('SELECT * FROM turns WHERE id=?').get(turnId) as any;
     if(!turn)return;

@@ -5147,7 +5147,7 @@ export class SessionCommunicationCoordinator {
                   AND rowid<=? AND rowid>? ORDER BY rowid LIMIT 1`,row=>this.recoverChatGptObligation(row),this.now());
             await this.scanRows<RequestRow>('session_communication_requests','SELECT rowid AS reconciliation_rowid,* FROM session_communication_requests WHERE outcome IS NULL AND rowid<=? AND rowid>? ORDER BY rowid LIMIT 1',
                 request => this.schedule(`ask:${request.request_id}`, () => this.dispatch(this.row(request.request_id))));
-            await this.scanRows<EventRow>('session_communication_events',"SELECT rowid AS reconciliation_rowid,* FROM session_communication_events INDEXED BY session_communication_outbox WHERE status<>'received' AND status NOT IN ('received','retained') AND rowid<=? AND rowid>? ORDER BY rowid LIMIT 1",
+            await this.scanRows<EventRow>('session_communication_events',"SELECT rowid AS reconciliation_rowid,* FROM session_communication_events INDEXED BY session_communication_events_pending_delivery WHERE status NOT IN ('received','retained') AND rowid<=? AND rowid>? ORDER BY rowid LIMIT 1",
                 event => this.schedule(`event:${event.event_id}`, () => this.deliver(event)));
             if (!this.stopped) this.arm();
         }

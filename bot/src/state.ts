@@ -27,6 +27,7 @@ import {CodexAdmissionHolds,codexAdmissionHoldFact,codexHoldKind,expiredCodexRun
 import {sameRuntimeMaintenanceBinding,type RuntimeMaintenanceBinding,type RuntimeMaintenanceState} from './codex-runtime-maintenance';
 import {isProcessIdentity} from './runtime-identity';
 import {astraModelSqlPredicate} from './aliases';
+import {settledRequestTargetSql} from './native-unsent-recovery';
 
 // Only the canonical writer owns schema upgrades. Read executors open a physically read-only
 // connection and must never run migration code during module initialization.
@@ -980,6 +981,9 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS slack_input_turn_claims ON slack_user_input_claims(turn_id,slack_user_msg_ts)
     WHERE kind IN ('turn','steering') AND turn_id IS NOT NULL;
   CREATE INDEX IF NOT EXISTS steering_unsettled ON turn_steering_messages(id) WHERE status IN ('queued', 'sending');
+  CREATE INDEX IF NOT EXISTS steering_sending_turn ON turn_steering_messages(turn_id) WHERE status='sending';
+  CREATE INDEX IF NOT EXISTS steering_notice_pending ON turn_steering_messages(id)
+    WHERE notice_status='pending' AND status IN ('sent', 'failed', 'ambiguous');
   CREATE INDEX IF NOT EXISTS steering_notice_sending ON turn_steering_messages(notice_status) WHERE notice_status='sending';
   CREATE INDEX IF NOT EXISTS steering_notice_deferred ON turn_steering_messages(notice_status) WHERE notice_status='deferred';
   CREATE INDEX IF NOT EXISTS artifact_delivery_sending ON turn_artifact_deliveries(status) WHERE status='sending';
@@ -1003,6 +1007,7 @@ addColumn("turns", "status_desired_text", "status_desired_text TEXT");
 addColumn("turns", "status_desired_revision", "status_desired_revision INTEGER NOT NULL DEFAULT 0");
 addColumn("turns", "status_projected_revision", "status_projected_revision INTEGER NOT NULL DEFAULT 0");
 addColumn("turns", "status_projection_status", "status_projection_status TEXT NOT NULL DEFAULT 'not_needed'");
+db.exec("CREATE INDEX IF NOT EXISTS turns_status_projection_sending ON turns(id) WHERE status_projection_status='sending'");
 // The minute recovery pass must inspect pending legacy statuses without scanning
 // every retained turn on the interactive owner loop.
 db.exec("CREATE INDEX IF NOT EXISTS turns_pending_status_projection ON turns(id) WHERE status_projection_status='pending'");
@@ -3905,7 +3910,10 @@ function steeringStatus(steeringMessageId: number): TurnSteeringMessageRow["stat
 
 export function markTurnSteeringMessageSending(steeringMessageId: number) {
   const result = db.query(`UPDATE turn_steering_messages SET status='sending'
-            WHERE id=? AND status='queued'`).run(steeringMessageId);
+            WHERE id=? AND status='queued' AND NOT EXISTS (
+              SELECT 1 FROM session_inputs input WHERE input.id=turn_steering_messages.accepted_input_id
+                AND (${settledRequestTargetSql('input')} OR json_extract(input.receipt_json,'$.state') IN ('held','canceled'))
+            )`).run(steeringMessageId);
   if (result.changes !== 1 && steeringStatus(steeringMessageId) !== "sending") {
     throw new Error(`Steering ${steeringMessageId} could not enter sending state.`);
   }
@@ -4060,9 +4068,9 @@ export function listPendingSteeringNotifications(): SteeringNotificationRow[] {
   return db.query(`
     SELECT steering.*, s.slack_channel_id,
            COALESCE(steering.reply_thread_ts, s.slack_thread_ts) AS slack_thread_ts
-    FROM turn_steering_messages steering
-    JOIN turns t ON t.id=steering.turn_id
-    JOIN sessions s ON s.id=t.session_id
+    FROM turn_steering_messages steering INDEXED BY steering_notice_pending
+    CROSS JOIN turns t ON t.id=steering.turn_id
+    CROSS JOIN sessions s ON s.id=t.session_id
     WHERE steering.notice_status='pending'
       AND steering.status IN ('sent', 'failed', 'ambiguous')
     ORDER BY steering.id
@@ -6424,7 +6432,7 @@ export function parkTurnStatusProjectionAfterFailure(turnId: number, text: strin
 
 export function recoverTurnStatusProjectionClaims() {
   return db.query(`
-    UPDATE turns
+    UPDATE turns INDEXED BY turns_status_projection_sending
     SET status_projection_status='pending', status_projection_next_attempt_ms=0,
         status_projection_error='Turn status projection interrupted before completion.'
     WHERE status_projection_status='sending'

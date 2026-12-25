@@ -130,7 +130,15 @@ try {
   };
   const acceptedOnly=pendingReply('live'),receiptOnly=pendingReply('receipt');
   const canceledReply=pendingReply('canceled'),heldReply=pendingReply('held');
-  assert.deepEqual(await topics.retireRecoveredBookkeepingRequests(),{retired:7});
+  const phantomNotice=`budget-room-v1:${randomUUID()}`;
+  accepted('service',phantomNotice,'An old bookkeeping notice with no human work.');
+  const phantomRequest=recovered(phantomNotice);
+  db.query("UPDATE inbox_requests SET created_at='2026-09-01T00:00:00Z' WHERE request_id=?").run(phantomRequest);
+  const wakes:string[]=[];
+  await topics.keepThreadsCurrent(input=>wakes.push(input.requestId));
+  assert(!wakes.includes(phantomRequest));
+  assert.equal((db.query('SELECT state FROM inbox_requests WHERE request_id=?').get(phantomRequest) as {state:string}).state,'open');
+  assert.deepEqual(await topics.retireRecoveredBookkeepingRequests(),{retired:8});
   assert.deepEqual(await topics.retireRecoveredBookkeepingRequests(),{retired:0});
   for(const requestId of [serviceBudget,linkedElsewhere,readRequest])
     assert.equal((db.query('SELECT state FROM inbox_requests WHERE request_id=?').get(requestId) as {state:string}).state,'closed');
@@ -198,6 +206,15 @@ try {
     return {rows,calls};
   };
   const small=await measured();
+  const measuredDecisions=async()=>{
+    let rows=0,calls=0;
+    await observeStorageOperation('fixture decision reply lookup',()=>topics.keepThreadsCurrent(),work=>{
+      rows=work.db_rows;calls=work.db_calls;
+    });
+    return {rows,calls};
+  };
+  await measuredDecisions();
+  const decisionSmall=await measuredDecisions();
   // Both Inbox sessions can see this history. A restart with positive evidence reads the same
   // exact protected inputs even when the shared history grows.
   db.transaction(()=>{
@@ -209,6 +226,7 @@ try {
     }
   })();
   assert.deepEqual(await measured(),small);
+  assert.deepEqual(await measuredDecisions(),decisionSmall);
   // A corrected author cannot keep the request open through an old proof.
   db.query('INSERT INTO session_input_author_corrections(input_id,reason) VALUES (?,?)').run(acceptedOnly.id,'Fixture author correction');
   assert.deepEqual(await topics.retireRecoveredBookkeepingRequests(),{retired:1});
@@ -223,9 +241,42 @@ try {
     kind:'thread_link',payload:{root:movedNotice,thread:movedNotice,attached:true}}));
   assert.deepEqual(await topics.retireRecoveredBookkeepingRequests(),{retired:0,retry:true});
   assert.equal((db.query('SELECT state FROM inbox_requests WHERE request_id=?').get(movedRequest) as {state:string}).state,'open');
-  assert.deepEqual(await topics.retireRecoveredBookkeepingRequests(),{retired:1});
+
+  const unverifiedNotice=`budget-room-v1:${randomUUID()}`;
+  accepted('service',unverifiedNotice,'A notice that requires resumable reply verification.');
+  const unverifiedRequest=recovered(unverifiedNotice);
+  let pages=0;
+  assert.deepEqual(await topics.retireRecoveredBookkeepingRequests(()=>++pages>2),{retired:0});
+  const checkpoint=()=>JSON.parse((db.query('SELECT checkpoint_json FROM inbox_bookkeeping_verification').get() as {checkpoint_json:string}).checkpoint_json);
+  const first=checkpoint();
+  assert(Object.values(first.through).some(position=>Number(position)>0));
+  const unrelated=createNativeSession('codex',{title:'Unrelated session',summary:'No Inbox lineage'});
+  retainSessionInput({id:'independent-history',sessionId:unrelated.id,scope:'surface:thinkering',actionId:'independent-history',
+    kind:'input',origin:'human',payload:{text:'An ordinary message in another session.'}});
+  pages=0;
+  assert.deepEqual(await topics.retireRecoveredBookkeepingRequests(()=>++pages>2),{retired:0});
+  const resumed=checkpoint();
+  assert.equal(resumed.head,first.head);
+  assert(Object.keys(first.through).some(sessionId=>resumed.through[sessionId]>first.through[sessionId]));
+  assert.equal((db.query('SELECT state FROM inbox_requests WHERE request_id=?').get(unverifiedRequest) as {state:string}).state,'open');
+  assert.deepEqual(await topics.retireRecoveredBookkeepingRequests(),{retired:2});
+  assert.equal((db.query('SELECT state FROM inbox_requests WHERE request_id=?').get(unverifiedRequest) as {state:string}).state,'closed');
   assert.equal((db.query('SELECT state FROM inbox_requests WHERE request_id=?').get(receiptOnly.requestId) as {state:string}).state,'closed');
   assert.equal((db.query('SELECT state FROM inbox_requests WHERE request_id=?').get(movedRequest) as {state:string}).state,'open');
+
+  const handoffNotice=`budget-room-v1:${randomUUID()}`;
+  accepted('service',handoffNotice,'A notice that receives a reply in a new Inbox during verification.');
+  const handoffRequest=recovered(handoffNotice);
+  setImmediate(()=>{
+    const newInbox=createNativeSession('codex',{title:'New Inbox during verification',summary:undefined,inbox:true});
+    const id=`human-${randomUUID()}`;
+    retainSessionInput({id,sessionId:newInbox.id,scope:'surface:thinkering',actionId:id,kind:'input',origin:'human',
+      payload:{text:'A reply in the new Inbox.',replyToMessage:{kind:'message',sessionId:`concierge:${inbox.id}`,messageId:handoffNotice}}});
+    db.query("UPDATE session_inputs SET receipt_json='{\"admissionIntent\":\"live\"}' WHERE id=?").run(id);
+  });
+  assert.deepEqual(await topics.retireRecoveredBookkeepingRequests(),{retired:0,retry:true});
+  assert.deepEqual(await topics.retireRecoveredBookkeepingRequests(),{retired:0});
+  assert.equal((db.query('SELECT state FROM inbox_requests WHERE request_id=?').get(handoffRequest) as {state:string}).state,'open');
   console.log('Inbox bookkeeping recovery fixture passed: recovered service notices retired; human, agent, questioned and thread-owned later work stayed open.');
 } finally {
   rmSync(scratch,{recursive:true,force:true});

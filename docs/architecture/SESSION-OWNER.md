@@ -550,6 +550,14 @@ its exact steering placement before following the existing provider turn. The
 late-return repair seeks only retained events past its original cutoff and
 still settles from the exact retained final reply.
 
+The original target of a settled local, peer or external request cannot
+reenter a queue or be sent as steering. Recovery, live handoff and the final
+sending transition check that exact binding. A separate service notice can
+carry the request ID without becoming its target. The owner tracks pending
+steering, attention receipts and failed return handling from source writes in
+the same ledger transaction. The exact recorded attention receipt removes
+the corresponding work. Older settled rows stay available as history.
+
 Thinkering's existing process serves the configured root-private capability socket. The source reader retains original bytes, exact version/branch/event/role/locator/hash and coverage. Partial inventory stays partial. Importing history creates searchable source provenance, not an execution owner. Historical candidates visibly carry `consultation-only` and separate availability before context/contact.
 
 An authenticated host/surface may request one ChatGPT inventory pass through `POST /sessions/v1/sources/refresh`. The owner invokes the configured capability's existing refresh instance; it never starts a new scheduler, retries a rate limit or sends a model input. The owner remembers, in memory only, the most recent pass it started: a POST while it is pending joins it, and `GET /sessions/v1/sources/refresh` returns its start, settle time and result or error without starting one. A rate-limited pass took 267 s on 2026-10-13, past the gateway's 120 s command deadline, and its 200 reached nobody; a caller cut off at that deadline reads the settled outcome rather than re-POSTing, which would start a second crawl. Startup restores retained bytes without a browser refresh. Search retains the actual saved/pending coverage.
