@@ -1439,15 +1439,19 @@ The existing nightly schedule belongs to remote-box. Its integration invokes
 `/usr/local/lib/slack-concierge-deployment/control migration-audit <private-workspace>`
 once per nightly cycle, independently of whether restic succeeded. The dispatcher
 locks the workspace and pins the selected sealed control artifact. The host must provide a
-mode-0700 directory on a filesystem with room for one full ledger above the host disk
-floor, outside the live ledger volume. Run with the existing low-priority backup
+mode-0700 directory, owned by the caller, outside the live ledger volume. For a
+workspace under the separate `/build` mount, the audit reserves 10 GiB of free space
+on that volume beyond one full ledger image. It refuses to use this policy if the
+mount is absent, shares the root filesystem, or the workspace is on a different
+mount. Other workspaces use the regular host disk floor. Run with the existing low-priority backup
 resource envelope, a read cap on the backing device and enough time for a 30-minute
 copy plus the detached checks. Route nonzero exit, timeout, or interrupted execution
 through remote-box's failure notice. Monitor missed nightly invocations on the host.
 The source command and nightly integration ship through their respective projects.
 
-The copy limits are 48 GiB, 30 minutes, the host disk floor and 128 MiB of source WAL
-growth checked between SQLite backup steps. The helper flushes in chunks. The audit
+The copy limits are 48 GiB, 30 minutes, the workspace's free space reserve and 128 MiB
+of source WAL growth checked between SQLite backup steps. The helper flushes in chunks
+and rechecks the reserve during the copy and before publication. The audit
 removes the private copy after checking, and the next lock holder removes any copy left
 by a killed process. A failure keeps the recovery evidence and leaves the obligation
 pending. Attempt and per-migration receipts in `migration-audit-receipts/` record release,

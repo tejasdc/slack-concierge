@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { Database } from "bun:sqlite";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { migrationAudits } from "../src/migration-audit";
 import { ledgerWriteResults } from "../src/ledger-write-results";
@@ -8,9 +8,8 @@ import { publishSqliteBackup } from "../src/verified-sqlite-backup";
 
 const state = mkdtempSync("/tmp/concierge-schema-plan-audit-fixture-");
 const source = join(state, "state.db");
-const work = join(state, "workspace");
-mkdirSync(work, {mode: 0o700});
 const service = process.argv[2] ?? "remote-box-concierge-ledger-trim.service";
+const work = mkdtempSync(join(process.argv[3] ?? state, "concierge-audit-fixture-"));
 const env = {...process.env, CONCIERGE_STATE_DIR: state, CONCIERGE_SERVICE: service};
 const migrations = resolve(import.meta.dir, "migrate-deployment-repair.ts");
 const bundle = join(state, "migrate-deployment-repair.js");
@@ -135,5 +134,6 @@ try {
   console.log(JSON.stringify({migrationMs, restartReadMs: Math.round(performance.now() - restart),
     writes: writes.length, maxWriteMs, walPeak, snapshotBytes: failure.snapshot.bytes}));
 } finally {
+  rmSync(work, {recursive: true, force: true});
   rmSync(state, {recursive: true, force: true});
 }

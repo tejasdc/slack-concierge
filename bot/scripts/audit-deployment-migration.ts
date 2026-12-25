@@ -57,9 +57,11 @@ try {
   const helper = Bun.main.endsWith(".ts")
     ? resolve(import.meta.dir, "../../scripts/diagnostic-sqlite-snapshot.py")
     : join(dirname(Bun.main), "diagnostic-sqlite-snapshot.py");
+  const capacityPolicy = workspace.startsWith("/build/") ? ["--build-audit-scratch"] : [];
   const copy = Bun.spawnSync(["/usr/bin/flock", "-n", join(state, ".migration-snapshot.lock"),
     "/usr/bin/python3", helper, source, snapshotPath,
-    "--max-bytes", String(48 * 1024 ** 3), "--max-seconds", "1800", "--max-wal-growth", String(128 * 1024 ** 2)]);
+    "--max-bytes", String(48 * 1024 ** 3), "--max-seconds", "1800", "--max-wal-growth", String(128 * 1024 ** 2),
+    ...capacityPolicy]);
   if (copy.exitCode !== 0) throw new Error(`Snapshot refused or incomplete: ${copy.stderr.toString().trim()}`);
 
   const isolated = new Database(snapshotPath, {readonly: true});
