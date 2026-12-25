@@ -38,7 +38,8 @@ wording and Tejas's quoted reasons as dated evidence, not current operating auth
 - Offline schema imports verify the intended catalog and changed foreign-key relationships
   before commit. The sealed Linux owner requires the migrator's durable admission before
   opening the writable ledger. Committed migrations leave a nightly detached-snapshot audit
-  obligation and retain their recovery copies until certification. See the
+  obligation and retain their recovery copies until certification; the detached
+  audit applies automatic-copy retention after certification and retries it on idle runs. See the
   [migration gate and audit schedule](docs/runbooks/DEPLOYMENT.md#nightly-post-migration-audit).
 - Legacy input-claim repair commits its completion through the
   [migration gate](docs/runbooks/DEPLOYMENT.md#state-migration-and-backups).

@@ -300,6 +300,26 @@ try {
   writer.exec("DELETE FROM deployment_migration_audits WHERE release='failed-publisher'");
   writer.close();
 
+  // The crash left a durable certificate but skipped retention. An idle retry must
+  // recover that work, and a failed retention command must remain visible.
+  const automaticStamp = Date.now();
+  const automatic = [1, 2, 3].map(offset =>
+    join(state, "backups", `state.pre-deployment-repair.${automaticStamp + offset}.db`));
+  for (const path of automatic) publishSqliteBackup(source, path);
+  const missingPruner = join(state, "missing-pruner");
+  mkdirSync(missingPruner);
+  const isolatedAudit = join(missingPruner, "audit.js");
+  writeFileSync(isolatedAudit, auditBundle);
+  const retentionFailure = run(isolatedAudit, work);
+  assert.notEqual(retentionFailure.exitCode, 0);
+  assert.match(retentionFailure.stderr.toString(), /Certified recovery retention failed/);
+  assert(automatic.every(existsSync));
+  const idle = run(audit, work);
+  ok(idle);
+  assert.match(idle.stdout.toString(), /migration_audit_idle/);
+  assert(!existsSync(automatic[0]!) && automatic.slice(1).every(existsSync));
+  ok(run(audit, work));
+
   const restart = performance.now();
   ok(run(migrations, "--schema-only"));
   console.log(JSON.stringify({migrationMs, restartReadMs: Math.round(performance.now() - restart),

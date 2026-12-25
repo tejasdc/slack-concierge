@@ -22,11 +22,22 @@ if (workStat.uid !== process.getuid!() || (workStat.mode & 0o077) || !workStat.i
 // is disposable. A SIGKILL can leave one copy here, which the next lock holder removes.
 const staging = join(workspace, "migration-snapshot");
 const snapshotPath = join(staging, "snapshot.db");
+function pruneCertifiedCopies() {
+  // Use the sealed migrator's retention policy, including its current audit obligations.
+  const migrator = Bun.main.endsWith(".ts")
+    ? resolve(import.meta.dir, "migrate-deployment-repair.ts")
+    : join(dirname(Bun.main), "migrate-deployment-repair.js");
+  const result = Bun.spawnSync([process.execPath, migrator, "--prune-only"]);
+  if (result.exitCode !== 0)
+    throw new Error(`Certified recovery retention failed: ${result.stderr.toString().trim()}`);
+  console.log(JSON.stringify({event: "migration_audit_retention", ...JSON.parse(result.stdout.toString())}));
+}
 const live = new Database(source, {readonly: true});
 let audits;
 try { audits = pendingAudits(live, state); } finally { live.close(); }
 rmSync(staging, {force: true, recursive: true});
 if (!audits.length) {
+  pruneCertifiedCopies();
   console.log(JSON.stringify({event: "migration_audit_idle"}));
   process.exit(0);
 }
@@ -100,6 +111,8 @@ const finishedAt = Date.now();
 writeAuditReceipt(join(receipts, `certificate-${attempt}.json`),
   {...attemptReceipt, status: "passed", covered: affected, snapshot, finishedAt});
 console.log(JSON.stringify({event: "migration_audit_passed", ...attemptReceipt, snapshot, finishedAt}));
+// A crash after certification leaves retention for the next (possibly idle) audit.
+pruneCertifiedCopies();
 if (overdue.length || recoveries.length)
   console.error(JSON.stringify({event: "migration_audit_delayed_or_interrupted", ...attemptReceipt}));
 if (overdue.length || recoveries.length || unavailableRecovery.length) process.exitCode = 1;

@@ -1446,8 +1446,13 @@ New migration recovery copies live under `backups/migration-audit/`. A verified
 copy supplied by an older controller is hard-linked into that directory with its
 verification record. The separate directory protects evidence from older releases whose
 retention only scans the normal backup directory. Current eviction, pruning and off-box
-retirement skip the exact copies with outstanding obligations. The regular retention rules
-apply after the audit passes. A pending path protects its canonical recovery name
+retirement skip the exact copies with outstanding obligations. The audit applies
+the regular automatic-copy retention immediately after its durable certificate,
+so certified excess cannot occupy root space until another deployment.
+A retention failure reaches the existing service failure notice, and the next audit
+retries retention even when no migration remains pending. A process interrupted
+after certification likewise leaves the copies for that idle retry. A pending path
+protects its canonical recovery name
 even when a prior invocation used a state-directory alias. The two locations share
 one retention budget for unprotected copies and charge hard links once per image.
 An unpublished copy planned by an older controller pins directly into the protected
