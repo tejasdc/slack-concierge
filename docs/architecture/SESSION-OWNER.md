@@ -533,6 +533,20 @@ Before a native ChatGPT binding exists, the provider history adapter returns no 
 
 Slack routing indexes only Slack-provenance inputs, including genuine Slack steering on a native run. Accepted native steering and service returns stay in the common owner catalogue instead of becoming malformed Slack sources. The projection version rebuilds that source boundary on upgrade. Existing views are preserved transactionally while the nullable Slack-column migration replaces their underlying tables.
 
+During startup both owner compositions adopt surviving executions before
+reconciling orphaned turns or steering. Recovery reads pending steering through
+its partial index and compares the owner again when settling a dead attempt.
+Queued guidance becomes failed when the old owner cannot send it. Guidance
+already being sent becomes ambiguous. Outside and Antigravity recovery start
+from failed, unsent native attempts and still require the latest attempt, its
+original accepted input and its retained placement and receipt checks. A later
+attempt or an uncertain send retains custody. The turn projection looks up
+legacy claims by exact turn, including when a recovered turn changes after the
+request API is available. Codex adoption finds each in-flight accepted input by
+its exact steering placement before following the existing provider turn. The
+late-return repair seeks only retained events past its original cutoff and
+still settles from the exact retained final reply.
+
 Thinkering's existing process serves the configured root-private capability socket. The source reader retains original bytes, exact version/branch/event/role/locator/hash and coverage. Partial inventory stays partial. Importing history creates searchable source provenance, not an execution owner. Historical candidates visibly carry `consultation-only` and separate availability before context/contact.
 
 An authenticated host/surface may request one ChatGPT inventory pass through `POST /sessions/v1/sources/refresh`. The owner invokes the configured capability's existing refresh instance; it never starts a new scheduler, retries a rate limit or sends a model input. The owner remembers, in memory only, the most recent pass it started: a POST while it is pending joins it, and `GET /sessions/v1/sources/refresh` returns its start, settle time and result or error without starting one. A rate-limited pass took 267 s on 2026-10-13, past the gateway's 120 s command deadline, and its 200 reached nobody; a caller cut off at that deadline reads the settled outcome rather than re-POSTing, which would start a second crawl. Startup restores retained bytes without a browser refresh. Search retains the actual saved/pending coverage.

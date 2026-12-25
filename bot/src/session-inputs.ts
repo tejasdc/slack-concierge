@@ -907,12 +907,12 @@ export function recoverUnsentSteeredInput(inputId:string) {
  * only those inputs to the durable FIFO, keeping their original identity and accepted order.
  */
 export function recoverUnsentAntigravityInputs() {
-  const rows=db.query(`SELECT input.id,input.request_id FROM session_inputs input
-    JOIN sessions session ON session.id=input.session_id
-    JOIN turn_steering_messages steering ON steering.accepted_input_id=input.id
-      AND steering.id=(SELECT MAX(latest.id) FROM turn_steering_messages latest WHERE latest.accepted_input_id=input.id)
+  const rows=db.query(`SELECT input.id,input.request_id FROM turn_steering_messages steering INDEXED BY steering_native_unsent
+    CROSS JOIN session_inputs input ON input.id=steering.accepted_input_id
+    CROSS JOIN sessions session ON session.id=input.session_id
     WHERE session.provider_id='antigravity'
-      AND steering.status='failed' AND steering.provider_sent_at IS NULL
+      AND steering.status='failed' AND steering.provider_sent_at IS NULL AND steering.accepted_input_id IS NOT NULL
+      AND steering.id=(SELECT MAX(latest.id) FROM turn_steering_messages latest WHERE latest.accepted_input_id=input.id)
       AND json_extract(input.receipt_json,'$.state') IS NULL
       AND (input.steering_id=steering.id OR input.steering_id IS NULL AND input.turn_id IS NULL)
     ORDER BY input.rowid`).all() as {id:string;request_id:string|null}[];

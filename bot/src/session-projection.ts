@@ -238,7 +238,8 @@ export function installSessionProjection(owner:SessionOwner) {
     }
     const session=getSessionById(turn.session_id)!;
     if(!session.slack_channel_id)return;
-    for(const claim of db.query("SELECT slack_user_msg_ts FROM slack_user_input_claims WHERE turn_id=? AND kind IN ('turn','steering') ORDER BY slack_user_msg_ts").all(turnId) as {slack_user_msg_ts:string}[]) {
+    for(const claim of db.query(`SELECT slack_user_msg_ts FROM slack_user_input_claims INDEXED BY slack_input_turn_claims
+      WHERE turn_id=? AND kind IN ('turn','steering') ORDER BY slack_user_msg_ts`).all(turnId) as {slack_user_msg_ts:string}[]) {
       const input=retainSlackInput(session.slack_channel_id,claim.slack_user_msg_ts);
       const existing=db.query('SELECT 1 FROM session_owner_events WHERE event_id=?').get(`accepted:${input.id}`);
       if(!existing)recordSessionEvent({eventId:`accepted:${input.id}`,sessionId:session.id,inputId:input.id,turnId,kind:'accepted',payload:{origin:input.origin,text:JSON.parse(input.payload_json).text}});

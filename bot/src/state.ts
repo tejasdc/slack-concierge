@@ -834,17 +834,21 @@ addColumn("global_pause_peer_state", "last_reached_at_ms", "last_reached_at_ms I
 db.exec(`UPDATE global_pause_peer_state SET last_reached_at_ms=updated_at_ms
   WHERE last_reached_at_ms IS NULL AND last_error IS NULL AND snapshot_json IS NOT NULL AND updated_at_ms>0`);
 
-// A Slack message is one logical input even when Slack retries its event or
-// provider timing changes how the router sees the thread. Backfill existing
-// rows with ordinary turns first so upgrades preserve the oldest ownership.
-db.exec(`
+// The marker and both passes commit together, including during an offline schema import.
+// Current legacy admissions claim the message in the same transaction as the turn or steering.
+db.exec(`CREATE TABLE IF NOT EXISTS ledger_data_migrations (name TEXT PRIMARY KEY NOT NULL)`);
+const slackClaimMigration = "legacy-slack-input-claims-v1";
+if (!db.query("SELECT 1 FROM ledger_data_migrations WHERE name=?").get(slackClaimMigration)) {
+  // Keep existing claims and prefer the oldest turn before considering any steering.
+  db.exec(`
   INSERT OR IGNORE INTO slack_user_input_claims (
     slack_channel_id, slack_user_msg_ts, kind, claim_token, turn_id
   )
   SELECT s.slack_channel_id, t.slack_user_msg_ts, 'turn', 'legacy-turn:' || t.id, t.id
   FROM turns t
   JOIN sessions s ON s.id=t.session_id
-  WHERE t.turn_kind IN ('slack_user', 'comparison');
+  WHERE t.turn_kind IN ('slack_user', 'comparison')
+  ORDER BY t.id;
 
   INSERT OR IGNORE INTO slack_user_input_claims (
     slack_channel_id, slack_user_msg_ts, kind, claim_token, turn_id
@@ -854,8 +858,11 @@ db.exec(`
   FROM turn_steering_messages steering
   JOIN turns t ON t.id=steering.turn_id
   JOIN sessions s ON s.id=t.session_id
-  WHERE t.turn_kind IN ('slack_user', 'comparison');
-`);
+  WHERE t.turn_kind IN ('slack_user', 'comparison')
+  ORDER BY steering.id;
+  `);
+  db.query("INSERT INTO ledger_data_migrations(name) VALUES (?)").run(slackClaimMigration);
+}
 
 addColumn("channels", "group_name", "group_name TEXT");
 addColumn("deployment_drain", "purpose", "purpose TEXT NOT NULL DEFAULT 'restart' CHECK(purpose IN ('restart','worktree-retirement'))");
@@ -968,6 +975,15 @@ addColumn("slack_user_input_claims", "recovery_notice_attempts", "recovery_notic
 addColumn("slack_user_input_claims", "recovery_notice_error", "recovery_notice_error TEXT");
 addColumn("slack_user_input_claims", "recovery_notice_next_attempt_ms", "recovery_notice_next_attempt_ms INTEGER");
 addColumn("slack_user_input_claims", "recovery_notice_parked_at", "recovery_notice_parked_at DATETIME");
+db.exec(`
+  CREATE INDEX IF NOT EXISTS slack_input_pending_claims ON slack_user_input_claims(kind) WHERE kind='pending';
+  CREATE INDEX IF NOT EXISTS slack_input_turn_claims ON slack_user_input_claims(turn_id,slack_user_msg_ts)
+    WHERE kind IN ('turn','steering') AND turn_id IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS steering_unsettled ON turn_steering_messages(id) WHERE status IN ('queued', 'sending');
+  CREATE INDEX IF NOT EXISTS steering_notice_sending ON turn_steering_messages(notice_status) WHERE notice_status='sending';
+  CREATE INDEX IF NOT EXISTS steering_notice_deferred ON turn_steering_messages(notice_status) WHERE notice_status='deferred';
+  CREATE INDEX IF NOT EXISTS artifact_delivery_sending ON turn_artifact_deliveries(status) WHERE status='sending';
+`);
 addColumn("comparison_requests", "turn_id", "turn_id INTEGER");
 addColumn("process_instances", "process_start_ticks", "process_start_ticks TEXT");
 addColumn("slack_thread_statuses", "message_generation", "message_generation INTEGER NOT NULL DEFAULT 0");
@@ -1379,8 +1395,8 @@ export function listRecoverableTurns(): RecoverableTurnRow[] {
            t.progress_stream_ts, t.progress_stream_state, t.progress_activity_id, t.stop_requested_at, t.dispatch_attempt,
            t.owner_instance_id, p.pid AS owner_pid, p.boot_id AS owner_boot_id,
            p.process_start_ticks AS owner_process_start_ticks
-    FROM turns t
-    JOIN sessions s ON s.id=t.session_id
+    FROM turns t INDEXED BY turns_session_active
+    CROSS JOIN sessions s ON s.id=t.session_id
     LEFT JOIN process_instances p ON p.instance_id=t.owner_instance_id
     WHERE t.status IN ('running', 'delivering')
     ORDER BY t.id
@@ -1926,8 +1942,8 @@ export function recoverUnsettledSteeringMessages(
   const unsettled = db.query(`
     SELECT steering.id, steering.status, turn.owner_instance_id,
            process.pid, process.boot_id, process.process_start_ticks
-    FROM turn_steering_messages steering
-    JOIN turns turn ON turn.id=steering.turn_id
+    FROM turn_steering_messages steering INDEXED BY steering_unsettled
+    CROSS JOIN turns turn ON turn.id=steering.turn_id
     LEFT JOIN process_instances process ON process.instance_id=turn.owner_instance_id
     WHERE steering.status IN ('queued', 'sending')
     ORDER BY steering.id
@@ -1954,7 +1970,8 @@ export function recoverUnsettledSteeringMessages(
             error='The provider turn ended before this steering message could be sent.',
             notice_status=CASE WHEN slack_user_msg_ts IS NULL THEN 'not_needed' ELSE 'pending' END, notice_next_attempt_ms=0
         WHERE id=? AND status='queued'
-      `).run(steering.id).changes;
+          AND EXISTS (SELECT 1 FROM turns WHERE id=turn_steering_messages.turn_id AND owner_instance_id IS ?)
+      `).run(steering.id, steering.owner_instance_id).changes;
       continue;
     }
     recovered.ambiguous += db.query(`
@@ -1963,7 +1980,8 @@ export function recoverUnsettledSteeringMessages(
           error='Concierge stopped before provider acknowledgement could be durably recorded.',
           notice_status=CASE WHEN slack_user_msg_ts IS NULL THEN 'not_needed' ELSE 'pending' END, notice_next_attempt_ms=0
       WHERE id=? AND status='sending'
-    `).run(steering.id).changes;
+        AND EXISTS (SELECT 1 FROM turns WHERE id=turn_steering_messages.turn_id AND owner_instance_id IS ?)
+    `).run(steering.id, steering.owner_instance_id).changes;
   }
   return recovered;
 }

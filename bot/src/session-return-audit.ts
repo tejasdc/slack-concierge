@@ -3,6 +3,7 @@ import { log } from './log';
 import { recordTurnOutcome } from './session-turn-outcome';
 import { REMINDERS_SINCE_MS } from './request-liveness';
 import {threadOnlyReturnInputSql} from './inbox-request-root';
+import {RETAINED_WRITES_REDELIVERED_UNTIL_MS} from './session-schema';
 
 /**
  * Every result that needs requester action owes it one return input. Delivery normally follows
@@ -138,15 +139,16 @@ export async function auditUndeliveredReturns(now = Date.now(),stopped:()=>boole
  * session's reply; anything the old runtime retained afterwards returns normally here. Rows
  * retained before this instant stay history, so nothing is delivered twice.
  */
-const RETAINED_WRITES_REDELIVERED_UNTIL_MS = 1790022862331;
 export async function releaseLateRetainedReturns(stopped:()=>boolean=()=>false) {
     for (const table of ['session_communication_events', 'session_peer_events']) {
         const highWater=(db.query(`SELECT max(rowid) AS value FROM ${table}`).get() as {value:number|null}).value??0;
-        const next=db.query(`SELECT rowid AS id FROM ${table} WHERE status='retained' AND created_at_ms>? AND rowid<=? AND rowid>? ORDER BY rowid LIMIT 1`);
+        const next=db.query(`SELECT rowid AS id FROM ${table} INDEXED BY ${table}_late_retained
+            WHERE status='retained' AND created_at_ms>${RETAINED_WRITES_REDELIVERED_UNTIL_MS}
+              AND rowid<=? AND rowid>? ORDER BY rowid LIMIT 1`);
         const restore=db.query(`UPDATE ${table} SET status='recorded',error=NULL WHERE rowid=? AND status='retained' AND created_at_ms>?`);
         let cursor=0;
         while(!stopped()) {
-            const row=next.get(RETAINED_WRITES_REDELIVERED_UNTIL_MS,highWater,cursor) as {id:number}|null;
+            const row=next.get(highWater,cursor) as {id:number}|null;
             if(!row)break;
             cursor=row.id;
             restore.run(row.id,RETAINED_WRITES_REDELIVERED_UNTIL_MS);
@@ -156,12 +158,16 @@ export async function releaseLateRetainedReturns(stopped:()=>boolean=()=>false) 
     }
     // Declared completion used to wait for the answering run to end; a request still waiting
     // that way settles now, from the reply already recorded as its result, and returns.
-    for (const [requests, events] of [['session_communication_requests', 'session_communication_events'], ['session_peer_requests', 'session_peer_events']]) {
+    for (const [requests, events, openIndex] of [
+        ['session_communication_requests', 'session_communication_events', 'session_communication_open_reconcile'],
+        ['session_peer_requests', 'session_peer_events', 'session_peer_open_reconcile'],
+    ]) {
         const highWater=(db.query(`SELECT max(rowid) AS value FROM ${requests}`).get() as {value:number|null}).value??0;
         const eligible=`outcome IS NULL AND result_json IS NOT NULL
             AND EXISTS (SELECT 1 FROM ${events} e WHERE e.request_id=${requests}.request_id AND e.kind='final'
                 AND json_extract(e.payload_json,'$.workDisposition')='completed')`;
-        const next=db.query(`SELECT rowid AS id FROM ${requests} WHERE ${eligible} AND rowid<=? AND rowid>? ORDER BY rowid LIMIT 1`);
+        const next=db.query(`SELECT rowid AS id FROM ${requests} INDEXED BY ${openIndex}
+            WHERE ${eligible} AND rowid<=? AND rowid>? ORDER BY rowid LIMIT 1`);
         const settle=db.query(`UPDATE ${requests} SET outcome='answered',status='settled' WHERE rowid=? AND ${eligible}`);
         let cursor=0;
         while(!stopped()) {

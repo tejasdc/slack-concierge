@@ -38,6 +38,9 @@ wording and Tejas's quoted reasons as dated evidence, not current operating auth
 - Offline schema imports check changed-table foreign keys before commit and integrity afterward;
   serving startup retains its full schema-change check. See the
   [migration gate](docs/runbooks/DEPLOYMENT.md#state-migration-and-backups).
+- Legacy input-claim repair commits its completion through the
+  [migration gate](docs/runbooks/DEPLOYMENT.md#state-migration-and-backups).
+  Both startup paths adopt surviving executions before reconciling orphaned work.
 - Merge a checked pull request with `scripts/merge-pr.sh <number>`, which serialises
   merges so concurrent fixes stop invalidating each other's required check; see
   [merge lane](docs/runbooks/DEPLOYMENT.md#merge-lane).

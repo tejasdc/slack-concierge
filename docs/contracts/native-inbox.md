@@ -1145,6 +1145,10 @@ remain in their exact receipts; a transcript root alone grants no human-work sta
 For each eligible root the migration creates one topic (`recovered:1`), one open request
 with its linked dispatches, and one question per legacy attention entry retaining its id.
 The manifest `{roots,topics,requests,questions,unresolved}` is written into the guard event.
+The startup bookkeeping correction checks recovered open topics for an eligible
+service request before reading human replies. The reply lookup reads explicit
+replies and question reviews in the Inbox lineage, including older router
+sessions. A reply resolved to a topic's root protects its request from retirement.
 An owner-ledger correction retires previously recovered service-notice requests (returns, upkeep,
 allowance, area, cut-off turn, background-job and watch notices alike) only when every
 root in their topic is a service-origin input, there is one request sourced to one of those

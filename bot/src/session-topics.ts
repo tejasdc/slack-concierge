@@ -956,10 +956,11 @@ function readIndex(sessionId:number,completeReplies=false):ReadIndex {
   const humanReplies=new Map<string,HumanReply[]>();
   const replyFilter=completeReplies?`AND (json_extract(payload_json,'$.review.questions') IS NOT NULL
         OR json_extract(payload_json,'$.replyToMessage.messageId') IS NOT NULL)`:'';
+  const replyIndex=completeReplies?'INDEXED BY session_inputs_inbox_review_or_reply':'';
   const limit=completeReplies?'':'LIMIT 2000';
   for(const row of db.query(`SELECT id,session_id,created_at,json_extract(payload_json,'$.review.questions') AS review,
       json_extract(payload_json,'$.replyToMessage.messageId') AS reply_to
-      FROM session_inputs WHERE session_id IN (${inboxLineageSql}) AND origin='human' AND kind IN ('input','create','inbox-capture')
+      FROM session_inputs ${replyIndex} WHERE session_id IN (${inboxLineageSql}) AND origin='human' AND kind IN ('input','create','inbox-capture')
         AND id NOT IN (SELECT input_id FROM session_input_author_corrections) ${replyFilter} ORDER BY rowid DESC ${limit}`).all(sessionId) as any[]) {
     // Only message kinds: his reading marks and topic actions are human inputs too, two thirds
     // of the newest 2,000 rows in the normal list view, and none of them is in any thread.
@@ -5213,7 +5214,6 @@ function finishedWithCheckedAnswer(dispatchId:string):boolean {
 export function retireRecoveredBookkeepingRequests() {
   const session=inboxSession();
   if(!session)return {retired:0};
-  refreshRootMemo();
   const by:TopicBy={kind:'owner',sessionId:`concierge:${session.id}`};
   let retired=0;
   // Recovered threads keep the Inbox session that converted them. A later Inbox session
@@ -5221,12 +5221,11 @@ export function retireRecoveredBookkeepingRequests() {
   // reads every Inbox session's recovered threads and every one of those sessions' human replies.
   const candidates=db.query("SELECT topic_id,session_id FROM inbox_topics WHERE recovered=1 AND state='open'")
     .all() as {topic_id:string;session_id:number}[];
-  const replies=new Set<string>();
-  for(const sessionId of new Set([session.id,...candidates.map(candidate=>candidate.session_id)]))
-    for(const root of readIndex(sessionId,true).humanReplies)replies.add(root);
+  if(!candidates.length)return {retired:0};
+  let replies:Set<string>|null=null;
   for(const {topic_id:topicId,session_id:topicSessionId} of candidates) {
     const roots=topicRoots(topicId);
-    if(!roots.length||roots.some(root=>replies.has(root)))continue;
+    if(!roots.length)continue;
     const inputs=roots.map(root=>getAcceptedSessionInput(root));
     // A service input is an automatic event or result for an existing request, never a new
     // request from Tejas, whatever kind of notice it is. Agent roots stay open: their source
@@ -5248,6 +5247,12 @@ export function retireRecoveredBookkeepingRequests() {
     const initialIds=new Set((JSON.parse(migration.dispatches) as {requestId:string}[]).map(dispatch=>dispatch.requestId));
     const laterIds=request.dispatches.map((dispatch:any)=>String(dispatch.requestId)).filter(id=>!initialIds.has(id));
     if(laterIds.some(id=>!trackedInHomeThread(id,topicId)&&!finishedWithCheckedAnswer(id)))continue;
+    if(!replies){
+      replies=new Set<string>();
+      for(const sessionId of new Set([session.id,...candidates.map(candidate=>candidate.session_id)]))
+        for(const root of readIndex(sessionId,true).humanReplies.keys())replies.add(root);
+    }
+    if(roots.some(root=>replies?.has(root)))continue;
     const input=inputs.find(candidate=>candidate?.id===request.sources[0]!.inputId)!;
     const evidence=[`topic-migration:${request.sources[0]!.inputId}`,...roots];
     if(input.id.startsWith('return:')) {

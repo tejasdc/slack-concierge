@@ -107,6 +107,13 @@ try {
   const readRequest=recovered(readReturn);
   const readTopic=(db.query('SELECT topic_id FROM inbox_requests WHERE request_id=?').get(readRequest) as {topic_id:string}).topic_id;
   db.query("INSERT INTO inbox_questions (question_id,topic_id,state) VALUES (?,?,'read')").run(`question:${randomUUID()}`,readTopic);
+  const repliedNotice=`budget-room-v1:${randomUUID()}`,replyId=`human-${randomUUID()}`;
+  accepted('service',repliedNotice,'A service notice he replied to.');
+  const repliedRequest=recovered(repliedNotice);
+  retainSessionInput({id:replyId,sessionId:inbox.id,scope:'surface:thinkering',actionId:randomUUID(),
+    kind:'input',origin:'human',payload:{text:'Keep this open.',replyToMessage:{kind:'message',
+      sessionId:`concierge:${inbox.id}`,messageId:repliedNotice}}});
+  recordSessionEvent({eventId:`accepted:${replyId}`,sessionId:inbox.id,inputId:replyId,kind:'accepted',payload:{text:'Keep this open.'}});
   assert.deepEqual(topics.retireRecoveredBookkeepingRequests(),{retired:5});
   assert.deepEqual(topics.retireRecoveredBookkeepingRequests(),{retired:0});
   for(const requestId of [serviceBudget,linkedElsewhere,readRequest])
@@ -124,9 +131,9 @@ try {
     assert.ok(evidence.includes(`request:${agentWork.slice('request:'.length)}`));
     assert.ok(evidence.includes(agentWork));
   }
-  for(const requestId of [assignedUpkeep,agentRequest,mixedRoot,questionedRequest])
+  for(const requestId of [assignedUpkeep,agentRequest,mixedRoot,questionedRequest,repliedRequest])
     assert.equal((db.query('SELECT state FROM inbox_requests WHERE request_id=?').get(requestId) as {state:string}).state,'open');
-  assert.equal((db.query('SELECT count(*) AS n FROM inbox_requests WHERE state=?').get('open') as {n:number}).n,9);
+  assert.equal((db.query('SELECT count(*) AS n FROM inbox_requests WHERE state=?').get('open') as {n:number}).n,10);
   // A provider/folder cutover makes a new Inbox session. The one-time conversion already ran
   // for the Inbox, so neither migration may rebuild history or reopen recovered requests.
   topics.migrateInboxAttention();
@@ -143,7 +150,7 @@ try {
   assert.deepEqual(topics.retireRecoveredBookkeepingRequests(),{retired:1});
   assert.equal((db.query('SELECT state FROM inbox_requests WHERE request_id=?').get(earlierRequest) as {state:string}).state,'closed');
   assert.equal((db.query('SELECT session_id FROM session_owner_events WHERE event_id=?').get(`topic-bookkeeping-retired:${earlierRequest}`) as {session_id:number}).session_id,inbox.id);
-  assert.equal((db.query('SELECT count(*) AS n FROM inbox_requests WHERE state=?').get('open') as {n:number}).n,9);
+  assert.equal((db.query('SELECT count(*) AS n FROM inbox_requests WHERE state=?').get('open') as {n:number}).n,10);
   // A later dispatch that finished with a checked answer holds no live work, even when no open request
   // elsewhere lists it. One that ended in a question for Tejas still holds the thread open.
   const finishedWork=(workDisposition:string)=>{

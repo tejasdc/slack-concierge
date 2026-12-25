@@ -1545,6 +1545,19 @@ cannot be assigned to one table, keeps the whole-ledger foreign-key check becaus
 tables may reference it. Integrity checks still run after commit on affected tables, with a
 whole-ledger fallback. A serving owner that changes schema retains its full check.
 
+The legacy Slack input-claim repair runs once on each ledger through this schema
+import. Existing claims keep ownership. Missing claims are filled from the oldest
+ordinary or comparison turn before considering the oldest steering. The repair's
+completion and both passes commit together, so a failed import leaves the repair
+eligible on retry. Live legacy writers already claim each message in the same
+transaction that establishes its turn or steering placement. Native admissions,
+including recovery, keep their own accepted-input identity.
+
+The first release carrying this repair builds the recovery indexes and may still
+read historical rows in the stopped-service window. Later releases skip the
+completed backfill. The [December 25 incident](../incidents/2026-12-25-release-startup-history.md)
+records the installed baseline and the disposable-ledger checks.
+
 Machine backups remain owned by `/root/workspace/remote-box` and include
 `/root`, `/etc`, and `/var/lib`. To restore Concierge state:
 

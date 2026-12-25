@@ -398,7 +398,7 @@ export function markResultAnsweredByPost(result:{sessionId:number;turnId:number;
       kind:'result_posted',payload:{root}});
   return true;
 }
-/** Older results predate the marker. Walk the existing turn-kind index once, then retain a
+/** Older results predate the marker. Walk only turns with posts once, then retain a
  * completion event. Interrupted batches replay safely through stable marker IDs. */
 export async function backfillResultAnsweredByPost(stopped:()=>boolean):Promise<number> {
   const completionId='result:posted:backfill:v1';
@@ -407,8 +407,8 @@ export async function backfillResultAnsweredByPost(stopped:()=>boolean):Promise<
   let after=0,marked=0;
   while(!stopped()){
     const rows=db.query(`SELECT DISTINCT posted.turn_id AS turnId
-      FROM session_owner_events posted INDEXED BY session_owner_events_turn_kind
-      WHERE posted.turn_id>? AND posted.turn_id<=? AND posted.kind='post'
+      FROM session_owner_events posted INDEXED BY session_owner_events_post_turn
+      WHERE posted.turn_id IS NOT NULL AND posted.turn_id>? AND posted.turn_id<=? AND posted.kind='post'
       ORDER BY posted.turn_id LIMIT 25`).all(after,head) as {turnId:number}[];
     if(!rows.length)break;
     db.transaction(()=>{

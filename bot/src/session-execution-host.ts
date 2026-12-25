@@ -1328,13 +1328,13 @@ export class SessionExecutionHost {
   }
   /** A finished outside run has no live sender to trigger recovery. */
   recoverOutsideWaitingInputs() {
-    const sessions=db.query(`SELECT DISTINCT input.session_id FROM session_inputs input
-      JOIN sessions session ON session.id=input.session_id
-      JOIN turn_steering_messages steering ON steering.accepted_input_id=input.id
-        AND steering.id=(SELECT MAX(latest.id) FROM turn_steering_messages latest WHERE latest.accepted_input_id=input.id)
+    const sessions=db.query(`SELECT DISTINCT input.session_id FROM turn_steering_messages steering INDEXED BY steering_native_unsent
+      CROSS JOIN session_inputs input ON input.id=steering.accepted_input_id
+      CROSS JOIN sessions session ON session.id=input.session_id
       WHERE COALESCE(json_extract(session.native_metadata_json,'$.outside'),0)=1
         AND input.origin='human'
-        AND steering.status='failed' AND steering.provider_sent_at IS NULL
+        AND steering.status='failed' AND steering.provider_sent_at IS NULL AND steering.accepted_input_id IS NOT NULL
+        AND steering.id=(SELECT MAX(latest.id) FROM turn_steering_messages latest WHERE latest.accepted_input_id=input.id)
         AND json_extract(input.receipt_json,'$.state') IS NULL
         AND (input.steering_id=steering.id OR input.steering_id IS NULL AND input.turn_id IS NULL)`).all() as {session_id:number}[];
     for(const row of sessions)this.pullWaitingInputs(row.session_id);
@@ -2136,7 +2136,8 @@ export class SessionExecutionHost {
     const current=getSessionById(session.id)!;
     const turn=db.query('SELECT provider_turn_id FROM turns WHERE id=?').get(adoption.claim.turn_id) as {provider_turn_id:string|null}|null;
     if(!current.agent_session_uuid)throw new ProviderDispatchError({message:'The Codex thread this run started is unknown; it cannot be followed.',terminalConfirmed:false,toolsUsed:[]});
-    const sending=(db.query(`SELECT input.id FROM turn_steering_messages steering JOIN session_inputs input ON input.steering_id=steering.id
+    const sending=(db.query(`SELECT input.id FROM turn_steering_messages steering
+      CROSS JOIN session_inputs input INDEXED BY session_inputs_steering ON input.steering_id=steering.id
       WHERE steering.turn_id=? AND steering.status='sending'`).all(adoption.claim.turn_id) as {id:string}[]).map(row=>row.id);
     const appServerClient=adoption.processor.agentTestDedicatedCodex===true?ownerCodexAppServerClient():undefined;
     if(appServerClient)void this.testCodexClients.replace(adoption.claim.turn_id,{executionId:adoption.execution.execution_id,dispatchAttempt:adoption.claim.dispatch_attempt,
