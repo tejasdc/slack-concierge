@@ -285,7 +285,7 @@ function copiesTheNewCopyEvicts(newCopyBytes: number): string[] {
   const verified = verifiedAutomaticBackups(automaticBackupFolders, protectedPaths);
   const targetDevice = statSync(backupFilesystem()).dev;
   return excessVerifiedBackups(verified, AUTOMATIC_COPIES_KEPT, AUTOMATIC_COPY_BYTES, newCopyBytes)
-    .filter(path => statSync(path).dev === targetDevice);
+    .filter(path => statSync(path, {throwIfNoEntry: false})?.dev === targetDevice);
 }
 
 function ledgerBytes() {
@@ -318,7 +318,8 @@ function copyAdmission(copyBytes: number) {
   const evicted = free < needed ? copiesTheNewCopyEvicts(copyBytes) : [];
   const images = new Map<string, { bytes: number; links: number; selected: number }>();
   for (const path of evicted) {
-    const file = statSync(path);
+    const file = statSync(path, {throwIfNoEntry: false});
+    if (!file) continue; // Another certified retention pass already freed it.
     const key = `${file.dev}:${file.ino}`;
     const image = images.get(key) ?? {bytes: file.size, links: file.nlink, selected: 0};
     image.selected++;
