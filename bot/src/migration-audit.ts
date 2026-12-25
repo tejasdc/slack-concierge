@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 
 export type MigrationAudit = {id: string; backup_path: string; release: string | null; schema_version: number; committed_at: number};
 export const auditRecoveryFolder = (state: string) => resolve(state, "backups/migration-audit");
@@ -20,11 +20,26 @@ export function schemaVersion(db: Database): number {
   return (db.query("PRAGMA schema_version").get() as {schema_version: number}).schema_version;
 }
 
-export function recordMigrationAudit(db: Database, backup: string, release: string | null): string {
-  const id = randomUUID();
+export function canonicalRecoveryPath(path: string): string {
+  const absolute = resolve(path);
+  const folder = dirname(absolute);
+  return existsSync(folder) ? join(realpathSync(folder), basename(absolute)) : absolute;
+}
+
+export function verifyMigrationAudit(db: Database, expected: MigrationAudit) {
+  const stored = db.query(`SELECT id, backup_path, release, schema_version, committed_at
+    FROM deployment_migration_audits WHERE id=?`).get(expected.id) as MigrationAudit | null;
+  if (!stored || Object.entries(expected).some(([field, value]) => stored[field as keyof MigrationAudit] !== value))
+    throw new Error(`The migration audit obligation could not be verified: ${expected.id}`);
+}
+
+export function recordMigrationAudit(db: Database, backup: string, release: string | null): MigrationAudit {
+  const audit = {id: randomUUID(), backup_path: canonicalRecoveryPath(backup), release,
+    schema_version: schemaVersion(db), committed_at: Date.now()};
   db.query("INSERT INTO deployment_migration_audits(id, backup_path, release, schema_version, committed_at) VALUES (?, ?, ?, ?, ?)")
-    .run(id, resolve(backup), release, schemaVersion(db), Date.now());
-  return id;
+    .run(audit.id, audit.backup_path, audit.release, audit.schema_version, audit.committed_at);
+  verifyMigrationAudit(db, audit);
+  return audit;
 }
 
 export function migrationAudits(db: Database): MigrationAudit[] {
@@ -53,7 +68,7 @@ export function pendingAudits(db: Database, state: string): MigrationAudit[] {
 export function pendingMigrationBackups(state: string, source: string): ReadonlySet<string> {
   const db = new Database(source, {readonly: true});
   try {
-    const pending = new Set(pendingAudits(db, state).map(audit => audit.backup_path));
+    const pending = new Set(pendingAudits(db, state).map(audit => canonicalRecoveryPath(audit.backup_path)));
     // A rename can be visible before the auditor's directory sync returns. Prove
     // it durable again on the pruner side before releasing any recovery bytes.
     const folder = auditReceiptFolder(state);

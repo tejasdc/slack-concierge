@@ -583,6 +583,13 @@ recover_abandoned_gates() {
 
 cleanup_failed_deployment() {
   local deploy_status=$?
+  if [ "$deploy_status" = 75 ] && [ "$PREFLIGHT_REFUSED" = 1 ] && [ "$RELEASE_OWNER_HEALTH_PENDING" = 0 ] &&
+    [ "$PRESERVE_GATES_ON_FAILURE" != 1 ]; then
+    # Keep the existing run reclaimable by the supervisor. There is no failed
+    # activation to repair and no reason to keep either admission gate closed.
+    release_deployment_gate || true
+    return "$deploy_status"
+  fi
   if [ "$PRESERVE_GATES_ON_FAILURE" = "1" ]; then
     record_deployment_failure "$deploy_status" || true
     echo "DEPLOY FAILED during the project-scaffold cutover. Admission gates remain held and $SERVICE must stay stopped until the documented recovery is completed." >&2
@@ -909,13 +916,24 @@ prepare_candidate_release() {
     return "$status"
   fi
   printf '%s\n' "$output"
+  if candidate_advanced; then return 0; fi
+  PREFLIGHT_REFUSED=1
+  acquire_migration_snapshot_lock || return $?
+  PREFLIGHT_REFUSED=0
+  if [ "$running_artifact" != "$rollback_artifact" ]; then
+    require_last_known_good_release || return $?
+  fi
   # In an operator-controlled offline rollout, the serving owner is not needed
   # for activation. A stuck old owner can retain the ledger writer and make the
   # activated candidate impossible to record, so stop it before the pointer moves.
   select_release_publication || return $?
+  # In stopped publication we already crossed the activation boundary. A
+  # later push is a following release, so never replan against a stopped owner.
+  local supersede_args=()
+  if [ "${CONCIERGE_RELEASE_OFFLINE:-0}" != 1 ]; then supersede_args=(--allow-supersede); fi
   status=0
   run_retaining_output candidate-activate env CONCIERGE_STATE_DIR="$STATE_DIR" "$BUN_BIN" run "$RELEASE_MANAGER_SCRIPT" activate \
-    --run-id "$DEPLOY_RUN_ID" --artifact "$CANDIDATE_ARTIFACT_PATH" --allow-supersede || status=$?
+    --run-id "$DEPLOY_RUN_ID" --artifact "$CANDIDATE_ARTIFACT_PATH" "${supersede_args[@]}" || status=$?
   output=$CAPTURED_OUTPUT
   if [ "$status" -ne 0 ]; then
     DEPLOY_FAILURE_REASON="The immutable candidate release could not be activated. $FAILED_COMMAND_SUMMARY"
@@ -923,6 +941,7 @@ prepare_candidate_release() {
   fi
   printf '%s\n' "$output"
   if [ "$(printf '%s\n' "$output" | jq -er '.status')" = superseded ]; then
+    release_migration_snapshot_lock
     CANDIDATE_SUPERSEDED=1
   fi
 }
@@ -1198,6 +1217,7 @@ acquire_migration_snapshot_lock() {
   # This is admission, before a durable claim, any failure trap, pointer publication
   # or service stop. A busy nightly reader must not enter the repair protocol.
   local status=0
+  [ -z "${migration_snapshot_lock:-}" ] || return 0
   exec {migration_snapshot_lock}>"$STATE_DIR/.migration-snapshot.lock" || return $?
   /usr/bin/flock -n -E 75 "$migration_snapshot_lock" || status=$?
   [ "$status" -ne 0 ] || return 0
@@ -1206,6 +1226,13 @@ acquire_migration_snapshot_lock() {
     echo "Deployment deferred while the nightly migration snapshot is copying the ledger." >&2
   fi
   return "$status"
+}
+
+release_migration_snapshot_lock() {
+  if [ -n "${migration_snapshot_lock:-}" ]; then
+    exec {migration_snapshot_lock}>&-
+    migration_snapshot_lock=""
+  fi
 }
 
 plan_candidate_migration() {
@@ -1224,30 +1251,42 @@ plan_candidate_migration() {
   if [ "$migration_status" -ne 0 ]; then
     if candidate_advanced; then forget_failed_command_output; return 0; fi
     DEPLOY_FAILURE_REASON="$DEPLOY_FAILURE_REASON $FAILED_COMMAND_SUMMARY"
+    PREFLIGHT_REFUSED=1
+    # Older sealed planners returned 1 for these two transient conditions.
+    case "$FAILED_COMMAND_SUMMARY" in
+      *"Not enough disk for the pre-migration ledger copy:"*|*"An earlier ledger copy is still running ("*)
+        migration_status=75 ;;
+    esac
+    if [ "$migration_status" = 75 ]; then echo "Deployment deferred while migration recovery space or the preceding publisher is unavailable." >&2; fi
     return "$migration_status"
   fi
   echo "$CAPTURED_OUTPUT"
-  MIGRATION_BACKUP_PATH=$(printf '%s\n' "$CAPTURED_OUTPUT" | jq -r '.backup_path // empty')
+  if ! MIGRATION_BACKUP_PATH=$(printf '%s\n' "$CAPTURED_OUTPUT" | jq -er '
+    if .backup_path == null then "" elif (.backup_path | type) == "string" then .backup_path else error("Invalid backup path") end'); then
+    PREFLIGHT_REFUSED=1
+    DEPLOY_FAILURE_REASON="The candidate did not return a readable migration backup plan."
+    return 1
+  fi
 }
 
 activate_planned_candidate() {
   CURRENT_DEPLOY_STAGE=candidate-activation
   DEPLOY_FAILURE_REASON="The immutable candidate release could not be prepared or activated."
-  if [ "$CANDIDATE_SUPERSEDED" != "1" ]; then prepare_candidate_release; fi
+  if [ "$CANDIDATE_SUPERSEDED" != "1" ]; then prepare_candidate_release || return $?; fi
   while [ "$CANDIDATE_SUPERSEDED" = "1" ]; do
     echo "=== newer pushed main arrived before activation; rebuild candidate ==="
     CANDIDATE_SUPERSEDED=0
     MIGRATION_BACKUP_PATH=""
     CURRENT_DEPLOY_STAGE=git-update
     DEPLOY_FAILURE_REASON="The newer pushed commit could not be fetched and selected."
-    checkout_deployment_commit
+    checkout_deployment_commit || return $?
     CURRENT_DEPLOY_STAGE=dependency-install
     DEPLOY_FAILURE_REASON="The newer commit's frozen dependencies could not be installed."
-    install_candidate_dependencies
-    if [ "$CANDIDATE_SUPERSEDED" != "1" ]; then plan_candidate_migration; fi
+    install_candidate_dependencies || return $?
+    if [ "$CANDIDATE_SUPERSEDED" != "1" ]; then plan_candidate_migration || return $?; fi
     CURRENT_DEPLOY_STAGE=candidate-activation
     DEPLOY_FAILURE_REASON="The newer immutable candidate could not be prepared or activated."
-    if [ "$CANDIDATE_SUPERSEDED" != "1" ]; then prepare_candidate_release; fi
+    if [ "$CANDIDATE_SUPERSEDED" != "1" ]; then prepare_candidate_release || return $?; fi
   done
 }
 
@@ -1262,6 +1301,7 @@ deploy() {
       return 0
     fi
   fi
+  release_migration_snapshot_lock
   CURRENT_DEPLOY_STAGE=origin-verification
   DEPLOY_FAILURE_REASON="The deployment-owned Git source could not be created or verified."
   ensure_deployment_source
@@ -1281,7 +1321,11 @@ deploy() {
     echo "$operator_request"
     DEPLOY_FAILURE_REASON="The durable operator deployment response was invalid."
     DEPLOY_RUN_ID=$(printf '%s\n' "$operator_request" | jq -er '.run_id')
+    PREFLIGHT_REFUSED=1
+    acquire_migration_snapshot_lock || return $?
+    PREFLIGHT_REFUSED=0
     claim_run_and_enable_recovery
+    release_migration_snapshot_lock
   fi
   DEPLOY_FAILURE_REASON="The capture service identity or its state directories could not be prepared."
   prepare_capture_identity
@@ -1300,7 +1344,9 @@ deploy() {
     echo "=== atomically drain active provider turns ==="
     CURRENT_DEPLOY_STAGE=admission-drain
     DEPLOY_FAILURE_REASON="Active provider or capture ownership could not be drained safely."
-    claim_deployment_gate
+    PREFLIGHT_REFUSED=1
+    claim_deployment_gate || return $?
+    PREFLIGHT_REFUSED=0
     [ -n "$DEPLOY_RUN_ID" ] || trap cleanup_failed_deployment EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
@@ -1320,9 +1366,7 @@ deploy() {
 
   if [ -n "$DEPLOY_RUN_ID" ]; then
     echo "=== back up deployment state if this release changes its schema ==="
-    if [ "$CANDIDATE_SUPERSEDED" != "1" ]; then plan_candidate_migration; fi
-    DEPLOY_FAILURE_REASON="No verified immutable last-known-good release was available for rollback."
-    require_last_known_good_release
+    if [ "$CANDIDATE_SUPERSEDED" != "1" ]; then plan_candidate_migration || return $?; fi
   fi
 
   DEPLOY_FAILURE_REASON="Capture state ownership could not be assigned to the capture service account."
@@ -1337,7 +1381,7 @@ deploy() {
 
   if [ -n "$DEPLOY_RUN_ID" ]; then
     echo "=== prepare and activate immutable candidate release ==="
-    activate_planned_candidate
+    activate_planned_candidate || return $?
     DEPLOY_FAILURE_REASON="The candidate release's service units could not be installed."
     CONTROL_SYSTEMD_DIR="$CANDIDATE_ARTIFACT_PATH/control/systemd"
     install_systemd_units
@@ -1414,6 +1458,9 @@ deploy() {
   fi
 
   echo "=== stop coordinator, migrate state, then adopt surviving agents ==="
+  PREFLIGHT_REFUSED=1
+  acquire_migration_snapshot_lock || return $?
+  PREFLIGHT_REFUSED=0
   CURRENT_DEPLOY_STAGE=candidate-restart-and-health
   DEPLOY_FAILURE_REASON="The durable verification checkpoint could not be recorded."
   record_deployment_phase verifying "{\"deployed_commit\":\"$DEPLOYED_COMMIT\"}"
@@ -1433,7 +1480,7 @@ deploy() {
       ${MIGRATION_BACKUP_PATH:+--backup-path "$MIGRATION_BACKUP_PATH"}
     MIGRATION_DONE=1
   fi
-  exec {migration_snapshot_lock}>&-
+  release_migration_snapshot_lock
   DEPLOY_FAILURE_REASON="The migrated coordinator could not start or adopt surviving agents."
   local candidate_failure="" candidate_failure_class=""
   if ! start_unit "$SERVICE"; then
@@ -1492,6 +1539,10 @@ control_recovery_failed() {
   local code=$? recovery_error
   trap - EXIT ERR INT TERM
   set +e
+  if [ "$code" = 75 ] && [ "$CONTROL_RECOVERY_ACTIVATED" = 0 ]; then
+    release_deployment_gate
+    exit "$code"
+  fi
   recovery_error="Controller recovery stopped at $CURRENT_DEPLOY_STAGE (exit $code)."
   if [ "$CONTROL_RECOVERY_ACTIVATED" = 1 ]; then
     if stop_release_owner && "$BUN_BIN" run "$RELEASE_MANAGER_SCRIPT" restore-lkg --keep-control && restart_unit "$SERVICE" && probe_service; then
@@ -1532,10 +1583,12 @@ recover_control() {
   trap wake_deployment_waiter USR1
   app_server_before=$(control_recovery_app_server_identity)
   recover_abandoned_gates
+  release_migration_snapshot_lock
   CURRENT_DEPLOY_STAGE=control-recovery-drain
   claim_deployment_gate
   claim_capture_gate
   hold_capture_gate
+  acquire_migration_snapshot_lock || return $?
   if [ -n "$prior_activation" ]; then
     CONTROL_RECOVERY_ACTIVATED=1
     stop_release_owner
@@ -1553,7 +1606,7 @@ recover_control() {
   # The owner was positively stopped before offline pointer publication.
   CONCIERGE_STATE_DIR="$STATE_DIR" CONCIERGE_SERVICE="$SERVICE" CONCIERGE_MIGRATION_RELEASE="$DEPLOYED_COMMIT" "$BUN_BIN" run \
     "$CANDIDATE_ARTIFACT_PATH/control/migrate-deployment-repair.js" --schema-only --backup-path "$MIGRATION_BACKUP_PATH"
-  exec {migration_snapshot_lock}>&-
+  release_migration_snapshot_lock
   start_unit "$SERVICE"
   record_deployment_phase verifying
   CURRENT_DEPLOY_STAGE=control-recovery-health

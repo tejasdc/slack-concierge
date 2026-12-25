@@ -98,32 +98,54 @@ export function verifyMigrationBackup(path: string): void {
 const backupStamp = (path: string) => Number(basename(path).split('.')[2]);
 
 function automaticPaths(folders: readonly string[], protectedPaths: ReadonlySet<string>) {
-  return folders.filter(folder => existsSync(folder)).flatMap(folder =>
+  return canonicalBackupFolders(folders).flatMap(folder =>
     readdirSync(folder).filter(name => AUTOMATIC_COPY_NAME.test(name)).map(name => join(folder, name)))
     .filter(path => !protectedPaths.has(path)).sort((a, b) => backupStamp(b) - backupStamp(a));
 }
 
+function canonicalBackupFolders(folders: readonly string[]) {
+  return [...new Set(folders.filter(existsSync).map(folder => realpathSync(folder)))];
+}
+
+function imageIdentity(path: string) {
+  const file = lstatSync(path, {throwIfNoEntry: false});
+  return file && `${file.dev}:${file.ino}`;
+}
+
 export function excessVerifiedBackups(verified: string[], keep: number, maxBytes: number, incomingBytes?: number) {
   let bytes = incomingBytes ?? 0;
-  const reserved = incomingBytes === undefined ? 0 : 1;
-  const firstExcess = verified.findIndex((path, index) => {
-    bytes += lstatSync(path).size;
-    return index + reserved >= keep || (index + reserved > 0 && bytes > maxBytes);
-  });
-  return firstExcess < 0 ? [] : verified.slice(firstExcess);
+  let kept = incomingBytes === undefined ? 0 : 1;
+  let full = false;
+  const decisions = new Map<string, boolean>();
+  const excess: string[] = [];
+  for (const path of verified) {
+    const file = lstatSync(path, {throwIfNoEntry: false});
+    if (!file) continue;
+    const image = `${file.dev}:${file.ino}`;
+    if (!decisions.has(image)) {
+      full ||= kept >= keep || (kept > 0 && bytes + file.size > maxBytes);
+      decisions.set(image, full);
+      if (!full) { kept++; bytes += file.size; }
+    }
+    if (decisions.get(image)) excess.push(path);
+  }
+  return excess;
 }
 
 export function verifiedAutomaticBackups(folders: readonly string[], protectedPaths: ReadonlySet<string>) {
-  return automaticPaths(folders, protectedPaths).filter(isVerifiedBackup);
+  const protectedImages = new Set([...protectedPaths].map(imageIdentity));
+  return automaticPaths(folders, protectedPaths)
+    .filter(path => isVerifiedBackup(path) && !protectedImages.has(imageIdentity(path)));
 }
 
 export function pruneVerifiedBackups(folders: string | readonly string[], keep: number, maxBytes = Number.POSITIVE_INFINITY, protectedPaths: ReadonlySet<string> = new Set()): number {
   if (!Number.isSafeInteger(keep) || keep < 1) throw new Error('At least one verified backup must be kept.');
-  const directories = (typeof folders === 'string' ? [folders] : folders).filter(existsSync);
+  const directories = canonicalBackupFolders(typeof folders === 'string' ? [folders] : folders);
   const automatic = automaticPaths(directories, protectedPaths);
   const verified = automatic.filter(isVerifiedBackup);
   let removed = 0;
-  for (const path of excessVerifiedBackups(verified, keep, maxBytes)) {
+  const protectedImages = new Set([...protectedPaths].map(imageIdentity));
+  for (const path of excessVerifiedBackups(verified.filter(path => !protectedImages.has(imageIdentity(path))), keep, maxBytes)) {
     // Remove its qualification before its bytes. An interrupted prune cannot count a missing file.
     rmSync(`${path}.verified.json`);
     rmSync(path);

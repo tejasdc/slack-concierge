@@ -1400,7 +1400,10 @@ and views. For tables it compares column definitions by name, table constraints 
 options. This accepts the column order produced by additive ALTER TABLE and retains
 historical extra columns. The two known older definitions for deployment reaction targets
 and Slack TODO conflict notices are accepted in their exact supported forms. Other
-same-name definition drift fails in the transaction. SQLite enforces foreign
+same-name definition drift fails in the transaction. A change to a column's declared
+spelling is refused in preflight because startup and Bun row reads use that spelling.
+The audit table must remain trigger-free. The migrator verifies the complete inserted
+obligation before commit and again on readback. SQLite enforces foreign
 keys on migration DML and the importer checks existing child rows when an FK changes
 or the referenced parent or its key is replaced. An added index or trigger alone never
 causes a historical-row scan. The migrator records an audit obligation in the same commit,
@@ -1423,18 +1426,24 @@ while copying. It releases the cut before the audit runs full
 Those checks certify the structure and relationships present in the image. A later
 valid DDL change can remove a committed schema object while leaving its audit obligation.
 The audit does not compare the image's catalog with the migration's intended catalog.
-The deployment runner and the snapshot step share a nonblocking lock. A busy copy
-defers a concurrent deployment with status 75 before any run claim, failure
-recovery, pointer change or service stop. A superseding candidate gets its own
-backup plan before activation. Detached checks continue without the lock.
+The deployment runner and the snapshot step share a nonblocking lock. The runner
+checks it before claiming a run, releases it while waiting for providers to drain,
+and reacquires it before publication. A busy copy or temporary backup capacity
+refusal defers with status 75 and reopens any claimed admission gates. The serving
+owner stays in place. A superseding candidate gets its own backup plan while the
+owner serves. Once stopped publication starts, a newer push belongs to the next
+release. Detached checks continue without the lock.
 
 New migration recovery copies live under `backups/migration-audit/`. A verified
 copy supplied by an older controller is hard-linked into that directory with its
 verification record. The separate directory protects evidence from older releases whose
 retention only scans the normal backup directory. Current eviction, pruning and off-box
 retirement skip the exact copies with outstanding obligations. The regular retention rules
-apply after the audit passes. The two locations share one retention budget for
-unprotected copies. Pending copies can exceed the automatic cap, so insufficient
+apply after the audit passes. A pending path protects its canonical recovery name
+even when a prior invocation used a state-directory alias. The two locations share
+one retention budget for unprotected copies and charge hard links once per image.
+An unpublished copy planned by an older controller pins directly into the protected
+directory. Pending copies can exceed the automatic cap, so insufficient
 space refuses another copy. Audit code has no operation to restore the live ledger.
 
 The existing nightly schedule belongs to remote-box. Its integration invokes

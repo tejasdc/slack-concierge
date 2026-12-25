@@ -8,7 +8,8 @@ import { spawnSync } from 'node:child_process';
 import { canonicalSql } from '../src/canonical-sql';
 import { compareMigrationTable, migrationTableShape } from "../src/migration-table-schema";
 import {migrationForeignKeys, checkMigrationForeignKeys} from '../src/migration-check-scope';
-import { auditRecoveryFolder, migrationAuditSchema, pendingMigrationBackups, recordMigrationAudit, syncAuditPath } from "../src/migration-audit";
+import { auditRecoveryFolder, canonicalRecoveryPath, migrationAuditSchema, pendingMigrationBackups, recordMigrationAudit, syncAuditPath,
+  verifyMigrationAudit, type MigrationAudit } from "../src/migration-audit";
 import { AUTOMATIC_COPY_NAME, excessVerifiedBackups, isVerifiedBackup, lastCompressionRatio, PINNED_MARKER, publishCompressedLedgerCopy,
   publishSqliteBackup, pruneVerifiedBackups, restoreCompressedCopy, verifiedAutomaticBackups, verifyMigrationBackup, zstdCommand } from '../src/verified-sqlite-backup';
 
@@ -18,18 +19,22 @@ import { AUTOMATIC_COPY_NAME, excessVerifiedBackups, isVerifiedBackup, lastCompr
  * state directory at import. Tables use their column definitions, table constraints and
  * options. Indexes, triggers and views are compared by their SQL.
  */
-type SchemaShape = { tables: Record<string, ReturnType<typeof migrationTableShape>>; objects: Record<string, string>; dataMigrations: string[] };
+type SchemaShape = { tables: Record<string, ReturnType<typeof migrationTableShape>>; objects: Record<string, string>;
+  dataMigrations: string[]; auditTriggers: string[] };
 function schemaShape(database: Database): SchemaShape {
-  const rows = database.query("SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'").all() as { type: string; name: string; sql: string }[];
+  const rows = database.query("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE sql IS NOT NULL AND substr(lower(name),1,7)<>'sqlite_'")
+    .all() as { type: string; name: string; tbl_name: string; sql: string }[];
   const tables: SchemaShape["tables"] = Object.create(null), objects: Record<string, string> = Object.create(null);
+  const auditTriggers: string[] = [];
   for (const row of rows) {
     if (row.type === "table") tables[row.name] = migrationTableShape(row.sql);
     else objects[`${row.type}:${row.name}`] = canonicalSql(row.sql);
+    if (row.type === "trigger" && row.tbl_name.toLowerCase() === "deployment_migration_audits") auditTriggers.push(row.name);
   }
   const dataMigrations = tables.ledger_data_migrations
     ? (database.query("SELECT name FROM ledger_data_migrations ORDER BY name").all() as {name: string}[]).map(row => row.name)
     : [];
-  return { tables, objects, dataMigrations };
+  return { tables, objects, dataMigrations, auditTriggers };
 }
 
 if (process.argv.includes("--empty-schema")) {
@@ -44,8 +49,9 @@ if (process.argv.includes("--empty-schema")) {
   process.exit(0);
 }
 
-const stateDirectory = process.env.CONCIERGE_STATE_DIR;
-if (!stateDirectory) throw new Error("CONCIERGE_STATE_DIR is required.");
+const configuredState = process.env.CONCIERGE_STATE_DIR;
+if (!configuredState) throw new Error("CONCIERGE_STATE_DIR is required.");
+const stateDirectory = realpathSync(configuredState);
 const statePath = join(stateDirectory, "state.db");
 if (!existsSync(statePath)) throw new Error(`Concierge state database does not exist: ${statePath}`);
 const backupOnly = process.argv.includes('--backup-only');
@@ -57,7 +63,8 @@ const backupArgument = process.argv.indexOf('--backup-path');
 const namedBackup = (backupArgument >= 0 ? process.argv[backupArgument + 1] : undefined) || process.env.CONCIERGE_DEPLOYMENT_MIGRATION_BACKUP || '';
 // An update's copy is compressed (see publishCompressedLedgerCopy); only the legacy serving-time
 // --backup-only copy, used by control recovery and older controllers, is a plain SQLite file.
-const backupPath = namedBackup || join(backupOnly ? join(stateDirectory, "backups") : auditRecoveryFolder(stateDirectory), `state.pre-deployment-repair.${Date.now()}.db${backupOnly ? '' : '.zst'}`);
+let backupPath = canonicalRecoveryPath(namedBackup || join(backupOnly ? join(stateDirectory, "backups") : auditRecoveryFolder(stateDirectory),
+  `state.pre-deployment-repair.${Date.now()}.db${backupOnly ? '' : '.zst'}`));
 mkdirSync(dirname(backupPath), { recursive: true, mode: 0o700 });
 
 function beginOfflinePhase(phase: string): () => void {
@@ -120,7 +127,13 @@ function compareSchema(wanted: SchemaShape, have: SchemaShape) {
     if (Object.hasOwn(have.objects, `index:${index}`)) changes.push(`obsolete index ${index}`);
   }
   for (const migration of wanted.dataMigrations) if (!have.dataMigrations.includes(migration)) changes.push(`data ${migration}`);
+  for (const trigger of have.auditTriggers) changes.push(`unexpected migration audit trigger ${trigger}`);
   return changes;
+}
+
+function refuseUnsupportedSchema(changes: string[]) {
+  const unsupported = changes.filter(change => change.startsWith("unexpected migration audit trigger ") || change.startsWith("column spelling "));
+  if (unsupported.length) throw new Error(`Migration refused before changing the ledger: ${unsupported.join(", ")}`);
 }
 
 /**
@@ -197,7 +210,7 @@ function retireCapturedCopies(now = Date.now()) {
   for (const backups of automaticBackupFolders) {
     if (!existsSync(backups)) continue;
     for (const name of readdirSync(backups)) {
-      if (protectedPaths.has(join(backups, name))) continue;
+      if (protectedPaths.has(canonicalRecoveryPath(join(backups, name)))) continue;
       if (!AUTOMATIC_COPY_NAME.test(name) || existsSync(join(backups, `${name}.publishing`))) continue;
       if (lastChanged(companions(join(backups, name))) >= capturedBefore) continue;
       remove(join(backups, name));
@@ -249,6 +262,7 @@ if (!backupOnly && !backupIfNeeded && !process.argv.includes('--plan') && !proce
 // it and stop every writer. Refuse instead, leaving the deploy failed and the ledger untouched,
 // unless the copy fits with this margin left over; the compressed copy also stops at the margin.
 const COPY_MARGIN_BYTES = 10 * 1024 ** 3;
+class MigrationCopyDeferred extends Error {}
 /**
  * Older automatic copies the retention cap will drop as soon as the new copy is published. With the
  * ledger at 12.9 GB and a 12 GiB cap, the cap keeps only the newest copy, so the previous one is
@@ -292,10 +306,16 @@ function requireRoomForCopy(copyBytes: number) {
   if (free < needed) {
     const folder = dirname(backupPath);
     const evicted = copiesTheNewCopyEvicts(copyBytes);
-    const reclaimable = evicted.reduce((sum, path) => {
+    const images = new Map<string, { bytes: number; links: number; selected: number }>();
+    for (const path of evicted) {
       const file = statSync(path);
-      return sum + (file.nlink === 1 ? file.size : 0);
-    }, 0);
+      const key = `${file.dev}:${file.ino}`;
+      const image = images.get(key) ?? {bytes: file.size, links: file.nlink, selected: 0};
+      image.selected++;
+      images.set(key, image);
+    }
+    const reclaimable = [...images.values()].reduce((sum, image) =>
+      sum + (image.links === image.selected ? image.bytes : 0), 0);
     if (free + reclaimable >= needed) {
       for (const path of evicted) {
         // Qualification first, as the prune does: an interrupted removal cannot count a missing file.
@@ -308,7 +328,7 @@ function requireRoomForCopy(copyBytes: number) {
     }
   }
   if (free < needed)
-    throw new Error(`Not enough disk for the pre-migration ledger copy: ${(free / 1024 ** 3).toFixed(1)} GiB free, ${(needed / 1024 ** 3).toFixed(1)} GiB needed (the copy plus a 10 GiB margin). Free space, then deploy again.`);
+    throw new MigrationCopyDeferred(`Not enough disk for the pre-migration ledger copy: ${(free / 1024 ** 3).toFixed(1)} GiB free, ${(needed / 1024 ** 3).toFixed(1)} GiB needed (the copy plus a 10 GiB margin).`);
 }
 
 /** The legacy serving-time copy: a full-size plain SQLite file, checked after it is written. */
@@ -335,7 +355,7 @@ async function planCompressedCopy() {
  */
 function refuseWhileEarlierCopyRuns() {
   const running = runningCopyUnits();
-  if (running.length) throw new Error(`An earlier ledger copy is still running (${running.join(', ')}); the ledger is unchanged. Deploy again once it ends.`);
+  if (running.length) throw new MigrationCopyDeferred(`An earlier ledger copy is still running (${running.join(', ')}); the ledger is unchanged.`);
 }
 
 /** In-process compressed copy, for the combined manual command: nothing waits on Concierge. */
@@ -452,7 +472,15 @@ if (backupIfNeeded) {
   // Run from the release being installed, before the coordinator stops: its own code says what its
   // schema step would add, and only then is the ledger copied.
   const changes = (await schemaPlan()).changes;
-  if (changes.length) await planCompressedCopy();
+  refuseUnsupportedSchema(changes);
+  if (changes.length) {
+    try { await planCompressedCopy(); }
+    catch (error) {
+      if (!(error instanceof MigrationCopyDeferred)) throw error;
+      console.error(error.message);
+      process.exit(75);
+    }
+  }
   else pruneAutomaticCopies();
   // backup_path names the copy the stopped schema step writes there.
   console.log(JSON.stringify(changes.length ? { status: 'copy_planned', backup_path: backupPath, changes }
@@ -464,6 +492,7 @@ if (backupIfNeeded) {
 const finishSchemaComparison = beginOfflinePhase('schema_comparison');
 const plan = backupOnly ? null : await schemaPlan();
 finishSchemaComparison();
+if (plan) refuseUnsupportedSchema(plan.changes);
 if (schemaOnly && !plan!.changes.length) {
   console.log(JSON.stringify({ status: 'unchanged', backup_path: null }));
   process.exit(0);
@@ -473,16 +502,30 @@ if (schemaOnly && !namedBackup) {
   const finishLateBackup = beginOfflinePhase('late_backup');
   await startPinnedCopy();
   finishLateBackup();
-} else if (backupOnly) backUpUncompressed();
+} else if (backupOnly) {
+  try { backUpUncompressed(); }
+  catch (error) {
+    if (!(error instanceof MigrationCopyDeferred)) throw error;
+    console.error(error.message);
+    process.exit(75);
+  }
+}
 else if (!schemaOnly) await backUpCompressedInProcess();
 else if (!existsSync(backupPath)) {
+  if (!backupPath.endsWith(".zst")) throw new Error(`The planned migration recovery file is missing: ${backupPath}`);
+  // Old planners put the not-yet-published compressed copy in the top-level
+  // directory. Pin the protected path directly. There is no file to link yet.
+  backupPath = join(auditRecoveryFolder(stateDirectory), basename(backupPath));
+  mkdirSync(dirname(backupPath), {recursive: true, mode: 0o700});
   // The copy this update planned while serving: pinned now, streamed after Concierge restarts.
   const finishCopyPin = beginOfflinePhase('copy_pin');
-  await startPinnedCopy();
+  if (!isVerifiedBackup(backupPath)) await startPinnedCopy();
   finishCopyPin();
 } else {
   const finishBackupVerification = beginOfflinePhase('backup_verification');
-  verifyMigrationBackup(backupPath);
+  if (backupPath.endsWith(".zst")) {
+    if (!isVerifiedBackup(backupPath)) throw new Error(`Compressed recovery copy has no verification record: ${backupPath}`);
+  } else verifyMigrationBackup(backupPath);
   finishBackupVerification();
 }
 
@@ -507,7 +550,7 @@ const finishSchemaImport = beginOfflinePhase("schema_import");
 const { db: migrationDatabase } = await import("../src/state-database");
 const migrationConnection = migrationDatabase as unknown as Database;
 let commitAttempted = false;
-let auditId: string;
+let audit: MigrationAudit;
 try {
   migrationDatabase.exec("BEGIN IMMEDIATE");
   const before = migrationForeignKeys(migrationConnection);
@@ -518,7 +561,7 @@ try {
   const remaining = compareSchema(plan!.wanted, schemaShape(migrationConnection));
   if (remaining.length) throw new Error(`Migration did not produce the intended schema: ${remaining.join(", ")}`);
   checkMigrationForeignKeys(migrationConnection, before);
-  auditId = recordMigrationAudit(migrationConnection, recoveryPath, process.env.CONCIERGE_MIGRATION_RELEASE ?? null);
+  audit = recordMigrationAudit(migrationConnection, recoveryPath, process.env.CONCIERGE_MIGRATION_RELEASE ?? null);
   commitAttempted = true;
   migrationDatabase.exec("COMMIT");
   finishSchemaImport();
@@ -538,11 +581,11 @@ const finishReadiness = beginOfflinePhase("schema_readiness");
 const ready = new Database(statePath, { readonly: true });
 try {
   const remaining = compareSchema(plan!.wanted, schemaShape(ready));
-  if (remaining.length || !ready.query("SELECT 1 FROM deployment_migration_audits WHERE id=?").get(auditId))
-    throw new Error("Committed migration schema or audit obligation could not be read back");
+  if (remaining.length) throw new Error("Committed migration schema could not be read back");
+  verifyMigrationAudit(ready, audit);
 } finally {
   ready.close();
   migrationDatabase.close();
 }
 finishReadiness();
-console.log(JSON.stringify({ status: "migrated", backup_path: recoveryPath, audit_id: auditId }));
+console.log(JSON.stringify({ status: "migrated", backup_path: recoveryPath, audit_id: audit.id }));

@@ -32,6 +32,9 @@ The deployment reserves the snapshot lock before claiming a run and replans the
 recovery copy when a newer candidate supersedes the selected one. Detached
 certification records the eligible set in a single receipt, so an interrupted
 receipt write cannot put an already certified migration back into recovery.
+The migration verifies every field of the audit obligation before committing
+and after reopening. Backup plan refusals preserve the serving coordinator, and
+the nightly copy can acquire its lock while a release waits for active providers.
 
 ## Acceptance scenario
 
@@ -57,3 +60,6 @@ busy snapshot lock in both publication modes and both directions of backup-plan
 supersession. The audit fixture also forces an error before certification and
 kills the auditor after certification. The retry keeps an unavailable recovery
 visible and leaves both certified migrations settled even after pruning one copy.
+The fixtures also cover an audit trigger that ignores or rewrites an insert,
+a release rejected before activation, an unpublished copy from the old backup
+location, a case-only column rename, and retention across aliases of one inode.

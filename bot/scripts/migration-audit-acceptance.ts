@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { Database } from "bun:sqlite";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { migrationAudits, pendingMigrationBackups, recordMigrationAudit, schemaVersion } from "../src/migration-audit";
 import { ledgerWriteResults } from "../src/ledger-write-results";
@@ -38,6 +38,23 @@ try {
   assert(!existsSync(oldest) && existsSync(middle) && existsSync(newest) && existsSync(protectedCopy));
   assert.equal(pruneVerifiedBackups([legacy, separated], 2, statSync(newest).size, keep), 1);
   assert(!existsSync(middle) && existsSync(newest) && existsSync(protectedCopy));
+  publishSqliteBackup(tiny, middle);
+  const alias = retentionName(separated, 5);
+  linkSync(newest, alias);
+  linkSync(newest + ".verified.json", alias + ".verified.json");
+  assert.equal(pruneVerifiedBackups([legacy, separated], 2, statSync(newest).size + statSync(middle).size, keep), 0);
+  assert(isVerifiedBackup(middle) && isVerifiedBackup(newest) && isVerifiedBackup(alias));
+
+  const stateAlias = join(state, "state-alias");
+  symlinkSync(state, stateAlias, "dir");
+  tinyDb.exec("CREATE TABLE deployment_migration_audits(id TEXT PRIMARY KEY, backup_path TEXT, release TEXT, schema_version INTEGER, committed_at INTEGER)");
+  tinyDb.query("INSERT INTO deployment_migration_audits VALUES ('legacy-spelling', ?, NULL, 1, 1)")
+    .run(join(stateAlias, "retention-audits", "state.pre-deployment-repair.5.db"));
+  const canonicalPending = pendingMigrationBackups(state, tiny);
+  assert.deepEqual([...canonicalPending], [alias]);
+  assert.equal(pruneVerifiedBackups([legacy, separated], 1, statSync(middle).size, new Set([...keep, ...canonicalPending])), 0);
+  assert(isVerifiedBackup(alias) && isVerifiedBackup(middle));
+  tinyDb.exec("DROP TABLE deployment_migration_audits");
   tinyDb.exec("INSERT INTO child VALUES (99)");
   tinyDb.close();
   const unavailable = join(state, "publisher-failed.db.zst");
@@ -51,6 +68,29 @@ try {
   // Crash only the disposable bundle, immediately after SQLite has returned from COMMIT.
   const bundled = readFileSync(bundle, "utf8");
   assert(bundled.includes("finishSchemaImport();"));
+  const markerState = join(state, "legacy-compressed-plan");
+  mkdirSync(markerState);
+  const markerBundle = join(markerState, "migrate-deployment-repair.js");
+  // Hold the disposable publisher after its real pin but before any verified file exists.
+  const publisherCheck = /function checkSqliteBackup\(database\) \{/;
+  assert.match(bundled, publisherCheck);
+  writeFileSync(markerBundle, bundled.replace(publisherCheck, "$&\n  Bun.sleepSync(2000);"));
+  const legacyPlan = (...args: string[]) => Bun.spawnSync({cmd: [process.execPath, markerBundle, ...args],
+    env: {...env, CONCIERGE_STATE_DIR: markerState}});
+  ok(legacyPlan("--empty-schema"));
+  const markerDb = ledgerWriteResults(new Database(join(markerState, "state.db")));
+  markerDb.exec("DROP INDEX executions_turn");
+  markerDb.close();
+  const olderPlannedPath = join(markerState, "backups/state.pre-deployment-repair.123.db.zst");
+  const relocatedPin = legacyPlan("--schema-only", "--backup-path", olderPlannedPath);
+  ok(relocatedPin);
+  const result = JSON.parse(relocatedPin.stdout.toString().trim());
+  assert.equal(result.backup_path, join(markerState, "backups/migration-audit/state.pre-deployment-repair.123.db.zst"));
+  const trace = relocatedPin.stderr.toString();
+  assert(trace.indexOf("deployment_migration_copy_pinned") >= 0);
+  assert(trace.indexOf("deployment_migration_copy_pinned") < trace.indexOf("deployment_migration_copy_written"));
+  assert(!existsSync(olderPlannedPath) && isVerifiedBackup(result.backup_path));
+
   writeFileSync(bundle, bundled.replace("finishSchemaImport();", "process.kill(process.pid, 'SIGKILL');"));
   ok(run(migrations, "--empty-schema"));
 
@@ -90,6 +130,34 @@ try {
   const writer = ledgerWriteResults(new Database(source));
   // Match the owner connection: a separate worker handles durability and checkpoints.
   writer.exec("PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=0");
+  const triggers = [
+    ["alter_obligation", "BEFORE INSERT ON deployment_migration_audits BEGIN SELECT RAISE(IGNORE); END"],
+    ["sqliteX_obligation", "AFTER INSERT ON deployment_migration_audits BEGIN UPDATE deployment_migration_audits SET backup_path='/wrong' WHERE id=NEW.id; END"],
+  ] as const;
+  writer.exec("DROP INDEX executions_turn");
+  for (const [name, trigger] of triggers) {
+    writer.exec(`CREATE TRIGGER ${name} ${trigger}`);
+    assert.throws(() => writer.transaction(() => recordMigrationAudit(writer, backup, null))(),
+      /audit obligation could not be verified/);
+    for (const args of [["--backup-if-needed"], ["--schema-only", "--backup-path", backup]]) {
+      const refused = run(migrations, ...args);
+      assert.notEqual(refused.exitCode, 0);
+      assert(refused.stderr.toString().includes(`unexpected migration audit trigger ${name}`));
+    }
+    assert.equal(migrationAudits(writer).length, 0);
+    assert.equal(writer.query("SELECT 1 FROM sqlite_schema WHERE name='executions_turn'").get(), null);
+    writer.exec(`DROP TRIGGER ${name}`);
+  }
+  writer.exec("ALTER TABLE channels RENAME COLUMN default_session_uuid TO DEFAULT_SESSION_UUID");
+  assert.match(run(migrations, "--plan").stdout.toString(), /column spelling channels.default_session_uuid/);
+  assert.match(run(migrations, "--backup-if-needed").stderr.toString(), /column spelling channels.default_session_uuid/);
+  const serving = join(state, "serving-schema.ts");
+  writeFileSync(serving, [
+    `await import(${JSON.stringify(resolve(import.meta.dir, "../src/state.ts"))});`,
+    `await import(${JSON.stringify(resolve(import.meta.dir, "../src/deployment-state.ts"))});`,
+  ].join("\n"));
+  assert.match(run(serving).stderr.toString(), /duplicate column name: default_session_uuid/);
+  writer.exec("ALTER TABLE channels RENAME COLUMN DEFAULT_SESSION_UUID TO default_session_uuid");
   writer.exec(`
     DROP TABLE deployment_migration_audits;
     CREATE TABLE deployment_migration_audits(
@@ -130,11 +198,13 @@ try {
   assert.match(wrong.stderr.toString(), /rolled_back.*intended schema.*turns_dispatch_attempt_monotonic/);
   assert.equal(migrationAudits(writer).length, 0);
   writer.exec("DROP TRIGGER turns_dispatch_attempt_monotonic");
+  const nextBackup = join(state, "next-verified.db");
+  publishSqliteBackup(source, nextBackup);
 
   // A pre-existing orphan on the trigger's table is outside the release-gating relationship scope.
   writer.exec("PRAGMA foreign_keys=OFF; INSERT INTO turns(session_id,user_text,status) VALUES (99999,'orphan','done')");
   const started = performance.now();
-  const crashed = run(bundle, "--schema-only", "--backup-path", backup);
+  const crashed = run(bundle, "--schema-only", "--backup-path", nextBackup);
   const migrationMs = Math.round(performance.now() - started);
   assert.equal(crashed.signalCode, "SIGKILL", crashed.stderr.toString());
   const [obligation] = migrationAudits(writer);
@@ -142,11 +212,6 @@ try {
   assert(!crashed.stderr.toString().includes("integrity_checks"));
   // The actual serving schema entrance must leave the schema cookie unchanged.
   // The outstanding orphan makes the ordinary startup-wide FK scan fail if reached.
-  const serving = join(state, "serving-schema.ts");
-  writeFileSync(serving, [
-    `await import(${JSON.stringify(resolve(import.meta.dir, "../src/state.ts"))});`,
-    `await import(${JSON.stringify(resolve(import.meta.dir, "../src/deployment-state.ts"))});`,
-  ].join("\n"));
   const beforeServing = schemaVersion(writer);
   ok(run(serving));
   assert.equal(schemaVersion(writer), beforeServing);
