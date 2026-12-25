@@ -81,6 +81,31 @@ function configuredRoots():ProviderRoot[]{
     throw new Error('INVALID_USAGE_BREAKDOWN_ROOTS');
   return parsed;
 }
+/**
+ * Which account the machine's shared Codex login held over time, from the account each Concierge
+ * Codex turn recorded (every turn since 2026-12-23). Codex runs every turn on that one login.
+ */
+const OUTSIDE_KEY='outside-concierge';
+type LoginEvent={at:number;name:string};
+let codexRoots:(ProviderRoot&{prefix:string})[]|undefined;
+function codexLoginTimeline(events:{created_at:string;account:string;provider:string|null}[]):LoginEvent[]{
+  return events.filter(event=>event.provider==='codex'&&typeof event.account==='string'&&event.account)
+    .map(event=>({at:Date.parse(event.created_at+'Z'),name:event.account})).sort((a,b)=>a.at-b.at);
+}
+/**
+ * The account of a Codex call that no Concierge turn claims (a command-line run, an experiment
+ * harness): a saved account folder names its own account; the shared live login (~/.codex) held
+ * whichever account the nearest earlier Concierge Codex turn recorded, else the account it is
+ * signed into now. Until 2026-12-25 the runner's report never stored the folder's account, so
+ * all such calls (4,472 on Dec 24, from the weak-model experiments) read as unknown.
+ */
+function codexTranscriptAccount(path:string,atMs:number,login:readonly LoginEvent[]):string{
+  codexRoots??=configuredRoots().map(item=>({...item,prefix:join(item.home,'sessions')}));
+  const root=codexRoots.find(item=>item.provider==='codex'&&(path===item.prefix||path.startsWith(`${item.prefix}/`)));
+  if(root&&root.home!==join(home,'.codex'))return root.account;
+  let held:string|null=null;for(const event of login){if(event.at<=atMs)held=event.name;else break;}
+  return held??root?.account??'unknown Codex account';
+}
 /** The Mac peer still owns local provider turns, without a runner or account-home registry. */
 function macPeerRoots():ProviderRoot[]{
   const roots:ProviderRoot[]=[
@@ -323,7 +348,8 @@ function report(period:'today'|'week',since:number,zone:string){
     WHERE kind='implementation_edit_hold' AND created_at>=?`).all(new Date(since).toISOString().slice(0,19).replace('T',' ')) as {session_id:number;turn_id:number}[];
   const sessions=new Map((ledger.query("SELECT id,agent_session_uuid,native_metadata_json,provider_id FROM sessions WHERE agent_session_uuid IS NOT NULL").all() as Session[])
     .map(s=>[`${s.provider_id}:${s.agent_session_uuid}`,s]));
-  const events=ledger.query("SELECT event.session_id,event.turn_id,event.created_at,json_extract(event.payload_json,'$.account') AS account FROM session_owner_events event WHERE event.kind='account' ORDER BY event.session_id,event.created_at").all() as {session_id:number;turn_id:number|null;created_at:string;account:string}[];
+  const events=ledger.query("SELECT event.session_id,event.turn_id,event.created_at,json_extract(event.payload_json,'$.account') AS account,json_extract(event.payload_json,'$.provider') AS provider FROM session_owner_events event WHERE event.kind='account' ORDER BY event.session_id,event.created_at").all() as {session_id:number;turn_id:number|null;created_at:string;account:string;provider:string|null}[];
+  const codexLogin=codexLoginTimeline(events);
   const accounts=new Map<number,{at:number;name:string}[]>();
   const accountsByTurn=new Map<number,string>();
   for(const e of events){const a=accounts.get(e.session_id)??[];a.push({at:Date.parse(e.created_at+'Z'),name:e.account});accounts.set(e.session_id,a);
@@ -423,7 +449,7 @@ function report(period:'today'|'week',since:number,zone:string){
     let account='unknown';for(const e of accountEvents){if(e.at<=r.at_ms)account=e.name;else break;}
     if(turn&&accountsByTurn.has(turn.id))account=accountsByTurn.get(turn.id)!;
     // Codex homes have separate transcript trees; Claude's shared history gives no account for an unrelated process.
-    if(r.provider==='codex'&&account==='unknown')account=r.source_account??'unknown Codex account';
+    if(r.provider==='codex'&&account==='unknown')account=r.source_account??codexTranscriptAccount(r.path,r.at_ms,codexLogin);
     const project=meta.project?basename(meta.project):meta.cwd?basename(meta.cwd):null;
     const kind=!s?'outside Concierge':isHelper?'helper sub-agents':project==='slack-inbox'?'Inbox router':project??'ordinary sessions';
     const weights=price(r.provider,r.model);
@@ -528,10 +554,13 @@ function report(period:'today'|'week',since:number,zone:string){
     g.unexplainedTopModelCalls+=Number(unexplainedTopModel);
     g.total+=weighted;g.raw.input+=r.input;g.raw.cacheWrite+=r.cache_write;g.raw.cacheWrite1h+=r.cache_write_1h;g.raw.cacheRead+=r.cache_read;g.raw.output+=r.output;
     g.cache.callCount++;g.cache.flaggedCallCount+=Number(largeUnexpected);g.cache.unknownCauseCount+=Number(cause.status==='unknown');
-    const sessionKey=s?String(s.id):`outside:${r.conversation}`;
+    // Conversations outside Concierge fold into one row per account: an experiment harness starts
+    // thousands of one-shot command-line runs a day, and one row each pushed the report past the
+    // runner's size limit on 2026-12-24, so it stopped refreshing. The account totals are unchanged.
+    const sessionKey=s?String(s.id):OUTSIDE_KEY;
     let entry=g.bySession.get(sessionKey);
-    if(!entry){entry={sessionId:s?.id??null,address:s?`concierge:${s.id}`:null,providerConversationId:r.conversation,
-      title:meta.title??(s?null:`Outside Concierge · ${r.conversation}`),project,kind:s?project==='slack-inbox'?'Inbox router':'ordinary session':'outside Concierge',weighted:0,helperWeighted:0,raw:empty(),
+    if(!entry){entry={sessionId:s?.id??null,address:s?`concierge:${s.id}`:null,providerConversationId:s?r.conversation:OUTSIDE_KEY,
+      title:s?meta.title??null:'Outside Concierge (command-line runs)',project,kind:s?project==='slack-inbox'?'Inbox router':'ordinary session':'outside Concierge',weighted:0,helperWeighted:0,raw:empty(),
       cache:{callCount:0,flaggedCallCount:0,unknownCauseCount:0},unexplainedTopModelCalls:0,byModel:new Map(),byHelper:new Map(),mix:newCallMix()};g.bySession.set(sessionKey,entry);}
     addCall(entry.mix,r.model,isHelper);
     entry.unexplainedTopModelCalls+=Number(unexplainedTopModel);
@@ -560,7 +589,6 @@ function report(period:'today'|'week',since:number,zone:string){
   const editRows=cache.query(`SELECT path,record_id,provider,conversation,helper,at_ms,model,provider_turn_id,tool_name
     FROM edit_events WHERE at_ms>=? ORDER BY path,at_ms,record_id`).all(since) as {
       path:string;record_id:string;provider:string;conversation:string;helper:number;at_ms:number;model:string|null;provider_turn_id:string|null;tool_name:string}[];
-  const providerRoots=configuredRoots().map(root=>({...root,prefix:join(root.home,root.provider==='claude-code'?'projects':'sessions')}));
   // The same provider conversation can be mirrored under several account homes.
   // A tool-use ID belongs to the conversation, not to a transcript file path.
   const countedEditIds=new Set<string>();
@@ -579,9 +607,8 @@ function report(period:'today'|'week',since:number,zone:string){
     let account='unknown';
     for(const event of session?accounts.get(session.id)??[]:[]){if(event.at<=edit.at_ms)account=event.name;else break;}
     if(turn&&accountsByTurn.has(turn.id))account=accountsByTurn.get(turn.id)!;
-    if(edit.provider==='codex'&&account==='unknown')
-      account=providerRoots.find(root=>root.provider==='codex'&&(edit.path===root.prefix||edit.path.startsWith(`${root.prefix}/`)))?.account??'unknown Codex account';
-    const accountKey=`${edit.provider}:${account}`,sessionKey=session?String(session.id):`outside:${edit.conversation}`;
+    if(edit.provider==='codex'&&account==='unknown')account=codexTranscriptAccount(edit.path,edit.at_ms,codexLogin);
+    const accountKey=`${edit.provider}:${account}`,sessionKey=session?String(session.id):`outside:${OUTSIDE_KEY}`;
     let mix=accountEdits.get(accountKey);if(!mix){mix=newEditMix();accountEdits.set(accountKey,mix);}addEdit(mix,edit.model,helper);
     const key=`${accountKey}\0${sessionKey}`;
     mix=sessionEdits.get(key);if(!mix){mix=newEditMix();sessionEdits.set(key,mix);}addEdit(mix,edit.model,helper);
