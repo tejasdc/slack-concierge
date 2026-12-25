@@ -3,6 +3,7 @@ import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { migrationAudits } from "../src/migration-audit";
+import { ledgerWriteResults } from "../src/ledger-write-results";
 import { publishSqliteBackup } from "../src/verified-sqlite-backup";
 
 const state = mkdtempSync("/tmp/concierge-schema-plan-audit-fixture-");
@@ -32,7 +33,7 @@ try {
   writeFileSync(bundle, bundled.replace("finishSchemaImport();", "process.kill(process.pid, 'SIGKILL');"));
   ok(run(migrations, "--empty-schema"));
 
-  const database = new Database(source);
+  const database = ledgerWriteResults(new Database(source));
   database.exec("CREATE TABLE fixture_parent(id INTEGER PRIMARY KEY); CREATE TABLE acknowledged(id INTEGER PRIMARY KEY, receipt TEXT)");
   database.exec("INSERT INTO sessions(id,provider_id) VALUES (100,'codex')");
   database.exec(`
@@ -42,9 +43,33 @@ try {
   database.close();
   publishSqliteBackup(source, backup);
 
-  const writer = new Database(source);
+  const writer = ledgerWriteResults(new Database(source));
   // Match the owner connection: a separate worker handles durability and checkpoints.
   writer.exec("PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=0");
+  writer.exec(`
+    DROP TABLE deployment_migration_audits;
+    CREATE TABLE deployment_migration_audits(
+      id TEXT NOT NULL, backup_path TEXT NOT NULL, release TEXT,
+      schema_version INTEGER NOT NULL, committed_at INTEGER NOT NULL
+    );
+    DROP TRIGGER turns_dispatch_attempt_monotonic;
+  `);
+  const wrongTable = run(migrations, "--schema-only", "--backup-path", backup);
+  assert.notEqual(wrongTable.exitCode, 0, wrongTable.stdout.toString());
+  assert.match(wrongTable.stderr.toString(), /rolled_back.*intended schema.*deployment_migration_audits/);
+  assert.equal(migrationAudits(writer).length, 0);
+  assert.equal(writer.query("SELECT 1 FROM sqlite_schema WHERE name='turns_dispatch_attempt_monotonic'").get(), null);
+  writer.exec(`
+    DROP TABLE deployment_migration_audits;
+    CREATE TABLE deployment_migration_audits(
+      id TEXT PRIMARY KEY NOT NULL, backup_path TEXT NOT NULL, release TEXT,
+      schema_version INTEGER NOT NULL
+    );
+    ALTER TABLE deployment_migration_audits ADD COLUMN committed_at INTEGER NOT NULL;
+  `);
+  ok(run(migrations, "--schema-only", "--backup-path", backup));
+  assert.equal(migrationAudits(writer).length, 1);
+  writer.exec("DELETE FROM deployment_migration_audits");
   writer.exec("DROP TRIGGER turns_dispatch_attempt_monotonic; CREATE TRIGGER turns_dispatch_attempt_monotonic BEFORE UPDATE ON turns BEGIN SELECT 1; END");
   const wrong = run(migrations, "--schema-only", "--backup-path", backup);
   assert.notEqual(wrong.exitCode, 0);

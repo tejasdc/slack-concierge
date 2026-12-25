@@ -25,13 +25,17 @@ The repair validates the intended
 catalog and changed foreign-key relationships before commit, records the nightly audit
 obligation in that transaction, and reopens the verified schema. The separate audit
 checks the full structure and foreign keys on a detached, consistent SQLite snapshot.
+The catalog gate verifies table constraints even when an existing table has all the
+expected column names. It compares column definitions by name so an additive upgrade
+can store columns in a different order than a fresh ledger.
 
 ## Acceptance scenario
 
-- **Seed:** A disposable ledger with historical turns, a wrong trigger, and an orphan.
+- **Seed:** A disposable ledger with historical turns, a same-name table missing its
+  primary key, a wrong trigger, and an orphan.
 - **Action:** Try to migrate the wrong trigger, then add the correct trigger and kill
   the migration process after commit. Audit a detached copy while issuing later writes.
-- **Expected:** The wrong trigger rolls back. The committed obligation survives the
+- **Expected:** The wrong table and trigger roll back. The committed obligation survives the
   crash. The audit reports the orphan, retains recovery evidence and preserves later writes.
 - **Replayable offline:** yes, using the fixtures below.
 

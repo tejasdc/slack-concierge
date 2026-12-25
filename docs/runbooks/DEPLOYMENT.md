@@ -1259,8 +1259,8 @@ separate and cannot claim production evidence from that CI run.
 A normal update copies the ledger only when the release being installed would change its
 schema. The runner calls that release's own migrator with `--backup-if-needed` before the
 coordinator stops: it builds the release's schema in a scratch database and compares it with the
-live ledger (missing tables or columns, and indexes, triggers or views that are missing or whose
-SQL differs; spacing and keyword case outside quoted text are not differences, because
+live ledger (missing tables or columns, changed table definitions, and indexes, triggers or
+views that are missing or whose SQL differs; spacing and keyword case outside quoted text are not differences, because
 SQLite keeps each object's text as first written and two indexes written with different
 spacing made every update from 2026-11-04 copy and re-check the 8.4 GB ledger with Concierge
 stopped for over two minutes). With no difference it prints `no_schema_change` and copies nothing, and the
@@ -1396,7 +1396,11 @@ zero main PID and zero control PID before opening a writable connection. An admi
 gate alone is insufficient: continuing agent executions still write through the owner.
 The schema phase reserves the writer with `BEGIN IMMEDIATE`. Before commit it compares
 the resulting catalog against the intended schema, including the SQL of indexes, triggers
-and views. A wrong same-name object fails in that transaction. SQLite enforces foreign
+and views. For tables it compares column definitions by name, table constraints and
+options. This accepts the column order produced by additive ALTER TABLE and retains
+historical extra columns. The two known older definitions for deployment reaction targets
+and Slack TODO conflict notices are accepted in their exact supported forms. Other
+same-name definition drift fails in the transaction. SQLite enforces foreign
 keys on migration DML and the importer checks existing child rows when an FK changes
 or the referenced parent or its key is replaced. An added index or trigger alone never
 causes a historical-row scan. The migrator records an audit obligation in the same commit,
@@ -1416,6 +1420,9 @@ through the bounded diagnostic snapshot helper. One detached snapshot can cover 
 migrations when it contains each exact committed obligation. The helper pins one read cut
 while copying. It releases the cut before the audit runs full
 [`integrity_check` and `foreign_key_check`](https://sqlite.org/pragma.html) on the copy.
+Those checks certify the structure and relationships present in the image. A later
+valid DDL change can remove a committed schema object while leaving its audit obligation.
+The audit does not compare the image's catalog with the migration's intended catalog.
 The deployment runner and the snapshot step share a nonblocking lock. A busy copy
 refuses a concurrent deployment before it stops the coordinator. Detached checks
 continue without that lock.

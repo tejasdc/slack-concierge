@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { spawnSync } from 'node:child_process';
 import { canonicalSql } from '../src/canonical-sql';
+import { compareMigrationTable, migrationTableShape } from "../src/migration-table-schema";
 import {migrationForeignKeys, checkMigrationForeignKeys, legacySlackClaimsMigration, legacyTurnRetryMigration} from '../src/migration-check-scope';
 import { auditRecoveryFolder, migrationAuditSchema, pendingMigrationBackups, recordMigrationAudit, syncAuditPath } from "../src/migration-audit";
 import { AUTOMATIC_COPY_NAME, isVerifiedBackup, lastCompressionRatio, PINNED_MARKER, publishCompressedLedgerCopy,
@@ -14,16 +15,15 @@ import { AUTOMATIC_COPY_NAME, isVerifiedBackup, lastCompressionRatio, PINNED_MAR
 /**
  * The schema this release's code builds, read from a database it creates from nothing. Run in a
  * child whose state directory is a scratch folder, because opening the ledger module binds to the
- * state directory at import. Tables are described by their columns (an added column changes a
- * table's stored SQL text differently on a fresh build and on an upgraded ledger); indexes,
- * triggers and views by their SQL.
+ * state directory at import. Tables use their column definitions, table constraints and
+ * options. Indexes, triggers and views are compared by their SQL.
  */
-type SchemaShape = { tables: Record<string, string[]>; objects: Record<string, string>; dataMigrations: string[] };
+type SchemaShape = { tables: Record<string, ReturnType<typeof migrationTableShape>>; objects: Record<string, string>; dataMigrations: string[] };
 function schemaShape(database: Database): SchemaShape {
   const rows = database.query("SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'").all() as { type: string; name: string; sql: string }[];
-  const tables: Record<string, string[]> = {}, objects: Record<string, string> = {};
+  const tables: SchemaShape["tables"] = Object.create(null), objects: Record<string, string> = Object.create(null);
   for (const row of rows) {
-    if (row.type === "table") tables[row.name] = (database.query("SELECT name FROM pragma_table_info(?)").all(row.name) as { name: string }[]).map(column => column.name).sort();
+    if (row.type === "table") tables[row.name] = migrationTableShape(row.sql);
     else objects[`${row.type}:${row.name}`] = canonicalSql(row.sql);
   }
   const dataMigrations = tables.ledger_data_migrations
@@ -107,10 +107,10 @@ async function schemaPlan(): Promise<{wanted: SchemaShape; changes: string[]}> {
 
 function compareSchema(wanted: SchemaShape, have: SchemaShape) {
   const changes: string[] = [];
-  for (const [table, columns] of Object.entries(wanted.tables)) {
-    const present = have.tables[table];
+  for (const [table, shape] of Object.entries(wanted.tables)) {
+    const present = Object.hasOwn(have.tables, table) ? have.tables[table] : undefined;
     if (!present) { changes.push(`table ${table}`); continue; }
-    for (const column of columns) if (!present.includes(column)) changes.push(`column ${table}.${column}`);
+    changes.push(...compareMigrationTable(table, shape, present));
   }
   for (const [key, sql] of Object.entries(wanted.objects)) if (have.objects[key] !== sql) changes.push(key);
   for (const migration of wanted.dataMigrations) if (!have.dataMigrations.includes(migration)) changes.push(`data ${migration}`);
