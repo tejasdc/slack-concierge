@@ -140,17 +140,17 @@ async function scan(path:string,provider:'claude-code'|'codex'){
   const stat=statSync(path), prior=cache.query('SELECT * FROM files WHERE path=?').get(path) as FileRow|null;
   if(prior&&prior.size===stat.size&&prior.mtime===stat.mtimeMs
     &&(JSON.parse(prior.total_json) as {schemaVersion?:number}).schemaVersion===6)return;
-  // An old file cannot add a row to the one-week report. Retire its old cursor
-  // without rereading archived transcript bytes during the format upgrade.
+  // A file older than this scan's window cannot add a row to its report, so its rows go without
+  // rereading its bytes. Its cursor goes too: a later scan with a wider window (the week report after
+  // a narrower page read) must read it again. Until 2026-12-25 the file was marked read instead, and
+  // one hour-wide read hid 1,269 of Dec 24's Codex transcripts from every later report.
   if(stat.mtimeMs<activeUsageWindowStartMs){
     if(prior){
       cache.query('DELETE FROM records WHERE path=?').run(path);
       cache.query('DELETE FROM edit_events WHERE path=?').run(path);
       cache.query('DELETE FROM web_events WHERE path=?').run(path);
       cache.query('DELETE FROM cache_boundaries WHERE path=?').run(path);
-      cache.query('UPDATE files SET offset=?,size=?,mtime=?,total_json=? WHERE path=?')
-        .run(prior.offset,stat.size,stat.mtimeMs,
-          JSON.stringify({...JSON.parse(prior.total_json),schemaVersion:6}),path);
+      cache.query('DELETE FROM files WHERE path=?').run(path);
     }
     return;
   }
