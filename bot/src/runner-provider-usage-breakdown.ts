@@ -16,7 +16,7 @@ function usageReaderPath(){
   return found;
 }
 
-async function runProviderPage(stateDir:string,roots:{provider:'claude-code'|'codex';account:string;home:string}[],cursor:string|null,limit:number,providers:('claude-code'|'codex')[],sinceMs:number){
+async function runProviderPage(stateDir:string,roots:{provider:'claude-code'|'codex';account:string;home:string;accountId?:string|null}[],cursor:string|null,limit:number,providers:('claude-code'|'codex')[],sinceMs:number){
   const reader=usageReaderPath(),cache=join(stateDir,'provider-usage-breakdown.db');
   const child=spawn(process.execPath,[reader,'--provider-page',JSON.stringify({cursor,limit,providers,sinceMs})],{
     env:{...process.env,CONCIERGE_STATE_DIR:stateDir,USAGE_BREAKDOWN_CACHE:cache,
@@ -33,7 +33,7 @@ async function runProviderPage(stateDir:string,roots:{provider:'claude-code'|'co
     ||result.nextCursor!==null&&typeof result.nextCursor!=='string')throw new Error('INVALID_PROVIDER_USAGE_BREAKDOWN_REPLY');
   return result;
 }
-async function runProviderReport(stateDir:string,roots:{provider:'claude-code'|'codex';account:string;home:string}[],snapshot:string){
+async function runProviderReport(stateDir:string,roots:{provider:'claude-code'|'codex';account:string;home:string;accountId?:string|null}[],snapshot:string){
   const reader=usageReaderPath(),cache=join(stateDir,'provider-usage-breakdown.db');
   const child=spawn(process.execPath,[reader,'--provider-report'],{
     env:{...process.env,CONCIERGE_STATE_DIR:stateDir,USAGE_BREAKDOWN_CACHE:cache,
@@ -56,7 +56,7 @@ async function runProviderReport(stateDir:string,roots:{provider:'claude-code'|'
  * The caller keeps ledger attribution and asks successive pages with the returned opaque cursor. */
 export async function serveProviderUsageBreakdownCall(method:string,params:any,
   stateDir=process.env.CONCIERGE_RUNNER_STATE||join(homedir(),'.local/state/concierge-runner/state'),
-  resolveHomes?:(provider:'claude-code'|'codex')=>{account:string;home:string}[]):Promise<unknown>{
+  resolveHomes?:(provider:'claude-code'|'codex')=>{account:string;home:string;accountId?:string|null}[]):Promise<unknown>{
   if(method!=='provider-usage-breakdown.page'&&method!=='provider-usage-breakdown.report')throw new Error(`unknown provider usage call ${method}`);
   const cursor=params.cursor===undefined?null:params.cursor;
   const limit=params.limit===undefined?MAX_PAGE_RECORDS:params.limit;
@@ -68,7 +68,7 @@ export async function serveProviderUsageBreakdownCall(method:string,params:any,
   if(!Array.isArray(providers)||!providers.length||providers.length>2||providers.some(value=>value!=='claude-code'&&value!=='codex'))
     throw new Error('INVALID_PROVIDER_USAGE_BREAKDOWN_PAGE');
   if(!resolveHomes)throw new Error('PROVIDER_USAGE_HOME_RESOLVER_REQUIRED');
-  const roots=([...new Set(providers)] as ('claude-code'|'codex')[]).flatMap(provider=>resolveHomes(provider).map(entry=>({provider,account:entry.account,home:entry.home})));
+  const roots=([...new Set(providers)] as ('claude-code'|'codex')[]).flatMap(provider=>resolveHomes(provider).map(entry=>({provider,account:entry.account,home:entry.home,accountId:entry.accountId??null})));
   if(!roots.length)throw new Error('NO_PROVIDER_USAGE_HOMES');
   if(method==='provider-usage-breakdown.report'){
     if(typeof params.snapshot!=='string'||params.snapshot.length>2*1024*1024)throw new Error('INVALID_USAGE_LEDGER_SNAPSHOT');
