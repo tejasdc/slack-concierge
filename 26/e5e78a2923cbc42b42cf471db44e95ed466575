@@ -1,0 +1,1 @@
+After Concierge verifies a migration recovery copy, its nightly audit now releases excess old copies and retries cleanup if it was interrupted.
