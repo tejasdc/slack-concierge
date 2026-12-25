@@ -1,0 +1,1 @@
+The release check now proves Concierge keeps the newest recovery copies when an audit completes and retries cleanup after an interruption.
