@@ -529,7 +529,7 @@ function report(period:'today'|'week',since:number,zone:string){
     // Fable draws on Claude's all-models weekly meter as well as its own; it is weighted into both.
     const windows=r.provider==='claude-code'&&r.model?.includes('fable')?['Weekly','Weekly · Fable only']:['Weekly'];
     const topicId=turn?.topic_id??null,routineRootId=firing?.saved_root_id??null;
-    const conversation=s?null:`outside:${r.conversation}`;
+    const conversation=s?null:`outside:${OUTSIDE_KEY}`;
     // Why this use has no thread: run outside Concierge, between a session's turns, or the turn's trigger.
     const unlinked=topicId?null:!s?'outside Concierge':!turn?'between turns':turn.trigger??'no recorded input';
     // The task this call served (work-thread-root.ts turnTaskIn), its model and what started the turn, for cost per task.

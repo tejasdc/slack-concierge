@@ -1316,7 +1316,7 @@ account folder, so from then until 2026-11-25 usage read no Codex work at all (t
 found 11 of 19 scheduled runs unmeasured, every one a Codex session). Folders resolving to the same
 place (`~/.claude-accounts/*/projects` link to `~/.claude/projects`) are read once.
 A Codex call no Concierge turn claims (a command-line run, an experiment harness) takes its
-account from its folder: an account folder names itself; the shared live login `~/.codex` held the
+account from its folder on a runner (the Mac peer has no folder registry and uses the turn timeline alone): an account folder names itself; the shared live login `~/.codex` held the
 account the nearest earlier Concierge Codex turn recorded (each Codex turn records its account), or
 else the account it is signed into now. Until 2026-12-25 the runner's report dropped the folder's
 account, so 4,472 weak-model experiment calls on Dec 24 read as unknown. Those conversations fold
