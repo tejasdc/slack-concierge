@@ -762,14 +762,16 @@ export function runnerAccountHomes(key: AccountProvider): { account: string; hom
  * found 11 of 19 scheduled runs unmeasured (2026-11-25). A conversation mirrored in two folders is
  * counted once by the reader; the turn's recorded account, not this label, decides its account.
  */
-export function runnerTranscriptHomes(key: AccountProvider): { account: string; home: string }[] {
-  const homes = runnerAccountHomes(key);
+export function runnerTranscriptHomes(key: AccountProvider): { account: string; home: string; accountId: string | null }[] {
+  // The account identity lets usage name the account a Codex transcript records as its creator.
+  const homes = resolveAccountsFor(key).map(record => ({ account: record.label, home: record.canonicalHome, accountId: record.accountId ?? null }));
   if (key !== 'claude-code' && key !== 'codex') return homes;
   const live = liveRootFor(key);
   if (homes.some(candidate => candidate.home === live)) return homes;
   if (!existsSync(join(live, key === 'claude-code' ? 'projects' : 'sessions'))) return homes;
-  const account = runnerLiveRootMirror(key)?.account ?? liveRootOrphans(key)[0]?.label ?? (key === 'codex' ? 'unknown Codex account' : 'unknown');
-  return [...homes, { account, home: live }];
+  const orphan = liveRootOrphans(key)[0];
+  const account = runnerLiveRootMirror(key)?.account ?? orphan?.label ?? (key === 'codex' ? 'unknown Codex account' : 'unknown');
+  return [...homes, { account, home: live, accountId: orphan?.accountId ?? null }];
 }
 
 /** The one additional kind of candidate the transcript-discovery paths may need: a

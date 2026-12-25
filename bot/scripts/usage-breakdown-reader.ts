@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import {Database} from 'bun:sqlite';
-import {createReadStream,existsSync,mkdirSync,readFileSync,readdirSync,realpathSync,statSync} from 'node:fs';
+import {closeSync,createReadStream,existsSync,mkdirSync,openSync,readFileSync,readSync,readdirSync,realpathSync,statSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {basename,dirname,join,resolve} from 'node:path';
 import {createHash} from 'node:crypto';
@@ -71,40 +71,54 @@ function* walk(root:string):Generator<string>{
     }
   }
 }
-type ProviderRoot={provider:'claude-code'|'codex';account:string;home:string};
+type ProviderRoot={provider:'claude-code'|'codex';account:string;home:string;accountId?:string|null};
 function configuredRoots():ProviderRoot[]{
   const raw=process.env.USAGE_BREAKDOWN_PROVIDER_ROOTS;
   if(!raw)return [];
   let parsed:any;try{parsed=JSON.parse(raw);}catch{throw new Error('INVALID_USAGE_BREAKDOWN_ROOTS');}
   if(!Array.isArray(parsed)||parsed.length>64||parsed.some(row=>!row||!['claude-code','codex'].includes(row.provider)
-    ||typeof row.account!=='string'||!row.account||row.account.length>320||typeof row.home!=='string'||!row.home.startsWith('/')))
+    ||typeof row.account!=='string'||!row.account||row.account.length>320||typeof row.home!=='string'||!row.home.startsWith('/')
+    ||row.accountId!==undefined&&row.accountId!==null&&(typeof row.accountId!=='string'||row.accountId.length>128)))
     throw new Error('INVALID_USAGE_BREAKDOWN_ROOTS');
   return parsed;
 }
-/**
- * Which account the machine's shared Codex login held over time, from the account each Concierge
- * Codex turn recorded (every turn since 2026-12-23). Codex runs every turn on that one login.
- */
 const OUTSIDE_KEY='outside-concierge';
-type LoginEvent={at:number;name:string};
 let codexRoots:(ProviderRoot&{prefix:string})[]|undefined;
-function codexLoginTimeline(events:{created_at:string;account:string;provider:string|null}[]):LoginEvent[]{
-  return events.filter(event=>event.provider==='codex'&&typeof event.account==='string'&&event.account)
-    .map(event=>({at:Date.parse(event.created_at+'Z'),name:event.account})).sort((a,b)=>a.at-b.at);
+const creatorByPath=new Map<string,string|null>();
+/** The ChatGPT account that created a Codex transcript, from its first line (session_meta.creator_account_id). */
+function codexCreatorAccountId(path:string):string|null{
+  if(creatorByPath.has(path))return creatorByPath.get(path)!;
+  let id:string|null=null;
+  try{
+    const fd=openSync(path,'r');
+    try{
+      const chunks:Buffer[]=[];let total=0;
+      for(;;){const buffer=Buffer.alloc(64*1024);const read=readSync(fd,buffer,0,buffer.length,total);if(read<=0)break;
+        const newline=buffer.subarray(0,read).indexOf(10);chunks.push(buffer.subarray(0,newline<0?read:newline));total+=read;
+        if(newline>=0||total>=4*1024*1024)break;}
+      const first=JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const value=first?.type==='session_meta'?first.payload?.creator_account_id:null;
+      id=typeof value==='string'&&value?value:null;
+    }finally{closeSync(fd);}
+  }catch{id=null;}
+  creatorByPath.set(path,id);return id;
 }
 /**
  * The account of a Codex call that no Concierge turn claims (a command-line run, an experiment
- * harness): a saved account folder names its own account; the shared live login (~/.codex) held
- * whichever account the nearest earlier Concierge Codex turn recorded, else the account it is
- * signed into now. Until 2026-12-25 the runner's report never stored the folder's account, so
- * all such calls (4,472 on Dec 24, from the weak-model experiments) read as unknown.
+ * harness). The transcript names the account that created it; a runner's account folders map that
+ * identity to its label. Without one, a saved account folder names its own account and the shared
+ * live login (~/.codex) the account it is signed into now. Until 2026-12-25 the runner's report never
+ * read either, so 4,472 weak-model experiment calls on Dec 24 read as unknown; inferring the account
+ * from Concierge turns then put 7,273 of them on a spent account, while every one of Dec 24's 1,634
+ * transcripts names the Gmail account that ran them.
  */
-function codexTranscriptAccount(path:string,atMs:number,login:readonly LoginEvent[]):string{
+function codexTranscriptAccount(path:string):string{
   codexRoots??=configuredRoots().map(item=>({...item,prefix:join(item.home,'sessions')}));
+  const creator=codexCreatorAccountId(path);
+  const named=creator?codexRoots.find(item=>item.provider==='codex'&&item.accountId===creator)?.account:undefined;
+  if(named)return named;
   const root=codexRoots.find(item=>item.provider==='codex'&&(path===item.prefix||path.startsWith(`${item.prefix}/`)));
-  if(root&&root.home!==join(home,'.codex'))return root.account;
-  let held:string|null=null;for(const event of login){if(event.at<=atMs)held=event.name;else break;}
-  return held??root?.account??'unknown Codex account';
+  return root?.account??'unknown Codex account';
 }
 /** The Mac peer still owns local provider turns, without a runner or account-home registry. */
 function macPeerRoots():ProviderRoot[]{
@@ -349,7 +363,6 @@ function report(period:'today'|'week',since:number,zone:string){
   const sessions=new Map((ledger.query("SELECT id,agent_session_uuid,native_metadata_json,provider_id FROM sessions WHERE agent_session_uuid IS NOT NULL").all() as Session[])
     .map(s=>[`${s.provider_id}:${s.agent_session_uuid}`,s]));
   const events=ledger.query("SELECT event.session_id,event.turn_id,event.created_at,json_extract(event.payload_json,'$.account') AS account,json_extract(event.payload_json,'$.provider') AS provider FROM session_owner_events event WHERE event.kind='account' ORDER BY event.session_id,event.created_at").all() as {session_id:number;turn_id:number|null;created_at:string;account:string;provider:string|null}[];
-  const codexLogin=codexLoginTimeline(events);
   const accounts=new Map<number,{at:number;name:string}[]>();
   const accountsByTurn=new Map<number,string>();
   for(const e of events){const a=accounts.get(e.session_id)??[];a.push({at:Date.parse(e.created_at+'Z'),name:e.account});accounts.set(e.session_id,a);
@@ -449,7 +462,7 @@ function report(period:'today'|'week',since:number,zone:string){
     let account='unknown';for(const e of accountEvents){if(e.at<=r.at_ms)account=e.name;else break;}
     if(turn&&accountsByTurn.has(turn.id))account=accountsByTurn.get(turn.id)!;
     // Codex homes have separate transcript trees; Claude's shared history gives no account for an unrelated process.
-    if(r.provider==='codex'&&account==='unknown')account=r.source_account??codexTranscriptAccount(r.path,r.at_ms,codexLogin);
+    if(r.provider==='codex'&&account==='unknown')account=r.source_account??codexTranscriptAccount(r.path);
     const project=meta.project?basename(meta.project):meta.cwd?basename(meta.cwd):null;
     const kind=!s?'outside Concierge':isHelper?'helper sub-agents':project==='slack-inbox'?'Inbox router':project??'ordinary sessions';
     const weights=price(r.provider,r.model);
@@ -607,7 +620,7 @@ function report(period:'today'|'week',since:number,zone:string){
     let account='unknown';
     for(const event of session?accounts.get(session.id)??[]:[]){if(event.at<=edit.at_ms)account=event.name;else break;}
     if(turn&&accountsByTurn.has(turn.id))account=accountsByTurn.get(turn.id)!;
-    if(edit.provider==='codex'&&account==='unknown')account=codexTranscriptAccount(edit.path,edit.at_ms,codexLogin);
+    if(edit.provider==='codex'&&account==='unknown')account=codexTranscriptAccount(edit.path);
     const accountKey=`${edit.provider}:${account}`,sessionKey=session?String(session.id):`outside:${OUTSIDE_KEY}`;
     let mix=accountEdits.get(accountKey);if(!mix){mix=newEditMix();accountEdits.set(accountKey,mix);}addEdit(mix,edit.model,helper);
     const key=`${accountKey}\0${sessionKey}`;
