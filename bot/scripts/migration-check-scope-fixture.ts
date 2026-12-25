@@ -1,8 +1,9 @@
 import {strict as assert} from 'node:assert';
 import {Database} from 'bun:sqlite';
 import {changedTables,migrationSchemaSnapshot} from '../src/migration-check-scope';
+import {ledgerWriteResults} from '../src/ledger-write-results';
 
-const database=new Database(':memory:');
+const database=ledgerWriteResults(new Database(':memory:'));
 database.exec('CREATE TABLE parent(id INTEGER PRIMARY KEY); CREATE TABLE child(id INTEGER PRIMARY KEY,parent_id INTEGER REFERENCES parent(id));');
 const before=migrationSchemaSnapshot(database);
 database.exec('ALTER TABLE child ADD COLUMN note TEXT');
