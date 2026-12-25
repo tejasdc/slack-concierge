@@ -46,7 +46,7 @@ function allowAbsentAdapterFields(db: Database, table: string, names: string[]) 
   for (const trigger of incoming) db.exec(trigger.sql);
 }
 
-export function initializeSessionOwnerSchema(db: Database, schemaVersionAtOpen: number) {
+export function initializeSessionOwnerSchema(db: Database, schemaVersionAtOpen: number, offlineMigration = false) {
   const foreignKeys = (db.query('PRAGMA foreign_keys').get() as {foreign_keys:number}).foreign_keys;
   db.exec('PRAGMA foreign_keys=OFF');
   try {
@@ -917,10 +917,11 @@ export function initializeSessionOwnerSchema(db: Database, schemaVersionAtOpen: 
       initializePresentationChanges(db);
       initializeRunnerSchema(db);
       initializeArchiveImportObservation(db);
-      // This whole-ledger scan grows with history. Foreign keys guard ordinary writes; run
-      // the full check when this startup changed the schema, including earlier state batches.
+      // The offline migrator checks affected foreign keys before commit and checks integrity
+      // afterward. Scanning the entire ledger here duplicated its foreign-key check while the
+      // service was stopped. A serving owner that changes schema still performs the full check.
       const schemaVersionNow = (db.query('PRAGMA schema_version').get() as { schema_version: number }).schema_version;
-      if (schemaVersionNow !== schemaVersionAtOpen) {
+      if (!offlineMigration && schemaVersionNow !== schemaVersionAtOpen) {
         const violation = db.query('PRAGMA foreign_key_check').get();
         if (violation) throw new Error(`Session owner migration violates a foreign key: ${JSON.stringify(violation)}`);
       }

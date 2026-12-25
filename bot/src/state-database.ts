@@ -82,6 +82,7 @@ if (access.forbidControllerLedgerOpen) {
   throw new Error('Serving release commands cannot open the live ledger; use the owner socket.');
 }
 export const initializeLedgerSchema = access.schema;
+export const offlineLedgerMigration = access.offlineMigration;
 export const ownerServedReleaseCommand = access.ownerServedReleaseCommand;
 export const ownerServedDeploymentCommand = access.ownerServedDeploymentCommand;
 // The lock wait is set by the opener before its first statement (journal_mode and even the

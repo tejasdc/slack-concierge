@@ -1538,6 +1538,12 @@ checkpoint likewise blocked writers. A post-commit check failure exits
 `migrated_check_failed` with the backup path, which stops the update. On migration
 failure it rolls the schema transaction back in place, checks the same database
 inode again, and retains the untouched backup for operator recovery.
+The offline migrator compares the actual schema before and after import. It checks foreign
+keys before commit, so a failed check rolls the import back and remains a failure on retry.
+Additive changes check their affected tables; a rebuilt or removed table, or a change that
+cannot be assigned to one table, keeps the whole-ledger foreign-key check because unchanged
+tables may reference it. Integrity checks still run after commit on affected tables, with a
+whole-ledger fallback. A serving owner that changes schema retains its full check.
 
 Machine backups remain owned by `/root/workspace/remote-box` and include
 `/root`, `/etc`, and `/var/lib`. To restore Concierge state:
