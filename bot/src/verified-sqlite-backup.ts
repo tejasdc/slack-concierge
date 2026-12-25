@@ -147,8 +147,10 @@ export function pruneVerifiedBackups(folders: string | readonly string[], keep: 
   const protectedImages = new Set([...protectedPaths].map(imageIdentity));
   for (const path of excessVerifiedBackups(verified.filter(path => !protectedImages.has(imageIdentity(path))), keep, maxBytes)) {
     // Remove its qualification before its bytes. An interrupted prune cannot count a missing file.
-    rmSync(`${path}.verified.json`);
-    rmSync(path);
+    // A publisher may finish its own retention after the detached audit has selected
+    // the same excess image. Both can finish when the other removed it first.
+    rmSync(`${path}.verified.json`, {force: true});
+    rmSync(path, {force: true});
     removed++;
   }
   const newestVerified = verified.length ? backupStamp(verified[0]!) : null;

@@ -292,24 +292,33 @@ try {
   // Once retention sees the certificate, it can remove either eligible recovery copy.
   assert(pruneVerifiedBackups(dirname(first.backup_path), 1, Number.MAX_SAFE_INTEGER, pending) > 0);
   assert(!existsSync(first.backup_path));
+  const missingPruner = join(state, "missing-pruner");
+  mkdirSync(missingPruner);
+  const isolatedAudit = join(missingPruner, "audit.js");
+  writeFileSync(isolatedAudit, auditBundle);
+  const earlyStamp = Date.now();
+  const earlyCopies = [1, 2, 3].map(offset =>
+    join(state, "backups", `state.pre-deployment-repair.${earlyStamp + offset}.db`));
+  for (const path of earlyCopies) publishSqliteBackup(source, path);
+  const failedEarlyRetention = run(isolatedAudit, work);
+  assert.notEqual(failedEarlyRetention.exitCode, 0);
+  assert.match(failedEarlyRetention.stderr.toString(), /Certified recovery retention failed/);
+  assert(earlyCopies.every(existsSync));
   const retry = run(audit, work);
   assert.notEqual(retry.exitCode, 0);
   assert.match(retry.stderr.toString(), /migration_audit_recovery_unverified/);
   assert(!retry.stdout.toString().includes("migration_audit_passed"));
+  assert(!existsSync(earlyCopies[0]!) && earlyCopies.slice(1).every(existsSync));
   assert.deepEqual([...pendingMigrationBackups(state, source)], [unavailable]);
   writer.exec("DELETE FROM deployment_migration_audits WHERE release='failed-publisher'");
   writer.close();
 
   // The crash left a durable certificate but skipped retention. An idle retry must
   // recover that work, and a failed retention command must remain visible.
-  const automaticStamp = Date.now();
+  const automaticStamp = Math.max(Date.now(), earlyStamp + 100);
   const automatic = [1, 2, 3].map(offset =>
     join(state, "backups", `state.pre-deployment-repair.${automaticStamp + offset}.db`));
   for (const path of automatic) publishSqliteBackup(source, path);
-  const missingPruner = join(state, "missing-pruner");
-  mkdirSync(missingPruner);
-  const isolatedAudit = join(missingPruner, "audit.js");
-  writeFileSync(isolatedAudit, auditBundle);
   const retentionFailure = run(isolatedAudit, work);
   assert.notEqual(retentionFailure.exitCode, 0);
   assert.match(retentionFailure.stderr.toString(), /Certified recovery retention failed/);

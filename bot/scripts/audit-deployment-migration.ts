@@ -27,7 +27,10 @@ function pruneCertifiedCopies() {
   const migrator = Bun.main.endsWith(".ts")
     ? resolve(import.meta.dir, "migrate-deployment-repair.ts")
     : join(dirname(Bun.main), "migrate-deployment-repair.js");
-  const result = Bun.spawnSync([process.execPath, migrator, "--prune-only"]);
+  // Deployment holds this lock while it selects or commits a migration recovery.
+  // The full audit runs outside it; only the short retention step needs serialization.
+  const result = Bun.spawnSync(["/usr/bin/flock", join(state, ".migration-snapshot.lock"),
+    process.execPath, migrator, "--prune-only"]);
   if (result.exitCode !== 0)
     throw new Error(`Certified recovery retention failed: ${result.stderr.toString().trim()}`);
   console.log(JSON.stringify({event: "migration_audit_retention", ...JSON.parse(result.stdout.toString())}));
@@ -64,6 +67,7 @@ if (unavailableRecovery.length)
   console.error(JSON.stringify({event: "migration_audit_recovery_unverified", ...attemptReceipt}));
 if (!eligible.length) {
   writeAuditReceipt(attemptPath, {...attemptReceipt, status: "recovery_unverified"});
+  pruneCertifiedCopies();
   process.exit(1);
 }
 writeAuditReceipt(attemptPath, {...attemptReceipt, status: "started"});
@@ -102,7 +106,10 @@ try {
 } finally {
   rmSync(staging, {force: true, recursive: true});
 }
-if (process.exitCode) process.exit(process.exitCode);
+if (process.exitCode) {
+  pruneCertifiedCopies();
+  process.exit(process.exitCode);
+}
 
 // One durable certificate settles the entire verified set. No obligation can
 // become prunable between individual receipt writes. A later error or process

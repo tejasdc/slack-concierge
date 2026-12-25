@@ -1242,10 +1242,12 @@ plan_candidate_migration() {
   local candidate_migration="$REPO/bot/scripts/migrate-deployment-repair.ts" migration_status=0
   # The exact candidate decides whether it requires a copy, including on supersession.
   if grep -q -- '--backup-if-needed' "$candidate_migration" 2>/dev/null; then
-    run_retaining_output migration-backup env -C "$REPO/bot" CONCIERGE_STATE_DIR="$STATE_DIR" "$BUN_BIN" run "$candidate_migration" --backup-if-needed \
+    run_retaining_output migration-backup /usr/bin/flock -n -E 75 "$STATE_DIR/.migration-snapshot.lock" \
+      env -C "$REPO/bot" CONCIERGE_STATE_DIR="$STATE_DIR" "$BUN_BIN" run "$candidate_migration" --backup-if-needed \
       || migration_status=$?
   else
-    run_retaining_output migration-backup env CONCIERGE_STATE_DIR="$STATE_DIR" "$BUN_BIN" run "$MIGRATION_SCRIPT" --backup-only \
+    run_retaining_output migration-backup /usr/bin/flock -n -E 75 "$STATE_DIR/.migration-snapshot.lock" \
+      env CONCIERGE_STATE_DIR="$STATE_DIR" "$BUN_BIN" run "$MIGRATION_SCRIPT" --backup-only \
       || migration_status=$?
   fi
   if [ "$migration_status" -ne 0 ]; then
@@ -1257,7 +1259,7 @@ plan_candidate_migration() {
       *"Not enough disk for the pre-migration ledger copy:"*|*"An earlier ledger copy is still running ("*)
         migration_status=75 ;;
     esac
-    if [ "$migration_status" = 75 ]; then echo "Deployment deferred while migration recovery space or the preceding publisher is unavailable." >&2; fi
+    if [ "$migration_status" = 75 ]; then echo "Deployment deferred while migration recovery space, the audit snapshot lock, or the preceding publisher is unavailable." >&2; fi
     return "$migration_status"
   fi
   echo "$CAPTURED_OUTPUT"
