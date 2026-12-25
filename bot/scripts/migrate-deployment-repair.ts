@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { spawnSync } from 'node:child_process';
 import { canonicalSql } from '../src/canonical-sql';
+import {changedTables,migrationSchemaSnapshot} from '../src/migration-check-scope';
 import { AUTOMATIC_COPY_NAME, checkSqliteBackup as checks, isVerifiedBackup, lastCompressionRatio, PINNED_MARKER, publishCompressedLedgerCopy,
   publishSqliteBackup, pruneVerifiedBackups, restoreCompressedCopy, verifyMigrationBackup, zstdCommand } from '../src/verified-sqlite-backup';
 
@@ -440,8 +441,8 @@ if (backupIfNeeded) {
     : { status: 'no_schema_change', backup_path: null, changes }));
   process.exit(0);
 }
-// What this migration will add, read with the coordinator stopped. It also bounds the check after
-// the migration to the tables the migration could have written.
+// What this migration will add, read with the coordinator stopped. The actual before/after
+// schema comparison below, rather than this preflight plan, bounds the custody checks.
 const finishSchemaComparison = beginOfflinePhase('schema_comparison');
 const changes = backupOnly ? [] : await schemaChanges();
 finishSchemaComparison();
@@ -475,47 +476,47 @@ if (backupOnly) {
 
 const finishSchemaImport = beginOfflinePhase('schema_import');
 const { db: migrationDatabase } = await import("../src/state-database");
+let migrationTables:string[]|null=[];
+const migrationConnection=migrationDatabase as unknown as Database;
+function checkForeignKeys(database:Database,tables:string[]|null) {
+  if(tables===null) {
+    const violation=database.query('PRAGMA foreign_key_check').get();
+    if(violation)throw new Error(`SQLite foreign_key_check failed: ${JSON.stringify(violation)}`);
+    return;
+  }
+  for(const table of tables) {
+    const quoted=`"${table.replaceAll('"','""')}"`;
+    const violation=database.query(`PRAGMA foreign_key_check(${quoted})`).get();
+    if(violation)throw new Error(`SQLite foreign_key_check(${table}) failed: ${JSON.stringify(violation)}`);
+  }
+}
 try {
   // Reserve the writer before either schema owner loads. Importing state first and
   // beginning here left a lock hand-off where the live service could win the writer,
   // making this deployment-owned migration fail after its idle gate was claimed.
   migrationDatabase.exec("BEGIN IMMEDIATE");
+  const schemaBefore=migrationSchemaSnapshot(migrationConnection);
   await import("../src/state");
   await import("../src/deployment-state");
   if (process.argv.includes("--force-failure")) throw new Error("forced deployment repair migration failure");
+  migrationTables=changedTables(schemaBefore,migrationSchemaSnapshot(migrationConnection));
+  checkForeignKeys(migrationConnection,migrationTables);
   migrationDatabase.exec("COMMIT");
   finishSchemaImport();
 } catch (error) {
   try { migrationDatabase.exec("ROLLBACK"); } catch {}
   const restored = new Database(statePath, { readonly: true });
-  checks(restored);
-  restored.close();
+  let ledgerCheckError:string|null=null;
+  try { checks(restored); }
+  catch (checkError) { ledgerCheckError=checkError instanceof Error?checkError.message:String(checkError); }
+  finally { restored.close(); }
   console.error(JSON.stringify({
     status: "rolled_back",
     backup_path: backupPath,
     error: error instanceof Error ? error.message : String(error),
+    ...(ledgerCheckError?{ledger_check_error:ledgerCheckError}:{}),
   }));
   process.exit(1);
-}
-
-/**
- * The tables this migration could have written: each added table or column, and the table under
- * each added index or trigger. Null when a change names something else, so the whole ledger is
- * checked. Views hold no rows.
- */
-function touchedTables(database: Database, changed: string[]): string[] | null {
-  const tables = new Set<string>();
-  for (const change of changed) {
-    const added = /^(?:table (.+)|column ([^.]+)\..+)$/.exec(change);
-    if (added) { tables.add(added[1] ?? added[2]!); continue; }
-    const object = /^(index|trigger|view):(.+)$/.exec(change);
-    if (!object) return null;
-    if (object[1] === 'view') continue;
-    const row = database.query("SELECT tbl_name FROM sqlite_master WHERE type=? AND name=?").get(object[1]!, object[2]!) as { tbl_name: string } | null;
-    if (!row) return null;
-    tables.add(row.tbl_name);
-  }
-  return [...tables].sort();
 }
 
 function checkTables(database: Database, tables: string[]) {
@@ -524,23 +525,22 @@ function checkTables(database: Database, tables: string[]) {
     const integrity = database.query(`PRAGMA integrity_check(${quoted})`).all() as Array<{ integrity_check: string }>;
     if (integrity.length !== 1 || integrity[0]?.integrity_check !== 'ok')
       throw new Error(`SQLite integrity_check(${table}) failed: ${JSON.stringify(integrity)}`);
-    const foreignKeys = database.query(`PRAGMA foreign_key_check(${quoted})`).all();
-    if (foreignKeys.length) throw new Error(`SQLite foreign_key_check(${table}) failed: ${JSON.stringify(foreignKeys)}`);
   }
 }
 
-// The checks run after COMMIT, on a read transaction. Run inside the writer reservation they held
-// the live service's writer for 32 s at 18:28 on 2026-10-09 (1.9 GB ledger): every owner write,
-// heartbeats included, waited out its busy timeout and failed. The schema change is additive, so
-// only the tables it added to are checked again. The same import also runs the row updates every
+// Foreign keys are checked before COMMIT so a violation rolls back and fails every retry.
+// Integrity checks run after COMMIT, on a read transaction. When those full scans ran inside
+// the writer reservation while the service was live, they held every owner write for 32 s
+// (2026-10-09). The resulting schema identifies
+// the tables to recheck, including rebuilds invisible to the preflight column comparison.
+// The same import also runs the row updates every
 // Concierge start runs unchecked, and the backup's checks cover the copy, not this file; a
 // release with no schema change was never whole-checked here either. Checking all 8.4 GB here
 // took about two minutes with Concierge stopped on 2026-11-04, longer than an agent's command
 // waits for it to come back. A failure here stops the deployment with that backup named.
 try {
   const finishIntegrityChecks = beginOfflinePhase('integrity_checks');
-  const tables = touchedTables(migrationDatabase as unknown as Database, changes);
-  if (tables) checkTables(migrationDatabase as unknown as Database, tables);
+  if (migrationTables) checkTables(migrationConnection, migrationTables);
   else checks(migrationDatabase);
   finishIntegrityChecks();
 } catch (error) {

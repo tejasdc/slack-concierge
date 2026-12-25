@@ -35,6 +35,9 @@ wording and Tejas's quoted reasons as dated evidence, not current operating auth
   rollback's separate controller and the disposable installed-command acceptance.
   Native release acceptance explicitly selects the host's GNU timeout dependency;
   see [durability acceptance](docs/architecture/PROTECTED-DURABILITY-OBSERVATION.md#isolated-acceptance-and-live-gate).
+- Offline schema imports check changed-table foreign keys before commit and integrity afterward;
+  serving startup retains its full schema-change check. See the
+  [migration gate](docs/runbooks/DEPLOYMENT.md#state-migration-and-backups).
 - Merge a checked pull request with `scripts/merge-pr.sh <number>`, which serialises
   merges so concurrent fixes stop invalidating each other's required check; see
   [merge lane](docs/runbooks/DEPLOYMENT.md#merge-lane).

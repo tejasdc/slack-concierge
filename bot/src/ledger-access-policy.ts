@@ -90,5 +90,5 @@ export function ledgerAccess(directory: string, main: string, readWorker: boolea
     }
   }
   return { live, schema, readonly, ownerServedReleaseCommand, ownerServedDeploymentCommand,
-    forbidControllerLedgerOpen };
+    forbidControllerLedgerOpen, offlineMigration: schema && name === 'migrate-deployment-repair' };
 }
