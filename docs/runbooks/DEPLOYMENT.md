@@ -1411,6 +1411,14 @@ then reopens the ledger read-only and verifies both the schema and the obligatio
 runner starts the coordinator and checks health and adoption. Execution hosts stay running.
 The phase log reports schema comparison, recovery pin or verification, schema import,
 commit and readback. A failure during commit is uncertain unless rollback can be proven.
+The installed coordinator has no ledger schema initialization path. It reads admission
+for its sealed application bundle before opening the writable ledger. A changed schema
+gets that admission in the same commit as the audit obligation. An unchanged schema
+gets the admission after the stopped migrator compares it. If serialized publication
+points at a candidate before migration and systemd tries to restart it, the candidate
+refuses startup before any schema change. Recovery of an abandoned candidate can
+restore the last-known-good release through the existing startup recovery entrance.
+Both custody tables require their intended column set and stay trigger-free.
 Control recovery uses the same ordering. The combined manual command also requires the
 coordinator fully stopped; it cannot run schema work against a serving owner.
 
@@ -1445,6 +1453,9 @@ one retention budget for unprotected copies and charge hard links once per image
 An unpublished copy planned by an older controller pins directly into the protected
 directory. Pending copies can exceed the automatic cap, so insufficient
 space refuses another copy. Audit code has no operation to restore the live ledger.
+On the first protected rollout, a verified compressed copy in the older directory
+can supply the size estimate. The migrator counts reclaimable physical bytes under
+the same combined retention budget and keeps the existing free-space margin.
 
 The existing nightly schedule belongs to remote-box. Its integration invokes
 `/usr/local/lib/slack-concierge-deployment/control migration-audit <private-workspace>`

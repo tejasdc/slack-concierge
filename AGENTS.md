@@ -36,8 +36,9 @@ wording and Tejas's quoted reasons as dated evidence, not current operating auth
   Native release acceptance explicitly selects the host's GNU timeout dependency;
   see [durability acceptance](docs/architecture/PROTECTED-DURABILITY-OBSERVATION.md#isolated-acceptance-and-live-gate).
 - Offline schema imports verify the intended catalog and changed foreign-key relationships
-  before commit. Committed migrations leave a nightly detached-snapshot audit obligation and
-  retain their recovery copies until certification. See the
+  before commit. The sealed Linux owner requires the migrator's durable admission before
+  opening the writable ledger. Committed migrations leave a nightly detached-snapshot audit
+  obligation and retain their recovery copies until certification. See the
   [migration gate and audit schedule](docs/runbooks/DEPLOYMENT.md#nightly-post-migration-audit).
 - Legacy input-claim repair commits its completion through the
   [migration gate](docs/runbooks/DEPLOYMENT.md#state-migration-and-backups).

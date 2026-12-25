@@ -130,6 +130,19 @@ try {
   const writer = ledgerWriteResults(new Database(source));
   // Match the owner connection: a separate worker handles durability and checkpoints.
   writer.exec("PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=0");
+  const auditSql = (writer.query("SELECT sql FROM sqlite_schema WHERE name='deployment_migration_audits'").get() as {sql: string}).sql;
+  writer.exec(`DROP TABLE deployment_migration_audits; ${auditSql.replace(/\)$/, ", replacement INTEGER DEFAULT 1 UNIQUE ON CONFLICT REPLACE)")}`);
+  const retained = recordMigrationAudit(writer, backup, null);
+  assert.throws(() => writer.transaction(() => {
+    recordMigrationAudit(writer, backup, null);
+    assert.equal(writer.query("SELECT id FROM deployment_migration_audits WHERE id=?").get(retained.id), null);
+    throw new Error("rolled back replacement fixture");
+  })(), /rolled back replacement fixture/);
+  assert.match(run(migrations, "--backup-if-needed").stderr.toString(), /unexpected custody column deployment_migration_audits.replacement/);
+  assert.match(run(migrations, "--schema-only", "--backup-path", backup).stderr.toString(),
+    /unexpected custody column deployment_migration_audits.replacement/);
+  assert.deepEqual(migrationAudits(writer), [retained]);
+  writer.exec(`DROP TABLE deployment_migration_audits; ${auditSql}`);
   const triggers = [
     ["alter_obligation", "BEFORE INSERT ON deployment_migration_audits BEGIN SELECT RAISE(IGNORE); END"],
     ["sqliteX_obligation", "AFTER INSERT ON deployment_migration_audits BEGIN UPDATE deployment_migration_audits SET backup_path='/wrong' WHERE id=NEW.id; END"],

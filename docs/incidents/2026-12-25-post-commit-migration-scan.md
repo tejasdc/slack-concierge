@@ -35,6 +35,9 @@ receipt write cannot put an already certified migration back into recovery.
 The migration verifies every field of the audit obligation before committing
 and after reopening. Backup plan refusals preserve the serving coordinator, and
 the nightly copy can acquire its lock while a release waits for active providers.
+The installed Linux owner opens the writable ledger only after the offline
+migrator has admitted its sealed application bundle. If systemd restarts before
+that commit, it cannot apply the schema during the publication window.
 
 ## Acceptance scenario
 
@@ -63,3 +66,6 @@ visible and leaves both certified migrations settled even after pruning one copy
 The fixtures also cover an audit trigger that ignores or rewrites an insert,
 a release rejected before activation, an unpublished copy from the old backup
 location, a case-only column rename, and retention across aliases of one inode.
+`bun run bot/scripts/release-schema-admission-fixture.ts` exercises the retained
+launcher, supersession, early restart, recovery after the runner dies, and
+normal admission for both changed and unchanged schemas on a disposable ledger.

@@ -180,6 +180,7 @@ export const PINNED_MARKER = 'pinned';
 
 /** Compressed size over ledger size for the newest verified compressed copy, or null. */
 export function lastCompressionRatio(folder: string): number | null {
+  if (!existsSync(folder)) return null;
   const stamp = (name: string) => Number(name.split('.')[2]);
   for (const name of readdirSync(folder).filter(name => AUTOMATIC_COPY_NAME.test(name) && name.endsWith('.zst'))
     .sort((a, b) => stamp(b) - stamp(a))) {

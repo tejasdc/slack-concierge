@@ -4,8 +4,9 @@ set -euo pipefail
 
 RUNTIME_ROOT=${CONCIERGE_DEPLOYMENT_RELEASE_ROOT:-/var/lib/slack-concierge-deployment}
 INSTALL_ROOT=${CONCIERGE_DEPLOYMENT_RUNTIME_DIR:-/usr/local/lib/slack-concierge-deployment}
-RELEASE_MANIFEST="$RUNTIME_ROOT/current/manifest.json"
-RELEASE_APPLICATION="$RUNTIME_ROOT/current/bot/src/index.js"
+RELEASE=$(readlink -f "$RUNTIME_ROOT/current")
+RELEASE_MANIFEST="$RELEASE/manifest.json"
+RELEASE_APPLICATION="$RELEASE/bot/src/index.js"
 
 if [ -f "$RELEASE_MANIFEST" ] && [ -f "$RELEASE_APPLICATION" ]; then
   export CONCIERGE_RELEASE_MANIFEST="$RELEASE_MANIFEST"

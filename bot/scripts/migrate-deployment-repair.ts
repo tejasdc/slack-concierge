@@ -7,6 +7,7 @@ import { basename, dirname, join } from "node:path";
 import { spawnSync } from 'node:child_process';
 import { canonicalSql } from '../src/canonical-sql';
 import { compareMigrationTable, migrationTableShape } from "../src/migration-table-schema";
+import { migrationRelease, recordStartupAdmission, startupAdmissionSchema, verifyStartupAdmission } from "../src/migration-startup-admission";
 import {migrationForeignKeys, checkMigrationForeignKeys} from '../src/migration-check-scope';
 import { auditRecoveryFolder, canonicalRecoveryPath, migrationAuditSchema, pendingMigrationBackups, recordMigrationAudit, syncAuditPath,
   verifyMigrationAudit, type MigrationAudit } from "../src/migration-audit";
@@ -29,7 +30,8 @@ function schemaShape(database: Database): SchemaShape {
   for (const row of rows) {
     if (row.type === "table") tables[row.name] = migrationTableShape(row.sql);
     else objects[`${row.type}:${row.name}`] = canonicalSql(row.sql);
-    if (row.type === "trigger" && row.tbl_name.toLowerCase() === "deployment_migration_audits") auditTriggers.push(row.name);
+    if (row.type === "trigger" && ["deployment_migration_audits", "deployment_schema_admissions"].includes(row.tbl_name.toLowerCase()))
+      auditTriggers.push(row.name);
   }
   const dataMigrations = tables.ledger_data_migrations
     ? (database.query("SELECT name FROM ledger_data_migrations ORDER BY name").all() as {name: string}[]).map(row => row.name)
@@ -45,6 +47,7 @@ if (process.argv.includes("--empty-schema")) {
   await import("../src/state");
   await import("../src/deployment-state");
   scratch.exec(migrationAuditSchema);
+  scratch.exec(startupAdmissionSchema);
   console.log(JSON.stringify(schemaShape(scratch as unknown as Database)));
   process.exit(0);
 }
@@ -54,6 +57,7 @@ if (!configuredState) throw new Error("CONCIERGE_STATE_DIR is required.");
 const stateDirectory = realpathSync(configuredState);
 const statePath = join(stateDirectory, "state.db");
 if (!existsSync(statePath)) throw new Error(`Concierge state database does not exist: ${statePath}`);
+const sealedRelease = migrationRelease(realpathSync(Bun.main), "migrator");
 const backupOnly = process.argv.includes('--backup-only');
 const backupIfNeeded = process.argv.includes('--backup-if-needed');
 const schemaOnly = process.argv.includes('--schema-only');
@@ -65,7 +69,7 @@ const namedBackup = (backupArgument >= 0 ? process.argv[backupArgument + 1] : un
 // --backup-only copy, used by control recovery and older controllers, is a plain SQLite file.
 let backupPath = canonicalRecoveryPath(namedBackup || join(backupOnly ? join(stateDirectory, "backups") : auditRecoveryFolder(stateDirectory),
   `state.pre-deployment-repair.${Date.now()}.db${backupOnly ? '' : '.zst'}`));
-mkdirSync(dirname(backupPath), { recursive: true, mode: 0o700 });
+if (!process.argv.includes("--backup-admission")) mkdirSync(dirname(backupPath), { recursive: true, mode: 0o700 });
 
 function beginOfflinePhase(phase: string): () => void {
   if (!schemaOnly) return () => {};
@@ -117,6 +121,10 @@ function compareSchema(wanted: SchemaShape, have: SchemaShape) {
     const present = Object.hasOwn(have.tables, table) ? have.tables[table] : undefined;
     if (!present) { changes.push(`table ${table}`); continue; }
     changes.push(...compareMigrationTable(table, shape, present));
+    if (table === "deployment_migration_audits" || table === "deployment_schema_admissions") {
+      for (const column of Object.keys(present.columns))
+        if (!Object.hasOwn(shape.columns, column)) changes.push(`unexpected custody column ${table}.${column}`);
+    }
   }
   for (const [key, sql] of Object.entries(wanted.objects)) if (have.objects[key] !== sql) changes.push(key);
   // The serving schema initializer removes these exact legacy shapes. Include
@@ -132,7 +140,7 @@ function compareSchema(wanted: SchemaShape, have: SchemaShape) {
 }
 
 function refuseUnsupportedSchema(changes: string[]) {
-  const unsupported = changes.filter(change => change.startsWith("unexpected migration audit trigger ") || change.startsWith("column spelling "));
+  const unsupported = changes.filter(change => change.startsWith("unexpected ") || change.startsWith("column spelling "));
   if (unsupported.length) throw new Error(`Migration refused before changing the ledger: ${unsupported.join(", ")}`);
 }
 
@@ -275,7 +283,7 @@ function copiesTheNewCopyEvicts(newCopyBytes: number): string[] {
   if (process.env.CONCIERGE_DEPLOYMENT_MIGRATION_BACKUP) return [];
   const protectedPaths = pendingMigrationBackups(stateDirectory!, statePath);
   const verified = verifiedAutomaticBackups(automaticBackupFolders, protectedPaths);
-  const targetDevice = statSync(dirname(backupPath)).dev;
+  const targetDevice = statSync(backupFilesystem()).dev;
   return excessVerifiedBackups(verified, AUTOMATIC_COPIES_KEPT, AUTOMATIC_COPY_BYTES, newCopyBytes)
     .filter(path => statSync(path).dev === targetDevice);
 }
@@ -297,35 +305,48 @@ const FIRST_COMPRESSION_RATIO = 0.5;
  * margin check while the copy is written, which stops it if it runs larger.
  */
 function expectedCompressedBytes() {
-  return Math.ceil(ledgerBytes() * Math.min(1, lastCompressionRatio(dirname(backupPath)) ?? FIRST_COMPRESSION_RATIO));
+  // The protected directory is empty on the first upgrade. Reuse an existing
+  // verified compressed copy's ratio from the older directory in that case.
+  const ratio = lastCompressionRatio(auditRecoveryFolder(stateDirectory!))
+    ?? lastCompressionRatio(join(stateDirectory!, "backups")) ?? FIRST_COMPRESSION_RATIO;
+  return Math.ceil(ledgerBytes() * Math.min(1, ratio));
 }
-function requireRoomForCopy(copyBytes: number) {
+function copyAdmission(copyBytes: number) {
   const needed = copyBytes + COPY_MARGIN_BYTES;
-  const disk = statfsSync(dirname(backupPath));
-  let free = Number(disk.bavail) * Number(disk.bsize);
-  if (free < needed) {
-    const folder = dirname(backupPath);
-    const evicted = copiesTheNewCopyEvicts(copyBytes);
-    const images = new Map<string, { bytes: number; links: number; selected: number }>();
+  const disk = statfsSync(backupFilesystem());
+  const free = Number(disk.bavail) * Number(disk.bsize);
+  const evicted = free < needed ? copiesTheNewCopyEvicts(copyBytes) : [];
+  const images = new Map<string, { bytes: number; links: number; selected: number }>();
+  for (const path of evicted) {
+    const file = statSync(path);
+    const key = `${file.dev}:${file.ino}`;
+    const image = images.get(key) ?? {bytes: file.size, links: file.nlink, selected: 0};
+    image.selected++;
+    images.set(key, image);
+  }
+  const reclaimable = [...images.values()].reduce((sum, image) =>
+    sum + (image.links === image.selected ? image.bytes : 0), 0);
+  return {copyBytes, needed, free, reclaimable, evicted};
+}
+
+function backupFilesystem() {
+  let folder = dirname(backupPath);
+  while (!existsSync(folder)) folder = dirname(folder);
+  return folder;
+}
+
+function requireRoomForCopy(copyBytes: number) {
+  const {needed, reclaimable, evicted, free: before} = copyAdmission(copyBytes);
+  let free = before;
+  if (evicted.length && free + reclaimable >= needed) {
     for (const path of evicted) {
-      const file = statSync(path);
-      const key = `${file.dev}:${file.ino}`;
-      const image = images.get(key) ?? {bytes: file.size, links: file.nlink, selected: 0};
-      image.selected++;
-      images.set(key, image);
+      // Qualification first, as the prune does: an interrupted removal cannot count a missing file.
+      rmSync(`${path}.verified.json`, { force: true });
+      rmSync(path, { force: true });
     }
-    const reclaimable = [...images.values()].reduce((sum, image) =>
-      sum + (image.links === image.selected ? image.bytes : 0), 0);
-    if (free + reclaimable >= needed) {
-      for (const path of evicted) {
-        // Qualification first, as the prune does: an interrupted removal cannot count a missing file.
-        rmSync(`${path}.verified.json`, { force: true });
-        rmSync(path, { force: true });
-      }
-      console.error(JSON.stringify({ event: 'deployment_migration_copy_preevicted', evicted, reclaimed_bytes: reclaimable }));
-      const after = statfsSync(folder);
-      free = Number(after.bavail) * Number(after.bsize);
-    }
+    console.error(JSON.stringify({ event: 'deployment_migration_copy_preevicted', evicted, reclaimed_bytes: reclaimable }));
+    const after = statfsSync(backupFilesystem());
+    free = Number(after.bavail) * Number(after.bsize);
   }
   if (free < needed)
     throw new MigrationCopyDeferred(`Not enough disk for the pre-migration ledger copy: ${(free / 1024 ** 3).toFixed(1)} GiB free, ${(needed / 1024 ** 3).toFixed(1)} GiB needed (the copy plus a 10 GiB margin).`);
@@ -468,6 +489,15 @@ if (process.argv.includes('--plan')) {
   console.log(JSON.stringify({ status: 'planned', changes: (await schemaPlan()).changes }));
   process.exit(0);
 }
+if (process.argv.includes('--backup-admission')) {
+  const {changes} = await schemaPlan();
+  refuseUnsupportedSchema(changes);
+  const capacity = copyAdmission(changes.length ? expectedCompressedBytes() : 0);
+  const publishers = changes.length ? runningCopyUnits() : [];
+  console.log(JSON.stringify({status: changes.length && (publishers.length || capacity.free + capacity.reclaimable < capacity.needed)
+    ? "deferred" : "admissible", changes, ledgerBytes: ledgerBytes(), publishers, ...capacity}));
+  process.exit(0);
+}
 if (backupIfNeeded) {
   // Run from the release being installed, before the coordinator stops: its own code says what its
   // schema step would add, and only then is the ledger copied.
@@ -494,6 +524,14 @@ const plan = backupOnly ? null : await schemaPlan();
 finishSchemaComparison();
 if (plan) refuseUnsupportedSchema(plan.changes);
 if (schemaOnly && !plan!.changes.length) {
+  if (sealedRelease) {
+    const {db} = await import("../src/state-database");
+    db.exec("PRAGMA synchronous=FULL");
+    db.transaction(() => recordStartupAdmission(db as unknown as Database, sealedRelease, null)).immediate();
+    db.close();
+    const ready = new Database(statePath, {readonly: true});
+    try { verifyStartupAdmission(ready, sealedRelease); } finally { ready.close(); }
+  }
   console.log(JSON.stringify({ status: 'unchanged', backup_path: null }));
   process.exit(0);
 }
@@ -552,16 +590,19 @@ const migrationConnection = migrationDatabase as unknown as Database;
 let commitAttempted = false;
 let audit: MigrationAudit;
 try {
+  migrationDatabase.exec("PRAGMA synchronous=FULL");
   migrationDatabase.exec("BEGIN IMMEDIATE");
   const before = migrationForeignKeys(migrationConnection);
   await import("../src/state");
   await import("../src/deployment-state");
   migrationDatabase.exec(migrationAuditSchema);
+  migrationDatabase.exec(startupAdmissionSchema);
   if (process.argv.includes("--force-failure")) throw new Error("forced deployment repair migration failure");
   const remaining = compareSchema(plan!.wanted, schemaShape(migrationConnection));
   if (remaining.length) throw new Error(`Migration did not produce the intended schema: ${remaining.join(", ")}`);
   checkMigrationForeignKeys(migrationConnection, before);
-  audit = recordMigrationAudit(migrationConnection, recoveryPath, process.env.CONCIERGE_MIGRATION_RELEASE ?? null);
+  audit = recordMigrationAudit(migrationConnection, recoveryPath, sealedRelease?.commit ?? process.env.CONCIERGE_MIGRATION_RELEASE ?? null);
+  if (sealedRelease) recordStartupAdmission(migrationConnection, sealedRelease, audit.id);
   commitAttempted = true;
   migrationDatabase.exec("COMMIT");
   finishSchemaImport();
@@ -583,6 +624,7 @@ try {
   const remaining = compareSchema(plan!.wanted, schemaShape(ready));
   if (remaining.length) throw new Error("Committed migration schema could not be read back");
   verifyMigrationAudit(ready, audit);
+  if (sealedRelease) verifyStartupAdmission(ready, sealedRelease, audit.id);
 } finally {
   ready.close();
   migrationDatabase.close();

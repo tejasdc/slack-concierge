@@ -6,6 +6,7 @@ import { basename, resolve } from "node:path";
 import { observedDatabase } from './storage-observation';
 import { ledgerWriteResults } from './ledger-write-results';
 import { ledgerAccess } from './ledger-access-policy';
+import { migrationRelease, requireStartupAdmission } from "./migration-startup-admission";
 import {PROTECTED_DURABILITY_TEST_AUTHORIZATION} from './test-authorizations';
 import {CHATGPT_TOOL_READ_ACCEPTANCE_TEST_AUTHORIZATION} from './test-authorizations';
 import {CODEX_AUDIT_OFF_CODEX_TEST_AUTHORIZATION,FROZEN_ASK_RESUME_TEST_AUTHORIZATION,IMPLEMENTATION_EDIT_GATE_TEST_AUTHORIZATION,PARKED_CODEX_FOLLOW_TEST_AUTHORIZATION,START_PACE_TEST_AUTHORIZATION,INBOX_HELD_DUPLICATE_TEST_AUTHORIZATION,HELD_RELEASE_PACING_TEST_AUTHORIZATION,HELD_WORK_MOVABILITY_TEST_AUTHORIZATION,INBOX_UNFILED_ACROSS_ROUTERS_TEST_AUTHORIZATION,INBOX_BOOKKEEPING_RECOVERY_TEST_AUTHORIZATION,LEGACY_TOPIC_COMPLETION_TEST_AUTHORIZATION,NOTIFICATION_TOPIC_CORRECTION_TEST_AUTHORIZATION,QUESTION_EXPIRY_SCOPE_TEST_AUTHORIZATION,THREAD_SURVIVES_ROUTER_HANDOFF_TEST_AUTHORIZATION} from './test-authorizations';
@@ -81,7 +82,13 @@ const access = ledgerAccess(canonicalDir, Bun.main, readWorker);
 if (access.forbidControllerLedgerOpen) {
   throw new Error('Serving release commands cannot open the live ledger; use the owner socket.');
 }
-export const initializeLedgerSchema = access.schema;
+const ownerEntrypoint = access.schema && process.platform === "linux" && /^index\.[jt]s$/.test(basename(Bun.main));
+const ownerRelease = ownerEntrypoint ? migrationRelease(realpathSync(Bun.main), "application") : null;
+const installedOwner = ownerEntrypoint && (access.live || ownerRelease !== null);
+if (installedOwner) requireStartupAdmission(canonicalDir, ownerRelease);
+// A sealed running application consumes a migrated ledger. Schema ownership
+// belongs to the stopped-service migrator, including during automatic restarts.
+export const initializeLedgerSchema = access.schema && !installedOwner;
 export const offlineLedgerMigration = access.offlineMigration;
 export const ownerServedReleaseCommand = access.ownerServedReleaseCommand;
 export const ownerServedDeploymentCommand = access.ownerServedDeploymentCommand;
