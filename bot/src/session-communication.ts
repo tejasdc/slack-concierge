@@ -85,7 +85,7 @@ import {ProviderCapabilityUnavailableError} from './provider-policy';
 import {codexAccountSwitchReply} from './codex-account-switch-receipt';
 import { log } from './log';
 import { deliverRequestReminder } from './request-reminder-carrier';
-import { HOLD_WAKE_MS, QUIET_WAKE_MS, QUIET_WAKES_BEFORE_STALL, QUIET_WAKES_PER_WINDOW, QUIET_WAKE_WINDOW_MS, dependencySettledSince, dependencyStuck, holdWakeText, liveWatchOf, quietWakeText, requestStanding, requestThreadPostMs, requestThreadRoots, runPostedIntoRequestThread } from './request-standing';
+import { HOLD_WAKE_MS, PARKED_WAKE_MS, PARKED_WAKE_WINDOW_MS, parkedWakeText, QUIET_WAKE_MS, QUIET_WAKES_BEFORE_STALL, QUIET_WAKES_PER_WINDOW, QUIET_WAKE_WINDOW_MS, dependencySettledSince, dependencyStuck, holdWakeText, liveWatchOf, quietWakeText, requestStanding, requestThreadPostMs, requestThreadRoots, runPostedIntoRequestThread } from './request-standing';
 import { heldPrerequisite } from './request-prerequisite-hold';
 import { STEP_ASKS, finishedTodoRefusal, type TodoState } from './question-todos';
 import {boundSearchResponse,conceptQuery} from './search-response-boundary';
@@ -347,6 +347,8 @@ export class SessionCommunicationCoordinator {
     private readonly healthyRechecks = new Map<string, { storedDue: number; nextCheck: number }>();
     /** When the quiet clock next looks at a request; a restart simply looks at every open thread request again. */
     private readonly quietChecks = new Map<string, number>();
+    /** When the parked-work clock next looks at a settled request; a restart looks at every recent one again. */
+    private readonly parkedChecks = new Map<string, number>();
     /** When recent quiet wakes went out, oldest first; null until first read from the ledger. */
     private quietWakeTimes: number[] | null = null;
     private pendingLabConversations=false;
@@ -4678,6 +4680,81 @@ export class SessionCommunicationCoordinator {
               AND rowid<=? AND rowid>? ORDER BY rowid LIMIT 1`,
             request => this.inspectQuietRequest(request), REMINDERS_SINCE_MS, JSON.stringify([...this.quietChecks.keys()]));
     }
+    /**
+     * The parked-work clock. A request that finished (completed, or waiting on his decision) in a thread that is still open
+     * leaves its holder idle while other work in the thread may not depend on him (2026-12-24, concierge:12233 sat 94 minutes
+     * behind one choice card). An hour after the later of the final reply and the holder's last turn, the holder gets one wake.
+     * It is a wake only: it refuses nothing, guesses no remaining work and never rings his phone.
+     */
+    private async scanParkedThreads() {
+        const now = this.now();
+        for (const [id, at] of this.parkedChecks) if (at <= now) this.parkedChecks.delete(id);
+        const query = db.query(`SELECT * FROM session_communication_requests INDEXED BY session_communication_settled_thread
+            WHERE thread_root_input_id IS NOT NULL AND outcome IS NOT NULL AND parked_woken_at_ms IS NULL AND created_at_ms>=?
+              AND outcome IN ('answered','decision_needed') AND source_input_id IS NOT NULL AND target_input_id IS NOT NULL
+              AND request_id NOT IN (SELECT value FROM json_each(?)) ORDER BY created_at_ms DESC LIMIT 1`);
+        while (!this.stopped) {
+            const request = query.get(Math.max(REMINDERS_SINCE_MS, now - 4 * 24 * 60 * 60_000 - PARKED_WAKE_WINDOW_MS), JSON.stringify([...this.parkedChecks.keys()])) as RequestRow | null;
+            if (!request) return;
+            this.inspectParkedRequest(request);
+            await new Promise<void>(resolve => setImmediate(resolve));
+        }
+    }
+    private inspectParkedRequest(request: RequestRow) {
+        const now = this.now();
+        const recheck = (at: number) => { this.parkedChecks.set(request.request_id, at); };
+        const finished = () => recheck(Number.MAX_SAFE_INTEGER);
+        const final = db.query("SELECT payload_json,created_at_ms FROM session_communication_events WHERE request_id=? AND kind='final' AND superseded_by_event_id IS NULL ORDER BY rowid DESC LIMIT 1")
+            .get(request.request_id) as { payload_json: string; created_at_ms: number } | null;
+        const disposition = final ? JSON.parse(final.payload_json).workDisposition : null;
+        if (!final || (disposition !== 'completed' && disposition !== 'needs_decision')) return finished();
+        const settledAt = final.created_at_ms;
+        if (now - settledAt > PARKED_WAKE_WINDOW_MS) return finished();
+        const holder = getSessionById(request.target_session_id);
+        if (!holder || isWebChat(holder.provider_id)) return finished();
+        const threadRoot = requestThreadRoots(db, request.request_id, request.thread_root_input_id!, request.source_session_id)[0]!;
+        const placedRoots = JSON.stringify(requestThreadRoots(db, request.request_id, request.thread_root_input_id!, request.source_session_id));
+        const topicId = (db.query('SELECT topic_id FROM inbox_topic_roots WHERE root_input_id IN (SELECT value FROM json_each(?)) LIMIT 1').get(placedRoots) as { topic_id: string } | null)?.topic_id;
+        const roots = topicId ? db.query('SELECT root_input_id FROM inbox_topic_roots WHERE topic_id=?').all(topicId) as { root_input_id: string }[] : [];
+        if (!topicId || roots.length === 0) return finished();
+        if ((db.query('SELECT state FROM inbox_topics WHERE topic_id=?').get(topicId) as { state: string } | null)?.state !== 'open') return recheck(now + PARKED_WAKE_MS);
+        // A running, delivering or queued turn is the holder continuing: look again once it could have settled.
+        if (db.query("SELECT 1 FROM turns WHERE session_id=? AND status IN ('running','delivering','queued') LIMIT 1").get(request.target_session_id)) return recheck(now + 10 * 60_000);
+        const lastTurn = db.query('SELECT ended_at FROM turns WHERE session_id=? AND ended_at IS NOT NULL ORDER BY id DESC LIMIT 1').get(request.target_session_id) as { ended_at: string } | null;
+        const endedRaw = lastTurn?.ended_at;
+        const ended = endedRaw ? Date.parse(/[zZ]|[+-]\d\d:?\d\d$/.test(endedRaw) ? endedRaw : `${endedRaw.replace(' ', 'T')}Z`) : NaN;
+        const idleSince = Math.max(settledAt, Number.isFinite(ended) ? ended : 0);
+        if (now < idleSince + PARKED_WAKE_MS) return recheck(idleSince + PARKED_WAKE_MS);
+        const rootList = JSON.stringify(roots.map(row => row.root_input_id));
+        // A newer request in the topic means someone already moved the work on; a later message of his routes new work.
+        const newer = db.query(`SELECT 1 FROM session_communication_requests WHERE created_at_ms>=? AND rowid>(SELECT rowid FROM session_communication_requests WHERE request_id=?)
+            AND (thread_root_input_id IN (SELECT value FROM json_each(?)) OR 'request:'||request_id IN (SELECT value FROM json_each(?))) LIMIT 1`)
+            .get(request.created_at_ms, request.request_id, rootList, rootList);
+        if (newer) return finished();
+        const settledIso = `datetime(${Math.floor(settledAt / 1000)},'unixepoch')`;
+        const wrote = db.query(`SELECT 1 FROM inbox_topic_roots placed JOIN session_inputs input ON input.id=placed.root_input_id
+            WHERE placed.topic_id=? AND input.origin='human' AND (datetime(input.created_at)>${settledIso} OR datetime(placed.placed_at)>${settledIso}) LIMIT 1`).get(topicId)
+            ?? db.query(`SELECT 1 FROM inbox_questions WHERE topic_id=? AND state IN ('answered','declined') AND datetime(updated_at)>${settledIso} LIMIT 1`).get(topicId);
+        if (wrote) return finished();
+        if (!this.dependencies.owner.canReceiveAgentWork(holder)) return recheck(now + PARKED_WAKE_MS);
+        const accepted = getAcceptedSessionInput(request.target_input_id!);
+        if (!accepted?.turn_id) return recheck(now + 10 * 60_000);
+        const slot = this.quietWakeSlot(now);
+        if (slot !== null) return recheck(slot);
+        const turn = db.query('SELECT native_run_id FROM turns WHERE id=?').get(accepted.turn_id) as { native_run_id: string | null } | null;
+        try {
+            deliverRequestReminder({ eventId: '', identity: `request-parked:${request.request_id}`, acceptedInputId: null, sourceSessionId: request.target_session_id,
+                sourceInputId: request.target_input_id!, sourceRunId: turn?.native_run_id ?? nativeRunId(accepted.turn_id), requestId: request.request_id,
+                text: parkedWakeText(requestLabel(request.payload_json), disposition, new Date(settledAt).toISOString(), Math.round((now - idleSince) / 60_000), threadRoot), owner: this.dependencies.owner! });
+            db.query('UPDATE session_communication_requests SET parked_woken_at_ms=? WHERE request_id=?').run(now, request.request_id);
+            this.quietWakeTimes!.push(now);
+            log('info', 'session_request_parked_wake', { request_id: request.request_id, holder_session_id: `concierge:${request.target_session_id}`, topic_id: topicId, settled_disposition: disposition });
+            finished();
+        } catch (error) {
+            log('warn', 'session_request_parked_wake_failed', { request_id: request.request_id, error: String(error) });
+            recheck(now + 10 * 60_000);
+        }
+    }
     private inspectQuietRequest(request: RequestRow) {
         const now = this.now();
         const recheck = (at: number) => { this.quietChecks.set(request.request_id, at); };
@@ -4813,8 +4890,9 @@ export class SessionCommunicationCoordinator {
     private quietWakeSlot(now: number): number | null {
         if (this.quietWakeTimes === null)
             this.quietWakeTimes = (db.query(`SELECT at FROM (SELECT quiet_reminded_at_ms AS at FROM session_communication_requests WHERE quiet_reminded_at_ms>?
-                UNION ALL SELECT hold_woken_at_ms FROM session_communication_requests WHERE hold_woken_at_ms>?) ORDER BY at`)
-                .all(now - QUIET_WAKE_WINDOW_MS, now - QUIET_WAKE_WINDOW_MS) as { at: number }[]).map(row => row.at);
+                UNION ALL SELECT hold_woken_at_ms FROM session_communication_requests WHERE hold_woken_at_ms>?
+                UNION ALL SELECT parked_woken_at_ms FROM session_communication_requests WHERE parked_woken_at_ms>?) ORDER BY at`)
+                .all(now - QUIET_WAKE_WINDOW_MS, now - QUIET_WAKE_WINDOW_MS, now - QUIET_WAKE_WINDOW_MS) as { at: number }[]).map(row => row.at);
         this.quietWakeTimes = this.quietWakeTimes.filter(at => at > now - QUIET_WAKE_WINDOW_MS);
         if (this.quietWakeTimes.length < QUIET_WAKES_PER_WINDOW) return null;
         return this.quietWakeTimes[this.quietWakeTimes.length - QUIET_WAKES_PER_WINDOW]! + QUIET_WAKE_WINDOW_MS;
@@ -5061,6 +5139,7 @@ export class SessionCommunicationCoordinator {
                     }, this.deferredRequestIds(this.now()), this.now());
             if (this.stopped) break;
             await this.scanQuietRequests();
+            await this.scanParkedThreads();
             await auditUndeliveredReturns(this.now(), () => this.stopped);
             await this.scanExternalRequests();
             await this.scanRows<ChatGptObligationRow>('session_chatgpt_obligations',`SELECT rowid AS reconciliation_rowid,* FROM session_chatgpt_obligations INDEXED BY chatgpt_obligations_due
@@ -5118,6 +5197,7 @@ export class SessionCommunicationCoordinator {
         for (const recheck of this.healthyRechecks.values()) requestDue = Math.min(requestDue, recheck.nextCheck);
         this.nextRequestInspectionAt = requestDue;
         for (const at of this.quietChecks.values()) requestDue = Math.min(requestDue, at);
+        for (const at of this.parkedChecks.values()) requestDue = Math.min(requestDue, at);
         const chatGptNext=db.query(`SELECT min(due_at_ms) AS due FROM session_chatgpt_obligations INDEXED BY chatgpt_obligations_due
             WHERE state NOT IN ('resolved','withdrawn_by_tejas') AND due_at_ms IS NOT NULL`).get() as {due:number|null};
         if (requestDue === Infinity && chatGptNext.due===null && !this.pendingAcceptedRecovery&&!this.pendingLabConversations)
@@ -5144,5 +5224,5 @@ export class SessionCommunicationCoordinator {
         await this.reconciliation;
         await Promise.all([...this.tasks.values()]);
     } while (this.tasks.size || this.reconciliation || this.reconciliationDirty); }
-    async stop() { this.stopped = true; this.dependencies.owner.labConversations.stop(); this.reconciliationDirty = false; this.detach?.(); this.detach = null; this.detachTurnFacts?.(); this.detachTurnFacts = null; this.disarm?.(); this.disarm = null; const peerStop=this.dependencies.peers?.stop(); await this.reconciliation; await Promise.allSettled([...this.tasks.values()]); await peerStop; this.healthyRechecks.clear(); this.quietChecks.clear(); this.quietWakeTimes = null; this.nextRequestInspectionAt = 0; }
+    async stop() { this.stopped = true; this.dependencies.owner.labConversations.stop(); this.reconciliationDirty = false; this.detach?.(); this.detach = null; this.detachTurnFacts?.(); this.detachTurnFacts = null; this.disarm?.(); this.disarm = null; const peerStop=this.dependencies.peers?.stop(); await this.reconciliation; await Promise.allSettled([...this.tasks.values()]); await peerStop; this.healthyRechecks.clear(); this.quietChecks.clear(); this.parkedChecks.clear(); this.quietWakeTimes = null; this.nextRequestInspectionAt = 0; }
 }

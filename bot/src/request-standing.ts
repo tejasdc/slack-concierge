@@ -241,6 +241,20 @@ export function holdWakeText(standing:RequestStanding,requestLabel:string,minute
   +`If neither is possible, say why in his thread: ${threadPostCommand(threadRoot)}.`;
 }
 
+/** A settled request's holder that has run nothing for this long, in a thread that is still open, gets the one parked-work wake. */
+export const PARKED_WAKE_MS=60*60_000;
+/** Settled longer ago than this, the thread has moved on and no parked-work wake is sent. */
+export const PARKED_WAKE_WINDOW_MS=24*60*60_000;
+
+/** Wording of the one wake for work parked behind a settled request; it asks for work, or a post saying nothing else remains. */
+export function parkedWakeText(requestLabel:string,disposition:'completed'|'needs_decision',settledAtIso:string,minutesIdle:number,threadRoot:string):string{
+ const ended=disposition==='completed'?'completed':"waiting on Tejas's decision";
+ return `Tejas's thread is still open. Your last request there (${requestLabel}) ended ${ended} at ${settledAtIso.slice(11,16)} UTC and you have run nothing for ${minutesIdle} minutes. `
+  +'Continue now any part of the work in that thread that is not waiting on Tejas. '
+  +`If nothing else remains, say so in his thread: router-actions.sh sessions post --thread ${threadRoot} --keep-working --action-id <a stable id> -- <nothing else remains, and why>. `
+  +'This is the only wake for this request.';
+}
+
 /** The standing of every open delivery listed under the thread's open requests. */
 export function openRequestStandings(source:Database,requests:readonly {state:string;dispatches?:readonly any[]}[],nowMs:number):Map<string,RequestStanding>{
  const found=new Map<string,RequestStanding>();

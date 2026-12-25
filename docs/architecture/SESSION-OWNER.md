@@ -244,6 +244,16 @@ per `QUIET_WAKE_WINDOW_MS`), and neither posts into the thread itself or sends a
 sweep runs inside the request reconciliation and re-arms its own timer. Design:
 [request standing](../plans/2026-11-16-request-standing.md).
 
+Work parked behind a settled request gets one more wake. When an open Inbox topic's latest request ended
+completed or waiting on his decision, its holder has run nothing and has no running, delivering or queued turn
+for an hour after the later of the final reply and its last turn end (`PARKED_WAKE_MS`), Tejas has written
+nothing in the thread since, and no newer request was dispatched there, the holder receives one service input
+`request-parked:<requestId>` (`parked_woken_at_ms` on the request row; one per settled request, ever). It asks
+the holder to continue any work not waiting on Tejas, or to say in his thread (`sessions post --keep-working`)
+that nothing else remains. It refuses nothing, guesses no remaining work and sends no phone notice; it shares
+the pacing window above and only looks at requests settled in the last day. Failure record:
+[2026-12-25 parked thread](../incidents/2026-12-25-thread-idle-behind-settled-request.md).
+
 ### Provider-change handoff
 
 Native custody mutation clients use the existing communication owner's
