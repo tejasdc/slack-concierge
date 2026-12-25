@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { visibleSlackRootSql } from "./slack-thread-identity";
 import { ledgerRows } from "./ledger-rows";
+import { canonicalSql } from "./canonical-sql";
 
 export const ROUTER_SEARCH_VERSION = 2;
 export type RouterSearchSourceKind = "turn_input" | "steering_input" | "delivered_tldr";
@@ -110,8 +111,8 @@ export function initializeRouterSearchIndex(database: Database) {
         INSERT INTO router_search_fts(router_search_fts, rowid, content) VALUES('delete', old.id, old.content);
         INSERT INTO router_search_fts(rowid, content) VALUES(new.id, new.content);
       END;
-      DROP VIEW IF EXISTS router_search_sources;
-      CREATE VIEW router_search_sources AS
+    `);
+    const view = `CREATE VIEW router_search_sources AS
       WITH visible_turns AS NOT MATERIALIZED (
         SELECT t.*, s.slack_channel_id, ${visibleSlackRootSql()} AS visible_root
         FROM turns t JOIN sessions s ON s.id=t.session_id
@@ -133,8 +134,13 @@ export function initializeRouterSearchIndex(database: Database) {
           ORDER BY ${slackTimestampUsSql("chunk.slack_ts")} DESC LIMIT 1), t.response_tldr
       FROM visible_turns t WHERE t.delivery_status='delivered' AND trim(t.response_tldr)<>''
       ) SELECT *, ${slackTimestampUsSql("slack_message_ts")} AS slack_message_ts_us,
-        ${slackTimestampUsSql("slack_thread_ts")} AS slack_thread_ts_us FROM fragments;
-    `);
+        ${slackTimestampUsSql("slack_thread_ts")} AS slack_thread_ts_us FROM fragments`;
+    const installed = database.query("SELECT sql FROM sqlite_schema WHERE type='view' AND name='router_search_sources'")
+      .get() as {sql: string} | null;
+    if (!installed || canonicalSql(installed.sql) !== canonicalSql(view)) {
+      database.exec("DROP VIEW IF EXISTS router_search_sources");
+      database.exec(view);
+    }
     const state = database.query("SELECT version FROM router_search_index_state WHERE singleton=1").get() as { version: number } | null;
     if (state?.version !== ROUTER_SEARCH_VERSION) rebuildRouterSearchIndex(database);
   }).immediate();

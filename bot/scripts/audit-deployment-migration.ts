@@ -34,8 +34,10 @@ if (!audits.length) {
 const attempt = randomUUID();
 const startedAt = Date.now();
 const attemptPath = join(receipts, `attempt-${attempt}.json`);
+const unavailableRecovery = audits.filter(audit => !isVerifiedBackup(audit.backup_path));
+const eligible = audits.filter(audit => !unavailableRecovery.includes(audit));
 const recoveries: string[] = [];
-for (const audit of audits) {
+for (const audit of eligible) {
   const priorPath = join(receipts, `${audit.id}.json`);
   if (existsSync(priorPath)) {
     const prior = JSON.parse(readFileSync(priorPath, "utf8"));
@@ -44,15 +46,19 @@ for (const audit of audits) {
   writeAuditReceipt(priorPath, {status: "started", auditId: audit.id, attempt, startedAt});
 }
 const overdue = audits.filter(audit => startedAt - audit.committed_at > overdueMs).map(audit => audit.id);
-const affected = audits.map(audit => audit.id);
-const attemptReceipt = {attempt, startedAt, affected, overdue, migrations: audits, interruptedAttempts: [...new Set(recoveries)]};
+const affected = eligible.map(audit => audit.id);
+const attemptReceipt = {attempt, startedAt, affected, overdue, migrations: audits, unavailableRecovery,
+  interruptedAttempts: [...new Set(recoveries)]};
+if (unavailableRecovery.length)
+  console.error(JSON.stringify({event: "migration_audit_recovery_unverified", ...attemptReceipt}));
+if (!eligible.length) {
+  writeAuditReceipt(attemptPath, {...attemptReceipt, status: "recovery_unverified"});
+  process.exit(1);
+}
 writeAuditReceipt(attemptPath, {...attemptReceipt, status: "started"});
 
 let snapshot: {id: string; bytes: number; schemaVersion: number; covered: string[]} | undefined;
 try {
-  for (const audit of audits) {
-    if (!isVerifiedBackup(audit.backup_path)) throw new Error(`Migration recovery copy is missing or unverified for ${audit.id}`);
-  }
   mkdirSync(staging, {mode: 0o700});
   const helper = Bun.main.endsWith(".ts")
     ? resolve(import.meta.dir, "../../scripts/diagnostic-sqlite-snapshot.py")
@@ -73,27 +79,27 @@ try {
     checkSqliteBackup(isolated);
   } finally { isolated.close(); }
 
-  const finishedAt = Date.now();
-  // Certify the detached image before making any associated recovery copy prunable.
-  writeAuditReceipt(attemptPath, {...attemptReceipt, status: "passed", snapshot, finishedAt});
-  for (const audit of audits) {
-    writeAuditReceipt(join(receipts, `${audit.id}.json`),
-      {auditId: audit.id, attempt, status: "passed", snapshot, finishedAt});
-  }
-  console.log(JSON.stringify({event: "migration_audit_passed", ...attemptReceipt, snapshot, finishedAt}));
-  if (overdue.length || recoveries.length) {
-    console.error(JSON.stringify({event: "migration_audit_delayed_or_interrupted", ...attemptReceipt}));
-    process.exitCode = 1;
-  }
 } catch (error) {
   const reason = error instanceof Error ? error.message : String(error);
   const failure = {...attemptReceipt, event: "migration_audit_failed", status: "failed", snapshot,
     finishedAt: Date.now(), reason: reason.slice(0, 2048)};
   writeAuditReceipt(attemptPath, failure);
-  for (const audit of audits)
+  for (const audit of eligible)
     writeAuditReceipt(join(receipts, `${audit.id}.json`), {...failure, auditId: audit.id});
   console.error(JSON.stringify(failure));
   process.exitCode = 1;
 } finally {
   rmSync(staging, {force: true, recursive: true});
 }
+if (process.exitCode) process.exit(process.exitCode);
+
+// One durable certificate settles the entire verified set. No obligation can
+// become prunable between individual receipt writes. A later error or process
+// death cannot replace the certificate with an attempt failure.
+const finishedAt = Date.now();
+writeAuditReceipt(join(receipts, `certificate-${attempt}.json`),
+  {...attemptReceipt, status: "passed", covered: affected, snapshot, finishedAt});
+console.log(JSON.stringify({event: "migration_audit_passed", ...attemptReceipt, snapshot, finishedAt}));
+if (overdue.length || recoveries.length)
+  console.error(JSON.stringify({event: "migration_audit_delayed_or_interrupted", ...attemptReceipt}));
+if (overdue.length || recoveries.length || unavailableRecovery.length) process.exitCode = 1;

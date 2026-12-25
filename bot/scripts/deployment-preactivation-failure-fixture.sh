@@ -144,3 +144,57 @@ for blocked_step in install daemon; do
   fi
 done
 echo 'deployment preactivation failure: serving owner retained; restored owner started before probe'
+
+scratch=$(mktemp -d)
+trap 'rm -f "$trace" "$scratch/.migration-snapshot.lock"; rmdir "$scratch"' EXIT
+for placement in serialized stopped control-recovery; do
+  : > "$trace"
+  status=0
+  (
+    STATE_DIR=$scratch
+    exec 9>"$STATE_DIR/.migration-snapshot.lock"
+    /usr/bin/flock -n 9
+    claim_run_and_enable_recovery() { echo claim >> "$trace"; }
+    ensure_deployment_source() { echo source >> "$trace"; exit 97; }
+    verify_git_origin() { echo origin >> "$trace"; exit 97; }
+    select_release_publication() { echo publication >> "$trace"; }
+    handoff_failed_deployment_to_repair() { echo repair >> "$trace"; }
+    if [ "$placement" = control-recovery ]; then
+      CONCIERGE_CONTROL_RECOVERY_RUN_ID=fixture recover_control
+    else
+      if [ "$placement" = stopped ]; then export CONCIERGE_RELEASE_OFFLINE=1; fi
+      deploy
+    fi
+  ) || status=$?
+  [ "$status" = 75 ] && [ ! -s "$trace" ] || { cat "$trace" >&2; exit 1; }
+done
+echo 'snapshot contention: both publication modes and control recovery defer before any claim, stop, pointer or repair activity'
+
+for direction in copy-to-none none-to-copy; do
+  : > "$trace"
+  (
+    DEPLOYED_COMMIT=first
+    CANDIDATE_SUPERSEDED=0
+    run_retaining_output() {
+      local planned=""
+      if [ "$direction:$DEPLOYED_COMMIT" = copy-to-none:first ]; then planned=old-copy; fi
+      if [ "$direction:$DEPLOYED_COMMIT" = none-to-copy:second ]; then planned=new-copy; fi
+      echo "plan:$DEPLOYED_COMMIT:$planned" >> "$trace"
+      CAPTURED_OUTPUT=$(jq -cn --arg path "$planned" '{backup_path:$path}')
+    }
+    prepare_candidate_release() {
+      echo "activate:$DEPLOYED_COMMIT:$MIGRATION_BACKUP_PATH" >> "$trace"
+      if [ "$DEPLOYED_COMMIT" = first ]; then CANDIDATE_SUPERSEDED=1; fi
+    }
+    checkout_deployment_commit() { DEPLOYED_COMMIT=second; }
+    install_candidate_dependencies() { :; }
+    plan_candidate_migration
+    activate_planned_candidate
+  )
+  case "$direction" in
+    copy-to-none) expected=$'plan:first:old-copy\nactivate:first:old-copy\nplan:second:\nactivate:second:' ;;
+    none-to-copy) expected=$'plan:first:\nactivate:first:\nplan:second:new-copy\nactivate:second:new-copy' ;;
+  esac
+  [ "$(cat "$trace")" = "$expected" ] || { cat "$trace" >&2; exit 1; }
+done
+echo 'candidate supersession: replans in both directions and activates with the exact selected backup path'

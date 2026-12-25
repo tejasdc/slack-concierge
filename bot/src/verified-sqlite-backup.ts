@@ -95,39 +95,59 @@ export function verifyMigrationBackup(path: string): void {
  * now removed once a newer verified copy exists (it can never be a rollback source and is
  * superseded); one newer than every verified copy, or still being published, is left alone.
  */
-export function pruneVerifiedBackups(folder: string, keep: number, maxBytes = Number.POSITIVE_INFINITY, protectedPaths: ReadonlySet<string> = new Set()): number {
+const backupStamp = (path: string) => Number(basename(path).split('.')[2]);
+
+function automaticPaths(folders: readonly string[], protectedPaths: ReadonlySet<string>) {
+  return folders.filter(folder => existsSync(folder)).flatMap(folder =>
+    readdirSync(folder).filter(name => AUTOMATIC_COPY_NAME.test(name)).map(name => join(folder, name)))
+    .filter(path => !protectedPaths.has(path)).sort((a, b) => backupStamp(b) - backupStamp(a));
+}
+
+export function excessVerifiedBackups(verified: string[], keep: number, maxBytes: number, incomingBytes?: number) {
+  let bytes = incomingBytes ?? 0;
+  const reserved = incomingBytes === undefined ? 0 : 1;
+  const firstExcess = verified.findIndex((path, index) => {
+    bytes += lstatSync(path).size;
+    return index + reserved >= keep || (index + reserved > 0 && bytes > maxBytes);
+  });
+  return firstExcess < 0 ? [] : verified.slice(firstExcess);
+}
+
+export function verifiedAutomaticBackups(folders: readonly string[], protectedPaths: ReadonlySet<string>) {
+  return automaticPaths(folders, protectedPaths).filter(isVerifiedBackup);
+}
+
+export function pruneVerifiedBackups(folders: string | readonly string[], keep: number, maxBytes = Number.POSITIVE_INFINITY, protectedPaths: ReadonlySet<string> = new Set()): number {
   if (!Number.isSafeInteger(keep) || keep < 1) throw new Error('At least one verified backup must be kept.');
-  const stamp = (name: string) => Number(name.split('.')[2]);
-  const automatic = readdirSync(folder).filter(name => AUTOMATIC_COPY_NAME.test(name) && !protectedPaths.has(join(folder, name)))
-    .sort((a, b) => stamp(b) - stamp(a));
-  const verified = automatic.filter(name => isVerifiedBackup(join(folder, name)));
-  let removed = 0, bytes = 0, kept = 0, full = false;
-  for (const name of verified) {
-    const size = lstatSync(join(folder, name)).size;
-    if (!full && kept < keep && (kept === 0 || bytes + size <= maxBytes)) { kept++; bytes += size; continue; }
-    full = true;
+  const directories = (typeof folders === 'string' ? [folders] : folders).filter(existsSync);
+  const automatic = automaticPaths(directories, protectedPaths);
+  const verified = automatic.filter(isVerifiedBackup);
+  let removed = 0;
+  for (const path of excessVerifiedBackups(verified, keep, maxBytes)) {
     // Remove its qualification before its bytes. An interrupted prune cannot count a missing file.
-    rmSync(join(folder, `${name}.verified.json`));
-    rmSync(join(folder, name));
+    rmSync(`${path}.verified.json`);
+    rmSync(path);
     removed++;
   }
-  const newestVerified = verified.length ? stamp(verified[0]!) : null;
-  for (const name of automatic) {
-    if (verified.includes(name) || newestVerified === null || stamp(name) >= newestVerified) continue;
-    if (existsSync(join(folder, `${name}.publishing`))) continue;
+  const newestVerified = verified.length ? backupStamp(verified[0]!) : null;
+  for (const path of automatic) {
+    if (verified.includes(path) || newestVerified === null || backupStamp(path) >= newestVerified) continue;
+    if (existsSync(`${path}.publishing`)) continue;
     for (const suffix of ['.verified.json', '-wal', '-shm', '-journal', ''])
-      rmSync(join(folder, name + suffix), { force: true });
+      rmSync(path + suffix, { force: true });
     removed++;
   }
   // Staging left by a publisher killed mid-copy (it can hold gigabytes) is superseded once a newer
   // verified copy exists, like an unverified copy. A newer one may belong to a running publisher.
-  for (const name of readdirSync(folder)) {
-    if (!name.endsWith('.publishing')) continue;
-    const copy = name.slice(0, -'.publishing'.length);
-    if (AUTOMATIC_COPY_NAME.test(copy) && !protectedPaths.has(join(folder, copy)) && newestVerified !== null && stamp(copy) < newestVerified)
-      rmSync(join(folder, name), { recursive: true, force: true });
+  for (const folder of directories) {
+    for (const name of readdirSync(folder)) {
+      if (!name.endsWith('.publishing')) continue;
+      const copy = name.slice(0, -'.publishing'.length);
+      if (AUTOMATIC_COPY_NAME.test(copy) && !protectedPaths.has(join(folder, copy)) && newestVerified !== null && backupStamp(copy) < newestVerified)
+        rmSync(join(folder, name), { recursive: true, force: true });
+    }
+    syncPath(folder);
   }
-  syncPath(folder);
   return removed;
 }
 

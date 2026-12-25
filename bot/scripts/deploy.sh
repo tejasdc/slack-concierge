@@ -1194,7 +1194,66 @@ claim_run_and_enable_recovery() {
   recover_interrupted_candidate_if_needed
 }
 
+acquire_migration_snapshot_lock() {
+  # This is admission, before a durable claim, any failure trap, pointer publication
+  # or service stop. A busy nightly reader must not enter the repair protocol.
+  local status=0
+  exec {migration_snapshot_lock}>"$STATE_DIR/.migration-snapshot.lock" || return $?
+  /usr/bin/flock -n -E 75 "$migration_snapshot_lock" || status=$?
+  [ "$status" -ne 0 ] || return 0
+  exec {migration_snapshot_lock}>&-
+  if [ "$status" = 75 ]; then
+    echo "Deployment deferred while the nightly migration snapshot is copying the ledger." >&2
+  fi
+  return "$status"
+}
+
+plan_candidate_migration() {
+  MIGRATION_BACKUP_PATH=""
+  CURRENT_DEPLOY_STAGE=state-migration
+  DEPLOY_FAILURE_REASON="The deployment database backup failed."
+  local candidate_migration="$REPO/bot/scripts/migrate-deployment-repair.ts" migration_status=0
+  # The exact candidate decides whether it requires a copy, including on supersession.
+  if grep -q -- '--backup-if-needed' "$candidate_migration" 2>/dev/null; then
+    run_retaining_output migration-backup env -C "$REPO/bot" CONCIERGE_STATE_DIR="$STATE_DIR" "$BUN_BIN" run "$candidate_migration" --backup-if-needed \
+      || migration_status=$?
+  else
+    run_retaining_output migration-backup env CONCIERGE_STATE_DIR="$STATE_DIR" "$BUN_BIN" run "$MIGRATION_SCRIPT" --backup-only \
+      || migration_status=$?
+  fi
+  if [ "$migration_status" -ne 0 ]; then
+    if candidate_advanced; then forget_failed_command_output; return 0; fi
+    DEPLOY_FAILURE_REASON="$DEPLOY_FAILURE_REASON $FAILED_COMMAND_SUMMARY"
+    return "$migration_status"
+  fi
+  echo "$CAPTURED_OUTPUT"
+  MIGRATION_BACKUP_PATH=$(printf '%s\n' "$CAPTURED_OUTPUT" | jq -r '.backup_path // empty')
+}
+
+activate_planned_candidate() {
+  CURRENT_DEPLOY_STAGE=candidate-activation
+  DEPLOY_FAILURE_REASON="The immutable candidate release could not be prepared or activated."
+  if [ "$CANDIDATE_SUPERSEDED" != "1" ]; then prepare_candidate_release; fi
+  while [ "$CANDIDATE_SUPERSEDED" = "1" ]; do
+    echo "=== newer pushed main arrived before activation; rebuild candidate ==="
+    CANDIDATE_SUPERSEDED=0
+    MIGRATION_BACKUP_PATH=""
+    CURRENT_DEPLOY_STAGE=git-update
+    DEPLOY_FAILURE_REASON="The newer pushed commit could not be fetched and selected."
+    checkout_deployment_commit
+    CURRENT_DEPLOY_STAGE=dependency-install
+    DEPLOY_FAILURE_REASON="The newer commit's frozen dependencies could not be installed."
+    install_candidate_dependencies
+    if [ "$CANDIDATE_SUPERSEDED" != "1" ]; then plan_candidate_migration; fi
+    CURRENT_DEPLOY_STAGE=candidate-activation
+    DEPLOY_FAILURE_REASON="The newer immutable candidate could not be prepared or activated."
+    if [ "$CANDIDATE_SUPERSEDED" != "1" ]; then prepare_candidate_release; fi
+  done
+}
+
 deploy() {
+  local migration_snapshot_lock
+  acquire_migration_snapshot_lock || return $?
   trap wake_deployment_waiter USR1
   if [ -n "$DEPLOY_RUN_ID" ]; then
     claim_run_and_enable_recovery
@@ -1261,26 +1320,7 @@ deploy() {
 
   if [ -n "$DEPLOY_RUN_ID" ]; then
     echo "=== back up deployment state if this release changes its schema ==="
-    CURRENT_DEPLOY_STAGE=state-migration
-    DEPLOY_FAILURE_REASON="The deployment database backup failed."
-    local migration_backup candidate_migration="$REPO/bot/scripts/migrate-deployment-repair.ts"
-    # The release being installed decides from its own schema whether the ledger needs a copy; a
-    # release whose migrator predates that decision is copied unconditionally, as before.
-    local migration_status=0
-    if grep -q -- '--backup-if-needed' "$candidate_migration" 2>/dev/null; then
-      run_retaining_output migration-backup env -C "$REPO/bot" CONCIERGE_STATE_DIR="$STATE_DIR" "$BUN_BIN" run "$candidate_migration" --backup-if-needed \
-        || migration_status=$?
-    else
-      run_retaining_output migration-backup env CONCIERGE_STATE_DIR="$STATE_DIR" "$BUN_BIN" run "$MIGRATION_SCRIPT" --backup-only \
-        || migration_status=$?
-    fi
-    if [ "$migration_status" -ne 0 ]; then
-      DEPLOY_FAILURE_REASON="$DEPLOY_FAILURE_REASON $FAILED_COMMAND_SUMMARY"
-      return "$migration_status"
-    fi
-    migration_backup=$CAPTURED_OUTPUT
-    echo "$migration_backup"
-    MIGRATION_BACKUP_PATH=$(printf '%s\n' "$migration_backup" | jq -r '.backup_path // empty')
+    if [ "$CANDIDATE_SUPERSEDED" != "1" ]; then plan_candidate_migration; fi
     DEPLOY_FAILURE_REASON="No verified immutable last-known-good release was available for rollback."
     require_last_known_good_release
   fi
@@ -1297,22 +1337,7 @@ deploy() {
 
   if [ -n "$DEPLOY_RUN_ID" ]; then
     echo "=== prepare and activate immutable candidate release ==="
-    CURRENT_DEPLOY_STAGE=candidate-activation
-    DEPLOY_FAILURE_REASON="The immutable candidate release could not be prepared or activated."
-    if [ "$CANDIDATE_SUPERSEDED" != "1" ]; then prepare_candidate_release; fi
-    while [ "$CANDIDATE_SUPERSEDED" = "1" ]; do
-      echo "=== newer pushed main arrived before activation; rebuild candidate ==="
-      CANDIDATE_SUPERSEDED=0
-      CURRENT_DEPLOY_STAGE=git-update
-      DEPLOY_FAILURE_REASON="The newer pushed commit could not be fetched and selected."
-      checkout_deployment_commit
-      CURRENT_DEPLOY_STAGE=dependency-install
-      DEPLOY_FAILURE_REASON="The newer commit's frozen dependencies could not be installed."
-      install_candidate_dependencies
-      CURRENT_DEPLOY_STAGE=candidate-activation
-      DEPLOY_FAILURE_REASON="The newer immutable candidate could not be prepared or activated."
-      if [ "$CANDIDATE_SUPERSEDED" != "1" ]; then prepare_candidate_release; fi
-    done
+    activate_planned_candidate
     DEPLOY_FAILURE_REASON="The candidate release's service units could not be installed."
     CONTROL_SYSTEMD_DIR="$CANDIDATE_ARTIFACT_PATH/control/systemd"
     install_systemd_units
@@ -1392,10 +1417,6 @@ deploy() {
   CURRENT_DEPLOY_STAGE=candidate-restart-and-health
   DEPLOY_FAILURE_REASON="The durable verification checkpoint could not be recorded."
   record_deployment_phase verifying "{\"deployed_commit\":\"$DEPLOYED_COMMIT\"}"
-  local migration_snapshot_lock
-  DEPLOY_FAILURE_REASON="A nightly migration snapshot is still copying the ledger."
-  exec {migration_snapshot_lock}>"$STATE_DIR/.migration-snapshot.lock"
-  /usr/bin/flock -n "$migration_snapshot_lock"
   DEPLOY_FAILURE_REASON="The drained coordinator could not be stopped before schema migration."
   stop_unit "$SERVICE"
   if ! run_optional_history_cache; then
@@ -1486,6 +1507,8 @@ control_recovery_failed() {
 }
 
 recover_control() {
+  local migration_snapshot_lock
+  acquire_migration_snapshot_lock || return $?
   export CONCIERGE_RELEASE_OFFLINE=1
   local receipt prior_activation app_server_before
   DEPLOY_RUN_ID="$CONCIERGE_CONTROL_RECOVERY_RUN_ID"
@@ -1508,10 +1531,6 @@ recover_control() {
   trap 'exit 143' TERM
   trap wake_deployment_waiter USR1
   app_server_before=$(control_recovery_app_server_identity)
-  local migration_snapshot_lock
-  DEPLOY_FAILURE_REASON="A nightly migration snapshot is still copying the ledger."
-  exec {migration_snapshot_lock}>"$STATE_DIR/.migration-snapshot.lock"
-  /usr/bin/flock -n "$migration_snapshot_lock"
   recover_abandoned_gates
   CURRENT_DEPLOY_STAGE=control-recovery-drain
   claim_deployment_gate

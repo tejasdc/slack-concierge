@@ -7,10 +7,10 @@ import { basename, dirname, join } from "node:path";
 import { spawnSync } from 'node:child_process';
 import { canonicalSql } from '../src/canonical-sql';
 import { compareMigrationTable, migrationTableShape } from "../src/migration-table-schema";
-import {migrationForeignKeys, checkMigrationForeignKeys, legacySlackClaimsMigration, legacyTurnRetryMigration} from '../src/migration-check-scope';
+import {migrationForeignKeys, checkMigrationForeignKeys} from '../src/migration-check-scope';
 import { auditRecoveryFolder, migrationAuditSchema, pendingMigrationBackups, recordMigrationAudit, syncAuditPath } from "../src/migration-audit";
-import { AUTOMATIC_COPY_NAME, isVerifiedBackup, lastCompressionRatio, PINNED_MARKER, publishCompressedLedgerCopy,
-  publishSqliteBackup, pruneVerifiedBackups, restoreCompressedCopy, verifyMigrationBackup, zstdCommand } from '../src/verified-sqlite-backup';
+import { AUTOMATIC_COPY_NAME, excessVerifiedBackups, isVerifiedBackup, lastCompressionRatio, PINNED_MARKER, publishCompressedLedgerCopy,
+  publishSqliteBackup, pruneVerifiedBackups, restoreCompressedCopy, verifiedAutomaticBackups, verifyMigrationBackup, zstdCommand } from '../src/verified-sqlite-backup';
 
 /**
  * The schema this release's code builds, read from a database it creates from nothing. Run in a
@@ -27,8 +27,7 @@ function schemaShape(database: Database): SchemaShape {
     else objects[`${row.type}:${row.name}`] = canonicalSql(row.sql);
   }
   const dataMigrations = tables.ledger_data_migrations
-    ? (database.query("SELECT name FROM ledger_data_migrations WHERE name IN (?, ?)").all(
-      legacySlackClaimsMigration, legacyTurnRetryMigration) as {name: string}[]).map(row => row.name)
+    ? (database.query("SELECT name FROM ledger_data_migrations ORDER BY name").all() as {name: string}[]).map(row => row.name)
     : [];
   return { tables, objects, dataMigrations };
 }
@@ -113,6 +112,13 @@ function compareSchema(wanted: SchemaShape, have: SchemaShape) {
     changes.push(...compareMigrationTable(table, shape, present));
   }
   for (const [key, sql] of Object.entries(wanted.objects)) if (have.objects[key] !== sql) changes.push(key);
+  // The serving schema initializer removes these exact legacy shapes. Include
+  // them in the plan even when all expected columns and objects already exist.
+  if (Object.hasOwn(have.tables.turns?.columns ?? {}, "saved_origin_kind"))
+    changes.push("obsolete column turns.saved_origin_kind");
+  for (const index of ["session_communication_final", "steering_accepted_input", "session_owner_events_kind_sequence"]) {
+    if (Object.hasOwn(have.objects, `index:${index}`)) changes.push(`obsolete index ${index}`);
+  }
   for (const migration of wanted.dataMigrations) if (!have.dataMigrations.includes(migration)) changes.push(`data ${migration}`);
   return changes;
 }
@@ -130,14 +136,13 @@ const AUTOMATIC_COPIES_KEPT = 2;
 // At most 12 GiB, retaining the newest even if it exceeds the cap. Two October 23 copies
 // consume about 9 GiB; the prior 16 GiB cap retained all four and pushed root below 50 GiB free.
 const AUTOMATIC_COPY_BYTES = 12 * 1024 ** 3;
+const automaticBackupFolders = [join(stateDirectory, "backups"), auditRecoveryFolder(stateDirectory)];
 // Failed or legacy unverified names cannot evict a proven recovery copy. Prune only after
 // the replacement is verified and durably published, including when later release checks fail.
 function pruneAutomaticCopies(keep = AUTOMATIC_COPIES_KEPT): number {
   if (process.env.CONCIERGE_DEPLOYMENT_MIGRATION_BACKUP) return 0;
   const protectedPaths = pendingMigrationBackups(stateDirectory!, statePath);
-  const folders = [join(stateDirectory!, "backups"), auditRecoveryFolder(stateDirectory!)];
-  return folders.reduce((removed, folder) => removed + (existsSync(folder)
-    ? pruneVerifiedBackups(folder, keep, AUTOMATIC_COPY_BYTES, protectedPaths) : 0), 0);
+  return pruneVerifiedBackups(automaticBackupFolders, keep, AUTOMATIC_COPY_BYTES, protectedPaths);
 }
 
 /**
@@ -189,7 +194,7 @@ function retireCapturedCopies(now = Date.now()) {
     removed.push(path);
   };
   const protectedPaths = pendingMigrationBackups(stateDirectory!, statePath);
-  for (const backups of [join(stateDirectory!, "backups"), auditRecoveryFolder(stateDirectory!)]) {
+  for (const backups of automaticBackupFolders) {
     if (!existsSync(backups)) continue;
     for (const name of readdirSync(backups)) {
       if (protectedPaths.has(join(backups, name))) continue;
@@ -254,20 +259,11 @@ const COPY_MARGIN_BYTES = 10 * 1024 ** 3;
  */
 function copiesTheNewCopyEvicts(newCopyBytes: number): string[] {
   if (process.env.CONCIERGE_DEPLOYMENT_MIGRATION_BACKUP) return [];
-  const folder = dirname(backupPath);
   const protectedPaths = pendingMigrationBackups(stateDirectory!, statePath);
-  const stamp = (name: string) => Number(name.split('.')[2]);
-  const verified = readdirSync(folder).filter(name => AUTOMATIC_COPY_NAME.test(name))
-    .filter(name => !protectedPaths.has(join(folder, name)) && isVerifiedBackup(join(folder, name))).sort((a, b) => stamp(b) - stamp(a));
-  let kept = 1, bytes = newCopyBytes, full = false;
-  const evicted: string[] = [];
-  for (const name of verified) {
-    const size = statSync(join(folder, name)).size;
-    if (!full && kept < AUTOMATIC_COPIES_KEPT && bytes + size <= AUTOMATIC_COPY_BYTES) { kept++; bytes += size; continue; }
-    full = true;
-    evicted.push(name);
-  }
-  return evicted;
+  const verified = verifiedAutomaticBackups(automaticBackupFolders, protectedPaths);
+  const targetDevice = statSync(dirname(backupPath)).dev;
+  return excessVerifiedBackups(verified, AUTOMATIC_COPIES_KEPT, AUTOMATIC_COPY_BYTES, newCopyBytes)
+    .filter(path => statSync(path).dev === targetDevice);
 }
 
 function ledgerBytes() {
@@ -296,12 +292,15 @@ function requireRoomForCopy(copyBytes: number) {
   if (free < needed) {
     const folder = dirname(backupPath);
     const evicted = copiesTheNewCopyEvicts(copyBytes);
-    const reclaimable = evicted.reduce((sum, name) => sum + statSync(join(folder, name)).size, 0);
+    const reclaimable = evicted.reduce((sum, path) => {
+      const file = statSync(path);
+      return sum + (file.nlink === 1 ? file.size : 0);
+    }, 0);
     if (free + reclaimable >= needed) {
-      for (const name of evicted) {
+      for (const path of evicted) {
         // Qualification first, as the prune does: an interrupted removal cannot count a missing file.
-        rmSync(join(folder, `${name}.verified.json`), { force: true });
-        rmSync(join(folder, name), { force: true });
+        rmSync(`${path}.verified.json`, { force: true });
+        rmSync(path, { force: true });
       }
       console.error(JSON.stringify({ event: 'deployment_migration_copy_preevicted', evicted, reclaimed_bytes: reclaimable }));
       const after = statfsSync(folder);
@@ -465,13 +464,12 @@ if (backupIfNeeded) {
 const finishSchemaComparison = beginOfflinePhase('schema_comparison');
 const plan = backupOnly ? null : await schemaPlan();
 finishSchemaComparison();
+if (schemaOnly && !plan!.changes.length) {
+  console.log(JSON.stringify({ status: 'unchanged', backup_path: null }));
+  process.exit(0);
+}
 if (schemaOnly && !namedBackup) {
-  // No copy was taken because the release would change nothing. Confirm that with the coordinator
-  // stopped; if it no longer holds, copy now rather than change the schema without one.
-  if (!plan!.changes.length) {
-    console.log(JSON.stringify({ status: 'unchanged', backup_path: null }));
-    process.exit(0);
-  }
+  // The serving-phase plan had no change, but the stopped ledger now needs one.
   const finishLateBackup = beginOfflinePhase('late_backup');
   await startPinnedCopy();
   finishLateBackup();

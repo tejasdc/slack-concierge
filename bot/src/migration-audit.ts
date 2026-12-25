@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
 export type MigrationAudit = {id: string; backup_path: string; release: string | null; schema_version: number; committed_at: number};
@@ -22,28 +22,44 @@ export function schemaVersion(db: Database): number {
 
 export function recordMigrationAudit(db: Database, backup: string, release: string | null): string {
   const id = randomUUID();
-  db.query("INSERT INTO deployment_migration_audits VALUES (?, ?, ?, ?, ?)")
+  db.query("INSERT INTO deployment_migration_audits(id, backup_path, release, schema_version, committed_at) VALUES (?, ?, ?, ?, ?)")
     .run(id, resolve(backup), release, schemaVersion(db), Date.now());
   return id;
 }
 
 export function migrationAudits(db: Database): MigrationAudit[] {
   if (!db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='deployment_migration_audits'").get()) return [];
-  return db.query("SELECT * FROM deployment_migration_audits ORDER BY rowid").all() as MigrationAudit[];
+  return db.query("SELECT id, backup_path, release, schema_version, committed_at FROM deployment_migration_audits ORDER BY rowid")
+    .all() as MigrationAudit[];
 }
 
 export function pendingAudits(db: Database, state: string): MigrationAudit[] {
-  return migrationAudits(db).filter(audit => {
-    const path = join(auditReceiptFolder(state), `${audit.id}.json`);
-    if (!existsSync(path)) return true;
-    const receipt = JSON.parse(readFileSync(path, "utf8"));
-    return receipt.status !== "passed" || receipt.auditId !== audit.id;
-  });
+  const folder = auditReceiptFolder(state);
+  const certified = new Set<string>();
+  if (existsSync(folder)) {
+    for (const name of readdirSync(folder)) {
+      if (!/^certificate-[0-9a-f-]+\.json$/.test(name)) continue;
+      const {status, attempt, covered} = JSON.parse(readFileSync(join(folder, name), "utf8"));
+      if (status !== "passed" || name !== `certificate-${attempt}.json`
+          || !Array.isArray(covered) || !covered.every(id => typeof id === "string")) {
+        throw new Error(`Invalid migration audit certificate: ${name}`);
+      }
+      for (const id of covered) certified.add(id);
+    }
+  }
+  return migrationAudits(db).filter(audit => !certified.has(audit.id));
 }
 
 export function pendingMigrationBackups(state: string, source: string): ReadonlySet<string> {
   const db = new Database(source, {readonly: true});
-  try { return new Set(pendingAudits(db, state).map(audit => audit.backup_path)); }
+  try {
+    const pending = new Set(pendingAudits(db, state).map(audit => audit.backup_path));
+    // A rename can be visible before the auditor's directory sync returns. Prove
+    // it durable again on the pruner side before releasing any recovery bytes.
+    const folder = auditReceiptFolder(state);
+    if (existsSync(folder)) syncAuditPath(folder);
+    return pending;
+  }
   finally { db.close(); }
 }
 

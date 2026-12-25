@@ -7,7 +7,6 @@ import {threadOnlyReturnInputSql} from './inbox-request-root';
 import { randomUUID } from "node:crypto";
 import { lstatSync, readdirSync } from "node:fs";
 import { db, initializeLedgerSchema, offlineLedgerMigration, schemaVersionAtOpen } from "./state-database";
-import { legacySlackClaimsMigration, legacyTurnRetryMigration } from "./migration-check-scope";
 import { initializeRouterSearchIndex, projectRouterSearchSource, refreshRouterSearchTurnIdentity } from "./router-search-index";
 import { isolatedSessionThread, resolveReplySession, visibleSlackRootSql } from "./slack-thread-identity";
 import {
@@ -839,7 +838,7 @@ db.exec(`UPDATE global_pause_peer_state SET last_reached_at_ms=updated_at_ms
 // The marker and both passes commit together, including during an offline schema import.
 // Current legacy admissions claim the message in the same transaction as the turn or steering.
 db.exec(`CREATE TABLE IF NOT EXISTS ledger_data_migrations (name TEXT PRIMARY KEY NOT NULL)`);
-const slackClaimMigration = legacySlackClaimsMigration;
+const slackClaimMigration = "legacy-slack-input-claims-v1";
 if (!db.query("SELECT 1 FROM ledger_data_migrations WHERE name=?").get(slackClaimMigration)) {
   // Keep existing claims and prefer the oldest turn before considering any steering.
   db.exec(`
@@ -1174,7 +1173,7 @@ initializeSessionOwnerSchema(db, schemaVersionAtOpen, offlineLedgerMigration);
 // Preserve that intent before normalizing the old retry vocabulary. Session inputs
 // are initialized above, so this also works on checkouts with old ledger rows.
 db.transaction(() => {
-  const migration = legacyTurnRetryMigration;
+  const migration = 'legacy-turn-retryable-v1';
   if (db.query('SELECT 1 FROM ledger_data_migrations WHERE name=?').get(migration)) return;
   db.exec("UPDATE turns SET dispatch_failure_class=NULL WHERE saved_kind='banked' AND status='queued' AND dispatch_failure_class='retryable'");
   db.exec(`UPDATE turns SET dispatch_failure_class='chosen_time'

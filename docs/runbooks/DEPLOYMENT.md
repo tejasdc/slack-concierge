@@ -1424,15 +1424,17 @@ Those checks certify the structure and relationships present in the image. A lat
 valid DDL change can remove a committed schema object while leaving its audit obligation.
 The audit does not compare the image's catalog with the migration's intended catalog.
 The deployment runner and the snapshot step share a nonblocking lock. A busy copy
-refuses a concurrent deployment before it stops the coordinator. Detached checks
-continue without that lock.
+defers a concurrent deployment with status 75 before any run claim, failure
+recovery, pointer change or service stop. A superseding candidate gets its own
+backup plan before activation. Detached checks continue without the lock.
 
 New migration recovery copies live under `backups/migration-audit/`. A verified
 copy supplied by an older controller is hard-linked into that directory with its
 verification record. The separate directory protects evidence from older releases whose
 retention only scans the normal backup directory. Current eviction, pruning and off-box
 retirement skip the exact copies with outstanding obligations. The regular retention rules
-apply after the audit passes. Pending copies can exceed the automatic cap, so insufficient
+apply after the audit passes. The two locations share one retention budget for
+unprotected copies. Pending copies can exceed the automatic cap, so insufficient
 space refuses another copy. Audit code has no operation to restore the live ledger.
 
 The existing nightly schedule belongs to remote-box. Its integration invokes
@@ -1454,9 +1456,14 @@ of source WAL growth checked between SQLite backup steps. The helper flushes in 
 and rechecks the reserve during the copy and before publication. The audit
 removes the private copy after checking, and the next lock holder removes any copy left
 by a killed process. A failure keeps the recovery evidence and leaves the obligation
-pending. Attempt and per-migration receipts in `migration-audit-receipts/` record release,
-schema version, snapshot identity, completion and failures. A nightly run signals earlier
-interrupted attempts or obligations older than 36 hours even when the new audit passes.
+pending. An unverified or failed recovery copy is reported with its exact migration
+and does not prevent other migrations with verified recovery copies from being
+certified. The snapshot certifies all eligible obligations in one durable receipt.
+Retention verifies that receipt is durable before reclaiming any covered recovery
+copy. An interrupted or failed attempt cannot undo an earlier certificate. Attempt
+and certificate receipts in `migration-audit-receipts/` record release, schema version,
+snapshot identity, completion and failures. A nightly run signals earlier interrupted
+attempts or obligations older than 36 hours even when the new audit passes.
 
 The canonical connection assigns schema ownership from the actual entrypoint. Deployment
 helpers skip journal-mode changes and application/deployment schema initialization; read

@@ -3,9 +3,6 @@ import type { Database } from "bun:sqlite";
 type ForeignKey = { table: string };
 type ParentKey = { name: string; definition: string };
 
-export const legacySlackClaimsMigration = "legacy-slack-input-claims-v1";
-export const legacyTurnRetryMigration = "legacy-turn-retryable-v1";
-
 export function migrationForeignKeys(db: Database) {
   const tables = db.query("SELECT name, rootpage FROM sqlite_schema WHERE type='table' AND rootpage>0")
     .all() as {name: string; rootpage: number}[];

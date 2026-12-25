@@ -1,10 +1,10 @@
 import { strict as assert } from "node:assert";
 import { Database } from "bun:sqlite";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
-import { migrationAudits } from "../src/migration-audit";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { migrationAudits, pendingMigrationBackups, recordMigrationAudit, schemaVersion } from "../src/migration-audit";
 import { ledgerWriteResults } from "../src/ledger-write-results";
-import { publishSqliteBackup } from "../src/verified-sqlite-backup";
+import { isVerifiedBackup, pruneVerifiedBackups, publishCompressedLedgerCopy, publishSqliteBackup } from "../src/verified-sqlite-backup";
 
 const state = mkdtempSync("/tmp/concierge-schema-plan-audit-fixture-");
 const source = join(state, "state.db");
@@ -23,6 +23,28 @@ function ok(result: ReturnType<typeof run>) {
 }
 
 try {
+  const tiny = join(state, "retention-fixture.db");
+  const tinyDb = ledgerWriteResults(new Database(tiny));
+  tinyDb.exec("PRAGMA journal_mode=WAL; CREATE TABLE parent(id INTEGER PRIMARY KEY); CREATE TABLE child(id INTEGER REFERENCES parent(id))");
+  const legacy = join(state, "retention-legacy"), separated = join(state, "retention-audits");
+  mkdirSync(legacy);
+  mkdirSync(separated);
+  const retentionName = (folder: string, id: number) => join(folder, `state.pre-deployment-repair.${id}.db`);
+  const protectedCopy = retentionName(separated, 4), oldest = retentionName(legacy, 1);
+  const middle = retentionName(separated, 2), newest = retentionName(legacy, 3);
+  for (const path of [protectedCopy, oldest, middle, newest]) publishSqliteBackup(tiny, path);
+  const keep = new Set([protectedCopy]);
+  assert.equal(pruneVerifiedBackups([legacy, separated], 2, Number.MAX_SAFE_INTEGER, keep), 1);
+  assert(!existsSync(oldest) && existsSync(middle) && existsSync(newest) && existsSync(protectedCopy));
+  assert.equal(pruneVerifiedBackups([legacy, separated], 2, statSync(newest).size, keep), 1);
+  assert(!existsSync(middle) && existsSync(newest) && existsSync(protectedCopy));
+  tinyDb.exec("INSERT INTO child VALUES (99)");
+  tinyDb.close();
+  const unavailable = join(state, "publisher-failed.db.zst");
+  let pinned = false;
+  await assert.rejects(publishCompressedLedgerCopy(tiny, unavailable, 0, () => { pinned = true; }), /foreign_key_check/);
+  assert(pinned && !isVerifiedBackup(unavailable));
+
   const built = await Bun.build({entrypoints: [migrations, resolve(import.meta.dir, "audit-deployment-migration.ts")],
     outdir: state, target: "bun"});
   assert(built.success);
@@ -41,6 +63,29 @@ try {
   `);
   database.close();
   publishSqliteBackup(source, backup);
+
+  for (const [table, removed, message] of [
+    ["turns", /(?<=session_id\s+INTEGER NOT NULL) REFERENCES sessions\(id\)/i, "definition turns.session_id"],
+    ["session_inputs", /,\s*UNIQUE\(scope, action_id\)/i, "definition session_inputs"],
+  ] as const) {
+    const badState = join(state, `missing-constraint-${table}`);
+    mkdirSync(badState);
+    const launch = (...args: string[]) => Bun.spawnSync({cmd: [process.execPath, migrations, ...args],
+      env: {...env, CONCIERGE_STATE_DIR: badState}});
+    ok(launch("--empty-schema"));
+    const malformedPath = join(badState, "state.db");
+    const broken = ledgerWriteResults(new Database(malformedPath));
+    const sql = (broken.query("SELECT sql FROM sqlite_schema WHERE name=?").get(table) as {sql: string}).sql;
+    assert.match(sql, removed);
+    broken.exec(`DROP TABLE ${table}; ${sql.replace(removed, "")}`);
+    broken.close();
+    const refused = launch("--schema-only", "--backup-path", backup);
+    assert.notEqual(refused.exitCode, 0);
+    assert(refused.stderr.toString().includes(message), refused.stderr.toString());
+    const check = new Database(malformedPath, {readonly: true});
+    assert.equal(migrationAudits(check).length, 0);
+    check.close();
+  }
 
   const writer = ledgerWriteResults(new Database(source));
   // Match the owner connection: a separate worker handles durability and checkpoints.
@@ -61,13 +106,23 @@ try {
   writer.exec(`
     DROP TABLE deployment_migration_audits;
     CREATE TABLE deployment_migration_audits(
-      id TEXT PRIMARY KEY NOT NULL, backup_path TEXT NOT NULL, release TEXT,
-      schema_version INTEGER NOT NULL
+      release TEXT, schema_version INTEGER NOT NULL, id TEXT PRIMARY KEY NOT NULL,
+      backup_path TEXT NOT NULL
     );
     ALTER TABLE deployment_migration_audits ADD COLUMN committed_at INTEGER NOT NULL;
+    ALTER TABLE turns ADD COLUMN saved_origin_kind TEXT;
+    ALTER TABLE deployment_turn_reactions DROP COLUMN slack_message_ts;
   `);
+  assert.match(run(migrations, "--plan").stdout.toString(), /obsolete column turns.saved_origin_kind/);
   ok(run(migrations, "--schema-only", "--backup-path", backup));
-  assert.equal(migrationAudits(writer).length, 1);
+  const [first] = migrationAudits(writer);
+  assert(first);
+  assert.equal(first.schema_version, schemaVersion(writer));
+  assert.equal(first.release, null);
+  assert(first.backup_path.endsWith(".db"));
+  assert.equal(writer.query("SELECT 1 FROM pragma_table_info('turns') WHERE name='saved_origin_kind'").get(), null);
+  assert.deepEqual(writer.query("SELECT type, [notnull] FROM pragma_table_info('deployment_turn_reactions') WHERE name='slack_message_ts'").get(),
+    {type: "TEXT", notnull: 0});
   writer.exec("DELETE FROM deployment_migration_audits");
   writer.exec("DROP TRIGGER turns_dispatch_attempt_monotonic; CREATE TRIGGER turns_dispatch_attempt_monotonic BEFORE UPDATE ON turns BEGIN SELECT 1; END");
   const wrong = run(migrations, "--schema-only", "--backup-path", backup);
@@ -85,6 +140,16 @@ try {
   const [obligation] = migrationAudits(writer);
   assert(obligation);
   assert(!crashed.stderr.toString().includes("integrity_checks"));
+  // The actual serving schema entrance must leave the schema cookie unchanged.
+  // The outstanding orphan makes the ordinary startup-wide FK scan fail if reached.
+  const serving = join(state, "serving-schema.ts");
+  writeFileSync(serving, [
+    `await import(${JSON.stringify(resolve(import.meta.dir, "../src/state.ts"))});`,
+    `await import(${JSON.stringify(resolve(import.meta.dir, "../src/deployment-state.ts"))});`,
+  ].join("\n"));
+  const beforeServing = schemaVersion(writer);
+  ok(run(serving));
+  assert.equal(schemaVersion(writer), beforeServing);
 
   const helper = resolve(import.meta.dir, "../../scripts/diagnostic-sqlite-snapshot.py");
   const floor = join(state, "fixture-alerts.json");
@@ -110,23 +175,51 @@ try {
   assert(existsSync(obligation.backup_path));
   writer.exec("DELETE FROM turns WHERE session_id=99999; PRAGMA wal_checkpoint(TRUNCATE)");
 
-  const ongoing = Bun.spawn({cmd: [process.execPath, audit, work], env, stdout: "pipe", stderr: "pipe"});
+  recordMigrationAudit(writer, unavailable, "failed-publisher");
+  recordMigrationAudit(writer, first.backup_path, "also-healthy");
+  const auditBundle = readFileSync(audit, "utf8");
+  const certificateWrite = /^writeAuditReceipt\([^\n]*`certificate-\$\{attempt\}\.json`/m;
+  assert.match(auditBundle, certificateWrite);
+  const failedCertificate = join(state, "failed-certificate.js");
+  writeFileSync(failedCertificate, auditBundle.replace(certificateWrite, match => `throw new Error("fixture certificate EIO");\n${match}`));
+  const beforeCertificate = run(failedCertificate, work);
+  assert.notEqual(beforeCertificate.exitCode, 0);
+  assert.match(beforeCertificate.stderr.toString(), /fixture certificate EIO/);
+  assert.deepEqual(new Set(pendingMigrationBackups(state, source)),
+    new Set([obligation.backup_path, unavailable, first.backup_path]));
+  // Kill after the durable batch certificate, before the pass notice or any later work.
+  assert(auditBundle.includes('console.log(JSON.stringify({ event: "migration_audit_passed"'));
+  const cut = auditBundle.indexOf('console.log(JSON.stringify({ event: "migration_audit_passed"');
+  const crashingAudit = join(state, "crashing-audit.js");
+  writeFileSync(crashingAudit, auditBundle.slice(0, cut) + "process.kill(process.pid, 'SIGKILL');\n" + auditBundle.slice(cut));
+  const ongoing = Bun.spawn({cmd: [process.execPath, crashingAudit, work], env, stdout: "pipe", stderr: "pipe"});
   const writes: number[] = [];
   let walPeak = 0;
-  while (ongoing.exitCode === null) {
+  while (ongoing.exitCode === null && ongoing.signalCode === null) {
     const start = performance.now();
     writer.query("INSERT INTO acknowledged(receipt) VALUES (?)").run("accepted during audit");
     writes.push(performance.now() - start);
     if (existsSync(source + "-wal")) walPeak = Math.max(walPeak, statSync(source + "-wal").size);
     await Bun.sleep(5);
   }
-  assert.equal(await ongoing.exited, 0, await new Response(ongoing.stderr).text());
+  await ongoing.exited;
+  assert.equal(ongoing.signalCode, "SIGKILL", await new Response(ongoing.stderr).text());
   const maxWriteMs = Math.max(...writes);
   assert(writes.length > 10);
   assert(maxWriteMs < 250, `max write ${maxWriteMs}ms`);
   assert(walPeak < 8 * 1024 ** 2, `WAL peak ${walPeak} bytes`);
   assert.equal((writer.query("SELECT COUNT(*) AS count FROM acknowledged").get() as {count: number}).count, 1 + writes.length);
-  assert.equal(JSON.parse(readFileSync(receiptPath, "utf8")).status, "passed");
+  const pending = pendingMigrationBackups(state, source);
+  assert.deepEqual([...pending], [unavailable]);
+  // Once retention sees the certificate, it can remove either eligible recovery copy.
+  assert(pruneVerifiedBackups(dirname(first.backup_path), 1, Number.MAX_SAFE_INTEGER, pending) > 0);
+  assert(!existsSync(first.backup_path));
+  const retry = run(audit, work);
+  assert.notEqual(retry.exitCode, 0);
+  assert.match(retry.stderr.toString(), /migration_audit_recovery_unverified/);
+  assert(!retry.stdout.toString().includes("migration_audit_passed"));
+  assert.deepEqual([...pendingMigrationBackups(state, source)], [unavailable]);
+  writer.exec("DELETE FROM deployment_migration_audits WHERE release='failed-publisher'");
   writer.close();
 
   const restart = performance.now();

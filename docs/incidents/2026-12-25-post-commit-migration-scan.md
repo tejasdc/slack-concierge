@@ -28,6 +28,10 @@ checks the full structure and foreign keys on a detached, consistent SQLite snap
 The catalog gate verifies table constraints even when an existing table has all the
 expected column names. It compares column definitions by name so an additive upgrade
 can store columns in a different order than a fresh ledger.
+The deployment reserves the snapshot lock before claiming a run and replans the
+recovery copy when a newer candidate supersedes the selected one. Detached
+certification records the eligible set in a single receipt, so an interrupted
+receipt write cannot put an already certified migration back into recovery.
 
 ## Acceptance scenario
 
@@ -47,3 +51,9 @@ with a durable committed obligation, and a failed snapshot audit. They also meas
 write latency and WAL growth during the subsequent audit and verify later writes
 survive it. The fixture uses a disposable disk-floor rule. Production runs use the
 host rule and need sufficient storage before an installed check can start.
+
+Run `bash bot/scripts/deployment-preactivation-failure-fixture.sh` to exercise a
+busy snapshot lock in both publication modes and both directions of backup-plan
+supersession. The audit fixture also forces an error before certification and
+kills the auditor after certification. The retry keeps an unavailable recovery
+visible and leaves both certified migrations settled even after pruning one copy.
