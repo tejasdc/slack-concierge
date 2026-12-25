@@ -18,7 +18,7 @@ import {mkdtemp,writeFile,rm} from 'node:fs/promises';
 import {basename,join} from 'node:path';
 import {tmpdir,homedir} from 'node:os';
 import {db,getClaudePreferredModel,getSessionById,getChannel,markTurnSteeringMessageSending,markTurnSteeringMessageSent,markTurnSteeringMessageFailed,markTurnSteeringMessageAmbiguous,finalizeTurnSteeringMessageAmbiguity,updateTurnSteeringReplayText,markTurnProviderAdmissionIntended,failRunningTurnAndReleaseSession,interruptOrphanedTurn,cancelRunningTurnAndReleaseSession,claimNativeResultReconciliation,claimOrphanedDelivery,recordTurnProviderTurnId,markTurnResponseDelivered,finishDeliveredTurn,finishTurn,settleTurnDependencies,relinquishTurnDelivery,requeueProvenUnsentNativeChatGptTurn,requeueOrphanedPreAdmissionTurn,reserveCodexUnacknowledgedRecovery,codexUnacknowledgedRecovery,parseAdditionalPaths,type QueuedTurnClaimRow,type SessionRow} from './state';
-import {acceptedExecutionPayload,acceptedInputForTurn,adoptProviderConversationTitle,attachSessionSteering,bindSessionProvider,enqueueSessionInput,getAcceptedSessionInput,humanAuthored,interestRequestText,nativeRunId,providerRunnerForSession,recordRecoveredResultAttention,recordSessionEvent,recordSessionInputAttention,recoverUnsentAntigravityInputs,recoverUnsentSteeredInput,releaseEarlierWaitingInputs,releaseWaitingInputs,sessionMetadata,steeringAttemptEventId,steeringMayHaveReachedProvider,withdrawUnstartedServiceInput,stablePayload,updateSessionMetadata,type AcceptedSessionInput} from './session-inputs';
+import {acceptedExecutionPayload,acceptedInputForTurn,adoptProviderConversationTitle,attachSessionSteering,bindSessionProvider,enqueueSessionInput,getAcceptedSessionInput,humanAuthored,interestRequestText,nativeRunId,providerRunnerForSession,recordRecoveredResultAttention,recordSessionEvent,recordSessionInputAttention,recoverUnsentAntigravityInputs,recoverUnsentSteeredInput,releaseEarlierWaitingInputs,releaseWaitingInputs,sessionMetadata,steeringAttemptEventId,steeringMayHaveReachedProvider,stablePayload,updateSessionMetadata,type AcceptedSessionInput} from './session-inputs';
 import {lastLaunchedConversationHome,nativeConversationHome} from './session-runner-home';
 import {assertClaudeConversationRetryStillOwned,executeAgentTurn,type NativeTurnResult} from './turn-execution';
 import {flushPendingProviderProgressEvents} from './session-projection';
@@ -1291,21 +1291,13 @@ export class SessionExecutionHost {
       // queue: still attached to that failed attempt, or left detached by an interrupted pull.
       // Outside startup takes back only his messages; older service notices and settled agent
       // requests need their own obligation audit before anything wakes them again.
-      const unsent=db.query(`SELECT input.id,input.origin,input.request_id FROM session_inputs input
-        JOIN turn_steering_messages steering ON steering.accepted_input_id=input.id
-          AND steering.id=(SELECT MAX(latest.id) FROM turn_steering_messages latest WHERE latest.accepted_input_id=input.id)
-        WHERE input.session_id=? AND steering.status='failed' AND steering.provider_sent_at IS NULL
-          AND json_extract(input.receipt_json,'$.state') IS NULL
-          AND (?=0 OR input.origin='human')
-          AND (input.steering_id=steering.id OR input.steering_id IS NULL AND input.turn_id IS NULL)`).all(sessionId,outside?1:0) as {id:string;origin:string;request_id:string|null}[];
+      const unsent=db.query(`SELECT input.id FROM native_unsent_recovery recovery
+        CROSS JOIN session_inputs input ON input.id=recovery.input_id
+        WHERE recovery.session_id=? AND (?=0 OR input.origin='human') ORDER BY input.rowid`)
+        .all(sessionId,outside?1:0) as {id:string}[];
       for(const row of unsent) {
         const recovered=recoverUnsentSteeredInput(row.id);
         if(recovered&&recovered.session_id!==sessionId)this.pullWaitingInputs(recovered.session_id);
-        // A reminder to answer a request already answered says nothing true any more; delivering it
-        // late made the agent answer twice. Answers withdraw overdue notices the same way.
-        if(row.origin==='service'&&row.id.startsWith('question-reminder:')&&row.request_id
-          &&db.query('SELECT 1 FROM session_communication_requests WHERE request_id=? AND (prompt_answered_at_ms IS NOT NULL OR outcome IS NOT NULL)').get(row.request_id))
-          withdrawUnstartedServiceInput(recovered?.id??row.id,'Answered before this reminder was delivered.');
       }
       // The outside CLI accepts one opening message only. Recovery may restore earlier unsent
       // inputs to FIFO, but must never withdraw them to try another live delivery.
@@ -1328,15 +1320,11 @@ export class SessionExecutionHost {
   }
   /** A finished outside run has no live sender to trigger recovery. */
   recoverOutsideWaitingInputs() {
-    const sessions=db.query(`SELECT DISTINCT input.session_id FROM session_inputs input
-      JOIN sessions session ON session.id=input.session_id
-      JOIN turn_steering_messages steering ON steering.accepted_input_id=input.id
-        AND steering.id=(SELECT MAX(latest.id) FROM turn_steering_messages latest WHERE latest.accepted_input_id=input.id)
+    const sessions=db.query(`SELECT DISTINCT input.session_id FROM native_unsent_recovery recovery
+      CROSS JOIN session_inputs input ON input.id=recovery.input_id
+      CROSS JOIN sessions session ON session.id=input.session_id
       WHERE COALESCE(json_extract(session.native_metadata_json,'$.outside'),0)=1
-        AND input.origin='human'
-        AND steering.status='failed' AND steering.provider_sent_at IS NULL
-        AND json_extract(input.receipt_json,'$.state') IS NULL
-        AND (input.steering_id=steering.id OR input.steering_id IS NULL AND input.turn_id IS NULL)`).all() as {session_id:number}[];
+        AND input.origin='human'`).all() as {session_id:number}[];
     for(const row of sessions)this.pullWaitingInputs(row.session_id);
     if(sessions.length)log('info','outside_unsent_human_sessions_scanned',{sessions:sessions.length});
   }
@@ -1376,7 +1364,8 @@ export class SessionExecutionHost {
         if(input.steering_id!==null)return true;
         if(steeringMayHaveReachedProvider(input.id))return false;
         const attached=attachSessionSteering(input.id,target.turnId);
-        const steeringId=attached.steering_id!;
+        const steeringId=attached.steering_id;
+        if(steeringId===null)return false;
         // A follow-up's delivery changes mid-turn with no other owner event on it, so each
         // change is announced on that input; surfaces refresh its receipt at once instead
         // of showing it queued until their next periodic check.
@@ -1707,8 +1696,8 @@ export class SessionExecutionHost {
    * record: written means Claude's pickup decides it (during replay or later), absent means unsent.
    */
   private async settleUnsentSteering(turnId:number,execution:ExecutionRow) {
-    const rows=db.query(`SELECT steering.id,steering.status,input.id AS input_id FROM turn_steering_messages steering
-      LEFT JOIN session_inputs input ON input.steering_id=steering.id
+    const rows=db.query(`SELECT steering.id,steering.status,input.id AS input_id FROM turn_steering_messages steering INDEXED BY steering_unsettled_turn
+      LEFT JOIN session_inputs input INDEXED BY session_inputs_steering ON input.steering_id=steering.id
       WHERE steering.turn_id=? AND steering.status IN ('queued','sending')`).all(turnId) as {id:number;status:string;input_id:string|null}[];
     // 'queued' was never handed to the provider by anyone: provably unsent.
     for(const row of rows)if(row.status==='queued')markTurnSteeringMessageFailed(row.id,'Concierge restarted before this message was sent to the agent; it was never delivered.');
@@ -2136,7 +2125,8 @@ export class SessionExecutionHost {
     const current=getSessionById(session.id)!;
     const turn=db.query('SELECT provider_turn_id FROM turns WHERE id=?').get(adoption.claim.turn_id) as {provider_turn_id:string|null}|null;
     if(!current.agent_session_uuid)throw new ProviderDispatchError({message:'The Codex thread this run started is unknown; it cannot be followed.',terminalConfirmed:false,toolsUsed:[]});
-    const sending=(db.query(`SELECT input.id FROM turn_steering_messages steering JOIN session_inputs input ON input.steering_id=steering.id
+    const sending=(db.query(`SELECT input.id FROM turn_steering_messages steering INDEXED BY steering_sending_turn
+      CROSS JOIN session_inputs input INDEXED BY session_inputs_steering ON input.steering_id=steering.id
       WHERE steering.turn_id=? AND steering.status='sending'`).all(adoption.claim.turn_id) as {id:string}[]).map(row=>row.id);
     const appServerClient=adoption.processor.agentTestDedicatedCodex===true?ownerCodexAppServerClient():undefined;
     if(appServerClient)void this.testCodexClients.replace(adoption.claim.turn_id,{executionId:adoption.execution.execution_id,dispatchAttempt:adoption.claim.dispatch_attempt,

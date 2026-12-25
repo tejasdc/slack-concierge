@@ -22,6 +22,7 @@ export const PRESENTATION_CHANGE_TABLES={
   session_input_cancellations:{key:"{row}.scope || ':' || {row}.action_id",session:'{row}.session_id',input:'{row}.canceled_by_input_id'},
   session_owner_events:{key:'{row}.sequence',session:'{row}.session_id',input:'{row}.input_id',turn:'{row}.turn_id'},
   session_input_author_corrections:{key:'{row}.input_id',session:'(SELECT session_id FROM session_inputs WHERE id={row}.input_id)',input:'{row}.input_id'},
+  session_handoffs:{key:'{row}.id',session:'{row}.predecessor_session_id',targetSession:'{row}.successor_session_id'},
   session_communication_requests:{key:'{row}.request_id',session:'{row}.source_session_id',input:'{row}.source_input_id',turn:'{row}.source_turn_id',request:'{row}.request_id',targetSession:'{row}.target_session_id',targetInput:'{row}.target_input_id'},
   session_communication_events:{key:'{row}.event_id',session:'(SELECT source_session_id FROM session_communication_requests WHERE request_id={row}.request_id)',input:'{row}.accepted_input_id',request:'{row}.request_id',targetSession:'(SELECT target_session_id FROM session_communication_requests WHERE request_id={row}.request_id)'},
   session_peer_requests:{key:'{row}.request_id',session:'{row}.source_session_id',input:'{row}.source_input_id',turn:'{row}.source_turn_id',request:'{row}.request_id'},
@@ -80,6 +81,8 @@ export function initializePresentationChanges(db:Database) {
   CREATE INDEX IF NOT EXISTS presentation_changes_session ON presentation_change_log(session_id,sequence);
   CREATE INDEX IF NOT EXISTS presentation_changes_topic ON presentation_change_log(topic_id,sequence);
   CREATE INDEX IF NOT EXISTS presentation_changes_target_session ON presentation_change_log(target_session_id,sequence);
+  CREATE INDEX IF NOT EXISTS presentation_changes_inbox_lineage ON presentation_change_log(sequence)
+    WHERE source_table IN ('inbox_topic_roots','session_handoffs');
   CREATE INDEX IF NOT EXISTS presentation_sessions_channel ON sessions(slack_channel_id,id) WHERE slack_channel_id IS NOT NULL;
   CREATE TABLE IF NOT EXISTS presentation_change_epoch(
     singleton INTEGER PRIMARY KEY CHECK(singleton=1),

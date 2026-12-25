@@ -5,6 +5,7 @@ import { getAcceptedSessionInput } from './session-inputs';
 import { markRepeatingScheduleEnded, repeatingScheduleOf } from './saved-work';
 import type { SessionOwner } from './session-owner';
 import {resolveUsageHoldNoticesForSettledTurn,type UsageProvider} from './provider-usage';
+import {RETURN_REMINDERS_SINCE_MS} from './return-audit-obligations';
 
 /**
  * Whether an open request can still be answered without anyone's help, and what the owner does
@@ -24,7 +25,7 @@ import {resolveUsageHoldNoticesForSettledTurn,type UsageProvider} from './provid
  * keep only their due-time notice: they were all notified already, and reminding every old worker
  * in one deploy would wake a dozen sessions nobody is waiting on.
  */
-export const REMINDERS_SINCE_MS = 1790138700000; // 2026-09-23T04:45:00Z
+export const REMINDERS_SINCE_MS = RETURN_REMINDERS_SINCE_MS;
 
 /**
  * When an agent is first asked whether it is still waiting: a request with no answer, or a

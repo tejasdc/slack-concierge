@@ -4,8 +4,15 @@ import {SIGNIN_HOLD_SCHEMA} from './signin-hold-view';
 import {initializePresentationChanges} from './presentation-changes';
 import {initializeRunnerSchema} from './runner-leases';
 import {initializeArchiveImportObservation} from './archive-import-observation';
+import {initializeNativeUnsentRecovery} from './native-unsent-recovery';
+import {initializeStartupAttention} from './startup-attention';
+import {initializeInboxReviewReplies} from './inbox-review-replies';
+import {initializeReturnAuditObligations} from './return-audit-obligations';
 
 const identifier = (value: string) => `"${value.replaceAll('"', '""')}"`;
+
+// Earlier retained replies were already delivered through the repairing session's reply.
+export const RETAINED_WRITES_REDELIVERED_UNTIL_MS = 1790022862331;
 
 function allowAbsentAdapterFields(db: Database, table: string, names: string[]) {
   const fields = db.query(`PRAGMA table_info(${identifier(table)})`).all() as {name:string;notnull:number}[];
@@ -238,6 +245,9 @@ export function initializeSessionOwnerSchema(db: Database, schemaVersionAtOpen: 
         CREATE UNIQUE INDEX IF NOT EXISTS steering_accepted_input_live ON turn_steering_messages(accepted_input_id)
           WHERE accepted_input_id IS NOT NULL AND NOT (status='failed' AND provider_sent_at IS NULL);
         CREATE INDEX IF NOT EXISTS steering_accepted_input_attempts ON turn_steering_messages(accepted_input_id) WHERE accepted_input_id IS NOT NULL;
+        -- Retained for rollback readers from the previous release.
+        CREATE INDEX IF NOT EXISTS steering_native_unsent ON turn_steering_messages(id)
+          WHERE status='failed' AND provider_sent_at IS NULL AND accepted_input_id IS NOT NULL;
         CREATE UNIQUE INDEX IF NOT EXISTS communication_source_input ON session_communication_requests(source_input_id,action_id) WHERE source_input_id IS NOT NULL;
         -- Inbox history asks which threads each shown turn's requests named; without these every
         -- turn scanned both request tables (about 13 ms a turn, 130 ms an Inbox open, 2026-11-20).
@@ -245,6 +255,12 @@ export function initializeSessionOwnerSchema(db: Database, schemaVersionAtOpen: 
         CREATE INDEX IF NOT EXISTS session_communication_source_turn ON session_communication_requests(source_turn_id);
         CREATE INDEX IF NOT EXISTS session_inputs_human_reply ON session_inputs(id)
           WHERE origin='human' AND json_type(payload_json,'$.replyToMessage.messageId')='text';
+        CREATE INDEX IF NOT EXISTS session_inputs_inbox_review_or_reply ON session_inputs(session_id)
+          WHERE origin='human' AND kind IN ('input','create','inbox-capture')
+            AND (json_extract(payload_json,'$.review.questions') IS NOT NULL
+              OR json_extract(payload_json,'$.replyToMessage.messageId') IS NOT NULL);
+        CREATE INDEX IF NOT EXISTS session_inputs_inbox_reply_target ON session_inputs(json_extract(payload_json,'$.replyToMessage.messageId'))
+          WHERE origin='human' AND kind IN ('input','create','inbox-capture');
         CREATE INDEX IF NOT EXISTS session_inputs_lab_pending ON session_inputs(id)
           WHERE kind='lab-activation' AND json_extract(receipt_json,'$.state')='pending';
         CREATE INDEX IF NOT EXISTS session_inputs_lab_content ON session_inputs(session_id) WHERE scope='lab:invocation';
@@ -279,6 +295,8 @@ export function initializeSessionOwnerSchema(db: Database, schemaVersionAtOpen: 
           updated_at_ms INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS session_inputs_turn ON session_inputs(turn_id);
+        CREATE INDEX IF NOT EXISTS turns_recent_refusal ON turns(ended_at) WHERE status='error' AND stop_requested_at IS NULL;
+        CREATE INDEX IF NOT EXISTS session_inputs_steering ON session_inputs(steering_id,id) WHERE steering_id IS NOT NULL;
         -- Startup attention recovery starts from the two eligible populations, without reading
         -- every accepted input and its potentially large payload (27.7 s on 2026-12-20).
         CREATE INDEX IF NOT EXISTS turns_attention_recovery ON turns(id,dispatch_attempt)
@@ -409,6 +427,8 @@ export function initializeSessionOwnerSchema(db: Database, schemaVersionAtOpen: 
         CREATE INDEX IF NOT EXISTS session_owner_events_input ON session_owner_events(input_id);
         -- Whether a turn already declared its outcome is asked by turn alone; without this it read the whole ledger.
         CREATE INDEX IF NOT EXISTS session_owner_events_turn_kind ON session_owner_events(turn_id, kind) WHERE turn_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS session_owner_events_post_turn ON session_owner_events(turn_id)
+          WHERE kind='post' AND turn_id IS NOT NULL;
         -- The thread-link watermark every Inbox read checks is one seek, not a walk back through the ledger.
         -- Partial on purpose: a general (kind, sequence) index let SQLite, which has no statistics here,
         -- satisfy ORDER BY sequence through it and walk every message or Inbox event instead of seeking
@@ -416,6 +436,8 @@ export function initializeSessionOwnerSchema(db: Database, schemaVersionAtOpen: 
         -- kind='thread_link' can use this one.
         DROP INDEX IF EXISTS session_owner_events_kind_sequence;
         CREATE INDEX IF NOT EXISTS session_owner_events_thread_link ON session_owner_events(sequence) WHERE kind='thread_link';
+        CREATE INDEX IF NOT EXISTS session_owner_events_bookkeeping_topology ON session_owner_events(sequence)
+          WHERE kind IN ('thread_link','topic_route','session_route');
         -- A source message's receipt is read with every Inbox page; seek its one route directly.
         CREATE INDEX IF NOT EXISTS session_owner_events_route_source
           ON session_owner_events(json_extract(payload_json,'$.sourceMessageId'))
@@ -608,6 +630,16 @@ export function initializeSessionOwnerSchema(db: Database, schemaVersionAtOpen: 
           created_by_json TEXT NOT NULL DEFAULT '{}'
         );
         CREATE INDEX IF NOT EXISTS inbox_topics_session ON inbox_topics(session_id,state);
+        CREATE INDEX IF NOT EXISTS inbox_topics_open_recovered ON inbox_topics(topic_id,session_id)
+          WHERE recovered=1 AND state='open';
+        CREATE TABLE IF NOT EXISTS inbox_bookkeeping_reply_proof(
+          topic_id TEXT PRIMARY KEY NOT NULL,
+          input_id TEXT NOT NULL REFERENCES session_inputs(id) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS inbox_bookkeeping_verification(
+          singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+          checkpoint_json TEXT NOT NULL
+        );
         -- Areas of interest are stable, named groups above Inbox threads. A thread may
         -- belong to several areas; neighbors are explicit undirected links.
         CREATE TABLE IF NOT EXISTS inbox_areas (
@@ -834,6 +866,8 @@ export function initializeSessionOwnerSchema(db: Database, schemaVersionAtOpen: 
         CREATE INDEX IF NOT EXISTS session_peer_events_undelivered_age
           ON session_peer_events(created_at_ms,event_id)
           WHERE accepted_input_id IS NULL AND status NOT IN ('held','retained','received');
+        CREATE INDEX IF NOT EXISTS session_communication_events_pending_delivery ON session_communication_events((1))
+          WHERE status NOT IN ('received','retained');
         -- Single-row lookups the coordinator, author resolution and every live update make. Each
         -- used to read its whole table; together with the sessions table they were re-read ~50 times
         -- in 15 s while the owner sat frozen with nothing in flight (2026-10-08). Narrow and equality-
@@ -850,6 +884,10 @@ export function initializeSessionOwnerSchema(db: Database, schemaVersionAtOpen: 
         -- its rowid range instead of re-sorting every open row.
         CREATE INDEX IF NOT EXISTS session_peer_open_reconcile ON session_peer_requests(outcome) WHERE outcome IS NULL;
         CREATE INDEX IF NOT EXISTS session_peer_requests_canceled ON session_peer_requests(outcome) WHERE outcome='canceled';
+        CREATE INDEX IF NOT EXISTS session_communication_events_late_retained ON session_communication_events(status)
+          WHERE status='retained' AND created_at_ms>${RETAINED_WRITES_REDELIVERED_UNTIL_MS};
+        CREATE INDEX IF NOT EXISTS session_peer_events_late_retained ON session_peer_events(status)
+          WHERE status='retained' AND created_at_ms>${RETAINED_WRITES_REDELIVERED_UNTIL_MS};
         CREATE INDEX IF NOT EXISTS sessions_inbox ON sessions(id) WHERE json_extract(native_metadata_json,'$.inbox')=1;
         -- Session search resolves each archive hit to its imported session; without this it parsed all
         -- 5,800 sessions' metadata (11 MB of JSON) about ten times per search (2026-11-04).
@@ -915,6 +953,10 @@ export function initializeSessionOwnerSchema(db: Database, schemaVersionAtOpen: 
           AND json_extract(native_metadata_json, '$.origin') = 'imported'
           AND json_extract(native_metadata_json, '$.source.nativeId') GLOB 'conversation:c_[0-9a-f]*';`);
       initializePresentationChanges(db);
+      initializeNativeUnsentRecovery(db);
+      initializeStartupAttention(db);
+      initializeInboxReviewReplies(db);
+      initializeReturnAuditObligations(db);
       initializeRunnerSchema(db);
       initializeArchiveImportObservation(db);
       // The offline migrator checks affected foreign keys before commit and checks integrity

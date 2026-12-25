@@ -2410,6 +2410,7 @@ export class SessionPeers {
     const noticeAlreadyRetained=!!db.query('SELECT 1 FROM session_inputs WHERE id=?').get(`canceled:${requestId}`);
     const stopped=db.transaction(()=>{
       db.query('UPDATE session_peer_deliveries SET closed_at_ms=coalesce(closed_at_ms,?) WHERE request_id=?').run(this.now(),requestId);
+      withdrawUnstartedServiceInput(`question-reminder:${requestId}`,'The origin canceled the question before this reminder was delivered.');
       const stopped=cancelQueuedWithdrawnRequest(row.target_input_id);
       if(stopped)withdrawUnstartedServiceInput(`canceled:${requestId}`,'The request was withdrawn before its worker began.');
       return stopped;
