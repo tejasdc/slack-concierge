@@ -85,7 +85,7 @@ import {ProviderCapabilityUnavailableError} from './provider-policy';
 import {codexAccountSwitchReply} from './codex-account-switch-receipt';
 import { log } from './log';
 import { deliverRequestReminder } from './request-reminder-carrier';
-import { HOLD_WAKE_MS, PARKED_WAKE_MS, PARKED_WAKE_WINDOW_MS, parkedWakeText, QUIET_WAKE_MS, QUIET_WAKES_BEFORE_STALL, QUIET_WAKES_PER_WINDOW, QUIET_WAKE_WINDOW_MS, dependencySettledSince, dependencyStuck, holdWakeText, liveWatchOf, quietWakeText, requestStanding, requestThreadPostMs, requestThreadRoots, runPostedIntoRequestThread } from './request-standing';
+import { HOLD_WAKE_MS, PARKED_WAKE_MS, PARKED_WAKE_WINDOW_MS, parkedWakeText, QUIET_WAKE_MS, QUIET_WAKES_BEFORE_STALL, QUIET_WAKES_PER_WINDOW, QUIET_WAKE_WINDOW_MS, coveringRequestWatch, dependencySettledSince, dependencyStuck, holdWakeText, liveWatchOf, quietWakeText, requestStanding, requestThreadPostMs, requestThreadRoots, runPostedIntoRequestThread } from './request-standing';
 import { heldPrerequisite } from './request-prerequisite-hold';
 import { STEP_ASKS, finishedTodoRefusal, type TodoState } from './question-todos';
 import {boundSearchResponse,conceptQuery} from './search-response-boundary';
@@ -1659,23 +1659,27 @@ export class SessionCommunicationCoordinator {
         if(owed&&input.outcome!=='failed'&&!(input.outcome==='done'&&routed)
             &&!turnPostedInto(actor.session,actor.turn,owed))
             throw new Error(`This turn answers another agent's message in a thread, and its closing text never shows there. Post the answer first: sessions post --thread ${owed} --action-id <A> -- <the answer for Tejas>. Then declare the outcome.`);
-        // A turn opened by the hourly quiet wake of a thread request owes that thread a post he can read (or the request's final
-        // reply): a quiet progress reply or a bare `done` left concierge:9427 silent for hours (2026-12-23).
-        const quietWake=input.outcome!=='failed'&&actor.inputId?/^request-quiet:([^:]+):\d+/.exec(actor.inputId):null;
-        if(quietWake){
-            const open=db.query('SELECT request_id,source_session_id,thread_root_input_id FROM session_communication_requests WHERE request_id=? AND outcome IS NULL AND thread_root_input_id IS NOT NULL')
-                .get(quietWake[1]) as {request_id:string;source_session_id:number;thread_root_input_id:string}|null;
-            if(open&&!runPostedIntoRequestThread(db,open,actor.session,nativeRunId(actor.turn))){
-                const root=requestThreadRoots(db,open.request_id,open.thread_root_input_id,open.source_session_id)[0]!;
-                throw new Error(`This turn was woken because Tejas's thread has had no update and the request is still open. Post one first: sessions post --thread ${root} --keep-working --action-id <A> -- <a finding, milestone or real blocker for Tejas>. Or close the request with a final reply. Then declare the outcome (failed is always allowed).`);
-            }
-        }
         return db.transaction(()=>{
             this.actor({input_id:actor.inputId,run_id:nativeRunId(actor.turn)});
             const saved=retainSessionInput({sessionId:actor.session,scope:`communication:${actor.inputId}`,actionId:input.action_id,
                 kind:'action',origin:'agent',payload:{kind:'turn-outcome',outcome:input.outcome,text:content||null,...(quiet?{quiet}:{})},
                 sourceInputId:actor.inputId,sourceRunId:nativeRunId(actor.turn)});
             if(saved.duplicate)return {...JSON.parse(saved.input.receipt_json??'{}'),duplicate:true};
+            // A turn opened by the hourly quiet wake of a thread request owes that thread a post he can read (or the request's final
+            // reply): a quiet progress reply or a bare `done` left concierge:9427 silent for hours (2026-12-23).
+            const quietWake=input.outcome!=='failed'&&actor.inputId?/^request-quiet:([^:]+):\d+/.exec(actor.inputId):null;
+            let coveredRequestId:string|null=null;
+            if(quietWake){
+                const open=db.query('SELECT request_id,source_session_id,target_session_id,thread_root_input_id FROM session_communication_requests WHERE request_id=? AND outcome IS NULL AND thread_root_input_id IS NOT NULL')
+                    .get(quietWake[1]) as {request_id:string;source_session_id:number;target_session_id:number;thread_root_input_id:string}|null;
+                if(open?.target_session_id===actor.session&&coveringRequestWatch(db,actor.session,open.request_id,this.now()))
+                    coveredRequestId=open.request_id;
+                if(open&&!coveredRequestId&&!runPostedIntoRequestThread(db,open,actor.session,nativeRunId(actor.turn))){
+                    const root=requestThreadRoots(db,open.request_id,open.thread_root_input_id,open.source_session_id)[0]!;
+                    throw new Error(`This turn was woken because Tejas's thread has had no update and the request is still open. Post one first: sessions post --thread ${root} --keep-working --action-id <A> -- <a finding, milestone or real blocker for Tejas>. Or close the request with a final reply. Then declare the outcome (failed is always allowed).`);
+                }
+            }
+            if(coveredRequestId)db.query('UPDATE session_communication_requests SET quiet_streak_since_ms=NULL,quiet_streak_count=0 WHERE request_id=? AND outcome IS NULL').run(coveredRequestId);
             if(turnDeclaredByAction(actor.turn,actor.session,actor.inputId))
                 throw new Error('This turn already declared the outcome for this input by action.');
             let journalFailure:unknown;
@@ -4774,9 +4778,14 @@ export class SessionCommunicationCoordinator {
             this.endHold(request);
             return recheck(now + STILL_WAITING_AFTER_MS);
         }
-        // Held, or its holder waits on a watch of its own: the one hold wake comes at thirty minutes. A live watch no longer
-        // keeps the hourly thread-post wake away: a watch that fires or expires wakes the holder, but it posts nothing in his
-        // thread (2026-12-23: concierge:12233 waited a day behind its own watch without a word).
+        const covered = coveringRequestWatch(db, request.target_session_id, request.request_id, now);
+        if (covered) {
+            // The accepted partial records what will wake this request. A watch elsewhere
+            // in the same session alone cannot account for silence in this thread.
+            if (request.quiet_streak_count > 0) clearStreak();
+            this.endHold(request);
+            return recheck(Math.min(covered.deadline_ms, now + STILL_WAITING_AFTER_MS));
+        }
         const holding = standing.state === 'held' || liveWatchOf(db, request.target_session_id, request.request_id, now) !== null;
         request = holding ? this.beginHold(request, now) : this.endHold(request);
         const threadRoot = requestThreadRoots(db, request.request_id, request.thread_root_input_id!, request.source_session_id)[0]!;
