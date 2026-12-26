@@ -116,7 +116,7 @@ try {
   await tick(2*MINUTE);
   assert.deepEqual(quietInputs(quietId).map(input=>input.id),[`request-quiet:${quietId}:1`],'woken an hour after the last post he could read, though a quiet reply came in between');
   assert.equal(quietInputs(quietId)[0]!.session_id,quiet.id);
-  assert.match(wakeText(quietInputs(quietId)[0]!.id),/no update in Tejas's thread for \d+ minutes.*sessions post --thread \S+ --keep-working --action-id.*final reply/s);
+  assert.match(wakeText(quietInputs(quietId)[0]!.id),/no update in Tejas's thread for \d+ minutes.*watch with confirmed coverage.*sessions post --thread \S+ --keep-working --action-id.*final reply/s);
 
   // The wake's own turn cannot declare an outcome until it has posted into the thread.
   db.query("UPDATE turns SET status='cancelled' WHERE status='queued' AND session_id<>?").run(quiet.id);
@@ -156,19 +156,35 @@ try {
   const watchWakeTurn=run();
   assert.equal(watchWakeTurn.sessionId,expiring.id);
   assert.equal(watchWakeTurn.inputId,`request-quiet:${expiringId}:1`);
-  addWatch('watch-confirmed',expiring.id,clock+2*HOUR);
+  const {recordWatchObservation,waitForWatchObservationWorker,stopWatchObservationWorker,WATCH_GAP_MS}=await import('../src/watch-observation');
+  addWatch('watch-interrupted',expiring.id,clock+2*HOUR);
+  const interrupted=db.query("SELECT watch_id,created_at_ms,last_observed_ms,gaps_json FROM watches WHERE watch_id='watch-interrupted'").get() as Parameters<typeof recordWatchObservation>[0];
   (communication as any).stopped=false;
+  communication.reply({source:watchWakeTurn.source,action_id:'bind-interrupted-watch',request_id:expiringId,final:false,
+    text:'Waiting for the check to run.',waiting_on_watch:'watch-interrupted'});
+  await waitForWatchObservationWorker();
+  try {
+    clock+=WATCH_GAP_MS+1;
+    assert.throws(()=>communication.outcome({source:watchWakeTurn.source,action_id:'stale-watch-done',outcome:'done'}),/no update.*sessions post/);
+    await recordWatchObservation(interrupted,clock,WATCH_GAP_MS);
+    assert.throws(()=>communication.outcome({source:watchWakeTurn.source,action_id:'gapped-watch-done',outcome:'done'}),/no update.*sessions post/);
+  } finally { stopWatchObservationWorker(); }
+  assert.equal((db.query("SELECT gaps_json FROM watches WHERE watch_id='watch-interrupted'").get() as {gaps_json:string}).gaps_json,'[]',
+    'the observation worker, independently of the ledger field, owns the gap');
+  db.query("UPDATE watches SET state='cancelled' WHERE watch_id='watch-interrupted'").run();
+  addWatch('watch-confirmed',expiring.id,clock+10*MINUTE);
+  db.query('UPDATE session_communication_requests SET quiet_streak_since_ms=?,quiet_streak_count=3 WHERE request_id=?').run(clock,expiringId);
   communication.reply({source:watchWakeTurn.source,action_id:'bind-watch',request_id:expiringId,final:false,
-    text:'Waiting for the check to run.',waiting_on_watch:'watch-confirmed'});
+    text:'Waiting for the next check to run.',waiting_on_watch:'watch-confirmed'});
   const visibleBeforeQuietClose=requestThreadPostMs(db,row(expiringId));
   communication.outcome({source:watchWakeTurn.source,action_id:'watch-covered-done',outcome:'done'});
   assert.equal(requestThreadPostMs(db,row(expiringId)),visibleBeforeQuietClose);
+  assert.equal(row(expiringId).quiet_streak_count,0);
   (communication as any).stopped=true;
   endTurns(expiring.id);
+  // The ten-minute hold can expire before the next hourly reminder inspection.
   await tick(HOUR+MINUTE);
-  assert.equal(quietInputs(expiringId).length,1,'the bound watch prevents another hourly wake');
-  assert.deepEqual(holdInputs(expiringId),[]);
-  await tick(HOUR);
+  assert.equal(row(expiringId).stalled_at_ms,null);
   assert.equal(quietInputs(expiringId).length,2,'ordinary recovery resumes after the bound watch expires');
   assert.deepEqual(errors,[]);
   console.log('thread post clock fixture passed');

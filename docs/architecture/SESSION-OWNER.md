@@ -219,7 +219,9 @@ request's creation: any author's post on its root or filed anchor, a final reply
 quiet progress forward excluded (`requestThreadPostMs`). A quiet progress reply, a turn ending or a
 progress event does not move it. A live watch named on this request's accepted partial pauses
 the hourly clock and clears its no-post streak. The holder's unrelated watch alone does not
-pause the clock. The watch must still belong to the holder and have current coverage. A renewal
+pause the clock. The watch must still belong to the holder, with a recent confirmed observation
+and no recorded gap in its observation history. The owner uses the watcher's current cursor to
+check coverage, including observations recorded since the watch was accepted. A renewal
 in the named series keeps that coverage; a lost, expired or unrenewed watch returns the request to
 normal review. An already-delivered reminder rechecks current coverage when the holder declares
 its outcome, so a newly verified wait does not require another post. Otherwise the wake applies

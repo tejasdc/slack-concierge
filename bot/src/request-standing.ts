@@ -7,6 +7,7 @@ import {workingThrough,type CurrentWorker} from './topic-current-workers';
 import {latestWorkerProgress} from './worker-progress';
 import {noticeTime} from './notice-time';
 import {inboxRequestRoot,topicRouteAnchor} from './inbox-request-root';
+import {observationForWatch,WATCH_GAP_MS} from './watch-observation';
 import {unrequestedProgressPostSql} from './inbox-progress-post';
 
 /**
@@ -117,15 +118,27 @@ function dependencies(source:Database,holder:number,requestId:string):{agents:St
  * holder (many agents wait without naming it). It wakes the session when it fires, fails or expires, so a request held on
  * it is not quiet. A gap in coverage is not a live watch.
  */
-export function liveWatchOf(source:Database,holder:number,requestId:string,nowMs:number):{deadlineMs:number;label:string;named:boolean}|null{
- const row=source.query(`SELECT watch.deadline_ms,watch.condition_json,
+type WaitingWatch={watch_id:string;deadline_ms:number;condition_json:string;created_at_ms:number;
+ last_observed_ms:number|null;gaps_json:string;named:number};
+const waitingWatchesSql=`SELECT watch.watch_id,watch.deadline_ms,watch.condition_json,watch.created_at_ms,watch.last_observed_ms,watch.gaps_json,
    coalesce(watch.series_id,watch.watch_id) IN (SELECT coalesce(named.series_id,named.watch_id) FROM session_communication_events reply
     JOIN watches named ON named.watch_id=json_extract(reply.payload_json,'$.waitingOnWatch') WHERE reply.request_id=? AND reply.kind='progress') AS named
-  FROM watches watch WHERE watch.session_id=? AND watch.state IN ('accepted','observing') AND watch.deadline_ms>? AND watch.gaps_json IN ('[]','')
-  ORDER BY named DESC,watch.deadline_ms ASC LIMIT 1`).get(requestId,holder,nowMs) as {deadline_ms:number;condition_json:string;named:number}|null;
- return row?{deadlineMs:row.deadline_ms,named:!!row.named,label:/slack-concierge-deployment/.test(row.condition_json)?'a Concierge release':'something it is watching'}:null;
+  FROM watches watch WHERE watch.session_id=? AND watch.state IN ('accepted','observing') AND watch.deadline_ms>? AND watch.gaps_json IN ('[]','')`;
+
+export function liveWatchOf(source:Database,holder:number,requestId:string,nowMs:number):{deadlineMs:number;label:string}|null{
+ const row=source.query(`${waitingWatchesSql} ORDER BY named DESC,deadline_ms ASC LIMIT 1`).get(requestId,holder,nowMs) as WaitingWatch|null;
+ return row?{deadlineMs:row.deadline_ms,label:/slack-concierge-deployment/.test(row.condition_json)?'a Concierge release':'something it is watching'}:null;
 }
 
+/** Only an explicitly bound watch with confirmed current observation can replace reminders. */
+export function coveringRequestWatch(source:Database,holder:number,requestId:string,nowMs:number):WaitingWatch|undefined {
+ const watches=source.query(`SELECT * FROM (${waitingWatchesSql}) WHERE named ORDER BY deadline_ms ASC`)
+  .all(requestId,holder,nowMs) as WaitingWatch[];
+ return watches.find(watch=>{
+  const observation=observationForWatch(watch);
+  return nowMs-observation.lastObservedAt<=WATCH_GAP_MS && ['[]',''].includes(observation.gapsJson);
+ });
+}
 
 /** The standing of one open local or peer communication request, or null when it is not open. */
 export function requestStanding(source:Database,requestId:string,nowMs:number):RequestStanding|null{
@@ -228,8 +241,8 @@ const threadPostCommand=(root:string)=>`router-actions.sh sessions post --thread
  */
 export function quietWakeText(standing:RequestStanding,requestLabel:string,minutesQuiet:number,threadRoot:string):string{
  return `${requestLabel} has had no update in Tejas's thread for ${minutesQuiet} minutes and is still open. Where it stands: ${standing.text}. `
-  +`Post one now, so he can see it: ${threadPostCommand(threadRoot)}. Or close the request with a final reply (completed, failed, or hand it back). `
-  +'A quiet progress reply does not reach his thread, and ending your turn without a post is refused.';
+  +'If an active watch with confirmed coverage is already named on this request, you may end quietly. Otherwise post a useful finding, milestone or real blocker: '
+  +`${threadPostCommand(threadRoot)}. Or close the request with a final reply (completed, failed, or hand it back). Without one of these, ending your turn is refused.`;
 }
 
 /** Wording of the one wake a 30-minute hold gets; `holderTitle` is named when the wake goes to the requester. */

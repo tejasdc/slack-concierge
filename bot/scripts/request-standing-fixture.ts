@@ -40,7 +40,12 @@ const scan=async()=>{
   // The owner's own report-back reminders (a different service) are not the clock under test: withdraw them.
   db.query("UPDATE turns SET status='cancelled' WHERE status='queued' AND session_id<>1 AND id IN (SELECT turn_id FROM session_inputs WHERE id LIKE 'report-back:%' OR id LIKE 'request-reminder:%' OR id LIKE 'return:%')").run();
 };
-const tick=async(ms:number)=>{clock+=ms;await scan();};
+const tick=async(ms:number)=>{
+  clock+=ms;
+  // This scheduler fixture fast-forwards a healthy observation stream.
+  db.query("UPDATE watches SET last_observed_ms=? WHERE watch_id='watch-named'").run(clock);
+  await scan();
+};
 const endTurns=(sessionId:number)=>db.query("UPDATE turns SET status='done',ended_at=CURRENT_TIMESTAMP WHERE session_id=? AND status IN ('queued','running')").run(sessionId);
 const standing=(id:string)=>requestStanding(db,id,clock)!;
 
@@ -167,12 +172,6 @@ try {
   await tick(16*60_000);
   assert.ok(quietInputs(watchUnnamedId).length>=1);
   assert.deepEqual(quietInputs(watchNamedId),[]);
-  db.query("UPDATE watches SET gaps_json='[{\"gap\":1}]' WHERE watch_id='watch-named'").run();
-  assert.equal(standing(watchNamedId).state,'quiet','a gap in coverage is not a live watch');
-  await tick(16*60_000);
-  assert.deepEqual(quietInputs(watchNamedId),[`request-quiet:${watchNamedId}:1`],'coverage lost: ordinary recovery resumes');
-  endTurns(m.id);
-  db.query("UPDATE watches SET gaps_json='[]' WHERE watch_id='watch-named'").run();
 
   // Quiet with nothing to wait on gets its wake too; stalled says so.
   assert.equal(quietInputs(quietId)[0],`request-quiet:${quietId}:1`,'a holder with nothing to wait on is woken too');

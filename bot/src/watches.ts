@@ -25,16 +25,14 @@ import { nextRetry } from "./retry-core";
 import { RETRY_POLICIES } from "./retry-policies";
 import { providerOwnerEnvironment } from "./provider-owner-environment";
 import { forgetWatchObservation, loadWatchObservationCursors, observationForWatch, recordWatchObservation,
-  startWatchObservationWorker, stopWatchObservationWorker, waitForWatchObservationWorker } from './watch-observation';
+  startWatchObservationWorker, stopWatchObservationWorker, waitForWatchObservationWorker, WATCH_GAP_MS, WATCH_POLL_MS } from './watch-observation';
 import { executionHostsEnabled, hostProcessorSeconds, newExecutionId } from "./execution-host-client";
 import { localWatchMachine, ordinaryCommandEnvironment, runnerWatchMachine, type WatchMachine } from "./watch-machine";
 import { runnerMachineCall } from "./runner-machine-calls";
 import { releaseIncludesCommit } from "./release-watch-condition";
 import {initializeWatchCustody} from './watch-custody';
 
-export const WATCH_POLL_MS = 5_000;
-/** Three missed polls: a longer silence is a pause (a restart, a sleeping Mac) and is recorded as a gap. */
-export const WATCH_GAP_MS = 3 * WATCH_POLL_MS;
+export {WATCH_GAP_MS,WATCH_POLL_MS} from './watch-observation';
 const MIN_UNTIL_MS = 1_000;
 const MAX_UNTIL_MS = 30 * 24 * 60 * 60_000;
 const STOP_GRACE_MS = 10_000;

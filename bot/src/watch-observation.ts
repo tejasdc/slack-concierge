@@ -5,6 +5,10 @@ import { Database } from 'bun:sqlite';
 import { releaseWorkerPath } from './release-worker';
 import { log } from './log';
 
+export const WATCH_POLL_MS = 5_000;
+/** Three missed polls mark a gap in observation. */
+export const WATCH_GAP_MS = 3 * WATCH_POLL_MS;
+
 type Cursor = { watch_id: string; last_observed_ms: number; gaps_json: string };
 type WatchSeed = { watch_id: string; created_at_ms: number; last_observed_ms: number | null; gaps_json: string };
 const RESTART_MS = 1_000;
