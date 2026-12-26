@@ -85,8 +85,14 @@ using either attestation, Concierge stores the equivalent safe prefix and treats
 the error detail as unknown unless a typed connection result establishes host
 unavailability. The worker reports a connection result or an opaque
 browser selection only when the tool already reported that fact in this attempt.
-Before reporting the host unavailable, the worker starts Chrome without focus when it is not
-running and looks once more: on 2026-12-20 three renewals failed only because Chrome was closed.
+Before reporting the host unavailable, the worker checks whether Chrome is running.
+The Mac guard admits the standalone `/usr/bin/pgrep -q -x "Google Chrome"` only after
+the local Concierge owner confirms an open renewal in the active turn. Exit 0 means
+Chrome is running and exit 1 means it is absent. A refusal or another error leaves
+its state unknown. The check returns no process IDs or browser data and grants no
+app launch or browser control. The worker's separate background-launch instructions
+and recheck still depend on the existing guard. The desktop connector has its own
+availability. See the [December 26 failure record](../incidents/2026-12-26-mac-renewal-chrome-process-check-refused.md).
 For example, “The browser access host is unavailable” records host
 unavailability when no typed connection result exists. A typed current result
 takes precedence over quoted prose. A missing window alone leaves the integration

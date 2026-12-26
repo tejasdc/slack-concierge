@@ -3,9 +3,21 @@ import {macSurfaceRefusal,RETIREMENT_FILE_MENU_PROGRAM,RETIREMENT_NEW_WINDOW_PRO
 import {acceptedMachineNeed,parseMachineNeed} from '../src/machine-need';
 import {parseShell} from '../src/history-rewrite-policy';
 import {deviceQuestionNamesPhysicalPrerequisite} from '../src/agent-reachable-app-question';
+import {RENEWAL_CHROME_PROCESS_CHECK} from '../src/mac-surface-policy';
 
 const check=(command:string,need:Parameters<typeof macSurfaceRefusal>[0]['need']='',platform='darwin',toolName='Bash')=>
   macSurfaceRefusal({command,need,platform,toolName,toolInput:{command}});
+
+const renewalNeed={kind:'provider-renewal'};
+assert.equal(check(RENEWAL_CHROME_PROCESS_CHECK,renewalNeed),null);
+assert.equal(check(RENEWAL_CHROME_PROCESS_CHECK,renewalNeed,'darwin','exec_command'),null);
+for(const need of ['', 'provider-renewal', {kind:'mac-app'}, {kind:'browser-fallback'}]){
+  assert.match(check(RENEWAL_CHROME_PROCESS_CHECK,need)??'',/current provider renewal/);
+}
+assert.ok(check('pgrep -x "Google Chrome"',renewalNeed));
+assert.ok(check(RENEWAL_CHROME_PROCESS_CHECK+'; /usr/bin/open -a "Google Chrome"',renewalNeed));
+assert.ok(check(RENEWAL_CHROME_PROCESS_CHECK+' | cat',renewalNeed));
+assert.ok(check('/usr/bin/open -g -a "Google Chrome"',renewalNeed));
 
 assert.equal(parseMachineNeed('ios-native:iPhone Safari selection handles after touch').kind,'ios-native');
 assert.throws(()=>parseMachineNeed('browser:phone-size layout'));

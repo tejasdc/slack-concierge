@@ -2,6 +2,11 @@ import { parseShell } from './history-rewrite-policy';
 
 const CHROME_CONTROL=/claude[-_]in[-_]chrome/i;
 const COMPUTER_CONTROL=/cua[_-]?repl|computer[._-]?use|skycomputeruse/i;
+export const RENEWAL_CHROME_PROCESS_CHECK='/usr/bin/pgrep -q -x "Google Chrome"';
+
+export function macRenewalChromeProcessCheck(command:string|null,toolName:string):boolean {
+  return command===RENEWAL_CHROME_PROCESS_CHECK&&/^(?:bash|exec_command)$/i.test(toolName);
+}
 export const AUTHORIZED_WEB_APP='com.apple.Safari.WebApp.B2D24369-268D-4CD1-9961-C6BFB0388792';
 /**
  * Whether a recorded need names a thnkr.ing page ID besides the bundle's own ID. Computer Use
@@ -330,6 +335,9 @@ export function macSurfaceRefusal(input:{command:string|null;toolName:string;too
   const details=toolInput&&typeof toolInput==='object'?toolInput as Record<string,unknown>:{};
   const code=typeof details.code==='string'?details.code:'';
   const kind=typeof need==='string'?need:need.kind;
+  if(platform==='darwin'&&macRenewalChromeProcessCheck(command,toolName))
+    return typeof need!=='string'&&need.kind==='provider-renewal'?null
+      :'The Chrome process check requires a current provider renewal recorded by Concierge on this Mac.';
   if(platform==='darwin'&&macComputerUseCall(toolName,toolInput)
       &&restrictedWebAppTask(need,toolName,toolInput)
       &&!authorizedWebAppInspection(need,toolName,code)&&!authorizedWebAppRead(need,toolName,code)

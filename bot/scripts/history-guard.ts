@@ -44,7 +44,7 @@ import { longWaitNotice } from '../src/long-wait-notice';
 import { messagesDatabaseRefusal } from '../src/messages-database-policy';
 import { recordMessagesRead } from '../src/messages-read-log';
 import { liveStoreCopyRefusal } from '../src/live-store-copy-policy';
-import { macComputerUseCall, macSurfaceRefusal } from '../src/mac-surface-policy';
+import { macComputerUseCall, macRenewalChromeProcessCheck, macSurfaceRefusal } from '../src/mac-surface-policy';
 import { foregroundBuildRefusal } from '../src/foreground-build-policy';
 import { wholeMachineCrawlRefusal } from '../src/whole-machine-crawl-policy';
 import { liveCredentialRefusal } from '../src/live-credential-policy';
@@ -178,10 +178,12 @@ try { hook = JSON.parse((await Bun.stdin.text()) || '{}'); } catch { process.exi
 let reason: string | null = null;
 let refusedMessages = false;
 let macComputerUseAttempt = false;
+let macRenewalProcessCheckAttempt = false;
 try {
   const input = hook.tool_input ?? {};
   macComputerUseAttempt=process.platform==='darwin'&&macComputerUseCall(String(hook.tool_name??''),input);
   const command = toolCommand(input);
+  macRenewalProcessCheckAttempt=process.platform==='darwin'&&macRenewalChromeProcessCheck(command,String(hook.tool_name??''));
   reason = messagesDatabaseRefusal(command, input);
   refusedMessages = reason !== null;
   const surface={command,toolName:String(hook.tool_name??''),toolInput:input,platform:process.platform};
@@ -191,21 +193,21 @@ try {
   // a direct Mac process must not unlock desktop control by setting an environment variable. The Codex
   // hook gets no Concierge environment, so the socket is the Mac owner's fixed one. An absent owner is
   // asked again for up to 15 seconds (askOwnerForMacNeed); a missing answer keeps Computer Use refused.
-  const computerUse=!refusedMessages&&macComputerUseAttempt;
+  const needsCurrentOwner=!refusedMessages&&(macComputerUseAttempt||macRenewalProcessCheckAttempt);
   const nativeUpdate=process.platform==='darwin'&&((command??'')+' '+String(input.code??'')).includes('mac-update-ax.swift');
   const nativeFocus=process.platform==='darwin'&&((command??'')+' '+String(input.code??'')).includes('mac-focus-ax.swift');
   const liftable=reason&&!refusedMessages&&process.platform==='darwin'&&typeof hook.session_id==='string'&&hook.session_id
     &&(nativeUpdate||nativeFocus||['ios-native','mac-app'].some(kind=>macSurfaceRefusal({...surface,need:{kind}})!==reason));
-  if((liftable||computerUse||nativeUpdate||nativeFocus)&&typeof hook.session_id==='string'&&hook.session_id){
+  if((liftable||needsCurrentOwner||nativeUpdate||nativeFocus)&&typeof hook.session_id==='string'&&hook.session_id){
     const owner=await askOwnerForMacNeed(hook.session_id);
     const recorded=owner.answered?owner.need:null;
     // The environment carries only a need category. A native app action must
     // use the owner's current source-bound grant even when that category matches.
-    if((computerUse||nativeUpdate||nativeFocus)&&!owner.answered)reason=OWNER_UNREACHABLE_REFUSAL;
-    else if(computerUse||nativeUpdate||nativeFocus)reason=macSurfaceRefusal({...surface,need:recorded??''});
+    if((needsCurrentOwner||nativeUpdate||nativeFocus)&&!owner.answered)reason=OWNER_UNREACHABLE_REFUSAL;
+    else if(needsCurrentOwner||nativeUpdate||nativeFocus)reason=macSurfaceRefusal({...surface,need:recorded??''});
     else if(recorded)reason=macSurfaceRefusal({...surface,need:recorded});
   }
-  if(computerUse&&(!hook.session_id||typeof hook.session_id!=='string'))reason=macSurfaceRefusal({...surface,need:''});
+  if(needsCurrentOwner&&(!hook.session_id||typeof hook.session_id!=='string'))reason=macSurfaceRefusal({...surface,need:''});
   if(nativeUpdate&&(!hook.session_id||typeof hook.session_id!=='string'))reason=macSurfaceRefusal({...surface,need:''});
   // Claude's command folder is the hook's cwd. Codex puts the command's own folder in the hook's
   // cwd only from 0.166.0 (openai/codex #57198); 0.162 sent the session's folder and no workdir, so
@@ -242,7 +244,7 @@ try {
       }
     }
   }
-} catch { reason = macComputerUseAttempt
+} catch { reason = macComputerUseAttempt||macRenewalProcessCheckAttempt
   ? 'Mac Computer Use needs a recorded desktop-capable Mac need; the owner check could not complete.'
   : null; }
 if (refusedMessages) {
