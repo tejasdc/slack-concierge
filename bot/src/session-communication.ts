@@ -1659,26 +1659,26 @@ export class SessionCommunicationCoordinator {
         if(owed&&input.outcome!=='failed'&&!(input.outcome==='done'&&routed)
             &&!turnPostedInto(actor.session,actor.turn,owed))
             throw new Error(`This turn answers another agent's message in a thread, and its closing text never shows there. Post the answer first: sessions post --thread ${owed} --action-id <A> -- <the answer for Tejas>. Then declare the outcome.`);
-        // A turn opened by the hourly quiet wake of a thread request owes that thread a post he can read (or the request's final
-        // reply): a quiet progress reply or a bare `done` left concierge:9427 silent for hours (2026-12-23).
-        const quietWake=input.outcome!=='failed'&&actor.inputId?/^request-quiet:([^:]+):\d+/.exec(actor.inputId):null;
-        let coveredRequestId:string|null=null;
-        if(quietWake){
-            const open=db.query('SELECT request_id,source_session_id,target_session_id,thread_root_input_id FROM session_communication_requests WHERE request_id=? AND outcome IS NULL AND thread_root_input_id IS NOT NULL')
-                .get(quietWake[1]) as {request_id:string;source_session_id:number;target_session_id:number;thread_root_input_id:string}|null;
-            if(open?.target_session_id===actor.session&&coveringRequestWatch(db,actor.session,open.request_id,this.now()))
-                coveredRequestId=open.request_id;
-            if(open&&!coveredRequestId&&!runPostedIntoRequestThread(db,open,actor.session,nativeRunId(actor.turn))){
-                const root=requestThreadRoots(db,open.request_id,open.thread_root_input_id,open.source_session_id)[0]!;
-                throw new Error(`This turn was woken because Tejas's thread has had no update and the request is still open. Post one first: sessions post --thread ${root} --keep-working --action-id <A> -- <a finding, milestone or real blocker for Tejas>. Or close the request with a final reply. Then declare the outcome (failed is always allowed).`);
-            }
-        }
         return db.transaction(()=>{
             this.actor({input_id:actor.inputId,run_id:nativeRunId(actor.turn)});
             const saved=retainSessionInput({sessionId:actor.session,scope:`communication:${actor.inputId}`,actionId:input.action_id,
                 kind:'action',origin:'agent',payload:{kind:'turn-outcome',outcome:input.outcome,text:content||null,...(quiet?{quiet}:{})},
                 sourceInputId:actor.inputId,sourceRunId:nativeRunId(actor.turn)});
             if(saved.duplicate)return {...JSON.parse(saved.input.receipt_json??'{}'),duplicate:true};
+            // A turn opened by the hourly quiet wake of a thread request owes that thread a post he can read (or the request's final
+            // reply): a quiet progress reply or a bare `done` left concierge:9427 silent for hours (2026-12-23).
+            const quietWake=input.outcome!=='failed'&&actor.inputId?/^request-quiet:([^:]+):\d+/.exec(actor.inputId):null;
+            let coveredRequestId:string|null=null;
+            if(quietWake){
+                const open=db.query('SELECT request_id,source_session_id,target_session_id,thread_root_input_id FROM session_communication_requests WHERE request_id=? AND outcome IS NULL AND thread_root_input_id IS NOT NULL')
+                    .get(quietWake[1]) as {request_id:string;source_session_id:number;target_session_id:number;thread_root_input_id:string}|null;
+                if(open?.target_session_id===actor.session&&coveringRequestWatch(db,actor.session,open.request_id,this.now()))
+                    coveredRequestId=open.request_id;
+                if(open&&!coveredRequestId&&!runPostedIntoRequestThread(db,open,actor.session,nativeRunId(actor.turn))){
+                    const root=requestThreadRoots(db,open.request_id,open.thread_root_input_id,open.source_session_id)[0]!;
+                    throw new Error(`This turn was woken because Tejas's thread has had no update and the request is still open. Post one first: sessions post --thread ${root} --keep-working --action-id <A> -- <a finding, milestone or real blocker for Tejas>. Or close the request with a final reply. Then declare the outcome (failed is always allowed).`);
+                }
+            }
             if(coveredRequestId)db.query('UPDATE session_communication_requests SET quiet_streak_since_ms=NULL,quiet_streak_count=0 WHERE request_id=? AND outcome IS NULL').run(coveredRequestId);
             if(turnDeclaredByAction(actor.turn,actor.session,actor.inputId))
                 throw new Error('This turn already declared the outcome for this input by action.');

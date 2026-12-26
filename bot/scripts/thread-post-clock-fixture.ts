@@ -177,7 +177,11 @@ try {
   communication.reply({source:watchWakeTurn.source,action_id:'bind-watch',request_id:expiringId,final:false,
     text:'Waiting for the next check to run.',waiting_on_watch:'watch-confirmed'});
   const visibleBeforeQuietClose=requestThreadPostMs(db,row(expiringId));
-  communication.outcome({source:watchWakeTurn.source,action_id:'watch-covered-done',outcome:'done'});
+  const quietOutcome={source:watchWakeTurn.source,action_id:'watch-covered-done',outcome:'done' as const};
+  const receipt=communication.outcome(quietOutcome);
+  clock+=10*MINUTE;
+  assert.deepEqual(communication.outcome(quietOutcome),{...receipt,duplicate:true},
+    'an exact retry after watch expiry returns the accepted outcome');
   assert.equal(requestThreadPostMs(db,row(expiringId)),visibleBeforeQuietClose);
   assert.equal(row(expiringId).quiet_streak_count,0);
   (communication as any).stopped=true;
