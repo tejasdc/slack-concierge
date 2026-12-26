@@ -119,8 +119,8 @@ function dependencies(source:Database,holder:number,requestId:string):{agents:St
  * it is not quiet. A gap in coverage is not a live watch.
  */
 type WaitingWatch={watch_id:string;deadline_ms:number;condition_json:string;created_at_ms:number;
- last_observed_ms:number|null;gaps_json:string;named:number};
-const waitingWatchesSql=`SELECT watch.watch_id,watch.deadline_ms,watch.condition_json,watch.created_at_ms,watch.last_observed_ms,watch.gaps_json,
+ last_observed_ms:number|null;gaps_json:string;named:number;renew_ms:number|null};
+const waitingWatchesSql=`SELECT watch.watch_id,watch.deadline_ms,watch.condition_json,watch.created_at_ms,watch.last_observed_ms,watch.gaps_json,watch.renew_ms,
    coalesce(watch.series_id,watch.watch_id) IN (SELECT coalesce(named.series_id,named.watch_id) FROM session_communication_events reply
     JOIN watches named ON named.watch_id=json_extract(reply.payload_json,'$.waitingOnWatch') WHERE reply.request_id=? AND reply.kind='progress') AS named
   FROM watches watch WHERE watch.session_id=? AND watch.state IN ('accepted','observing') AND watch.deadline_ms>? AND watch.gaps_json IN ('[]','')`;
@@ -130,14 +130,25 @@ export function liveWatchOf(source:Database,holder:number,requestId:string,nowMs
  return row?{deadlineMs:row.deadline_ms,label:/slack-concierge-deployment/.test(row.condition_json)?'a Concierge release':'something it is watching'}:null;
 }
 
-/** Only an explicitly bound watch with confirmed current observation can replace reminders. */
-export function coveringRequestWatch(source:Database,holder:number,requestId:string,nowMs:number):WaitingWatch|undefined {
+/**
+ * A named renewal will still report a fire or expiry even when the previous
+ * observation interval cannot be proved. Preserve that distinction for recovery.
+ */
+export function requestWatchWait(source:Database,holder:number,requestId:string,nowMs:number):
+ {confirmedDeadlineMs?:number;interruptedDeadlineMs?:number}|undefined {
  const watches=source.query(`SELECT * FROM (${waitingWatchesSql}) WHERE named ORDER BY deadline_ms ASC`)
   .all(requestId,holder,nowMs) as WaitingWatch[];
- return watches.find(watch=>{
+ let confirmedDeadlineMs:number|undefined;
+ let interruptedDeadlineMs:number|undefined;
+ for(const watch of watches){
   const observation=observationForWatch(watch);
-  return nowMs-observation.lastObservedAt<=WATCH_GAP_MS && ['[]',''].includes(observation.gapsJson);
- });
+  if(nowMs-observation.lastObservedAt<=WATCH_GAP_MS && ['[]',''].includes(observation.gapsJson))
+   confirmedDeadlineMs??=watch.deadline_ms;
+  else if(watch.renew_ms!==null)
+   interruptedDeadlineMs??=watch.deadline_ms;
+ }
+ if(confirmedDeadlineMs!==undefined||interruptedDeadlineMs!==undefined)
+  return {confirmedDeadlineMs,interruptedDeadlineMs};
 }
 
 /** The standing of one open local or peer communication request, or null when it is not open. */
@@ -241,7 +252,7 @@ const threadPostCommand=(root:string)=>`router-actions.sh sessions post --thread
  */
 export function quietWakeText(standing:RequestStanding,requestLabel:string,minutesQuiet:number,threadRoot:string):string{
  return `${requestLabel} has had no update in Tejas's thread for ${minutesQuiet} minutes and is still open. Where it stands: ${standing.text}. `
-  +'If an active watch with confirmed coverage is already named on this request, you may end quietly. Otherwise post a useful finding, milestone or real blocker: '
+  +'If a confirmed watch or active renewing series is already named on this request, you may end quietly. Otherwise post a useful finding, milestone or real blocker: '
   +`${threadPostCommand(threadRoot)}. Or close the request with a final reply (completed, failed, or hand it back). Without one of these, ending your turn is refused.`;
 }
 
