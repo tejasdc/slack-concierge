@@ -34,7 +34,9 @@ worker is its target; an ordinary agent request cannot claim it. See the
 That admission remains available while the exact renewal request is open in the
 worker's running turn, even if a later budget or progress input joins the turn.
 The guard checks request custody again for each Computer Use call; an ordinary
-Mac browser request cannot claim the renewal exception. The worker can inspect
+Mac browser request cannot claim the renewal exception. The guard checks the same
+live custody before the worker's [fixed Chrome process check](../runbooks/CLAUDE-SIGNIN-APPROVAL.md#reading-a-failed-renewals-browser-evidence).
+The worker can inspect
 its local outside-agent renewal with the same `sessions get` command it uses for
 peer requests, while the request remains owed until an explicit final reply.
 For Tejas's directly authorized, already-open thnkr.ing Safari web app and old-page

@@ -7,6 +7,7 @@ import { signInWorkerActionId } from "./signin-hold-view";
 import { isRenewalWindowUnavailable, preauthFailure, readRenewalDesktop, renewalDiagnosticInstructions } from "./signin-renewal-diagnostic";
 import { macClaudeHomeSignIn } from "./claude-account-facts";
 import { readClaudeHomeProvenAt } from "./provider-account-selection";
+import { RENEWAL_CHROME_PROCESS_CHECK } from "./mac-surface-policy";
 
 /**
  * An account whose sign-in on this server has expired, Claude or Codex, is renewed by the Mac's
@@ -399,7 +400,7 @@ export function signInWorkerText(provider: RenewableProvider, account: string, l
     + `The tool guard decides whether this request has access. If discovery is refused or fails, report what the tool returned. `
     + `Only say the browser host is unavailable when the tool reports that result. `
     // 2026-12-20: Chrome was simply not running, and three renewals failed as "host unavailable".
-    + `If it reports the browser host unavailable and Chrome is not running (\`pgrep -x "Google Chrome"\` finds nothing), start it without taking focus `
+    + `If it reports the browser host unavailable, run \`${RENEWAL_CHROME_PROCESS_CHECK}\` as a standalone shell call. Exit 0 means Chrome is running. Only exit 1 means Chrome is absent. A refusal or other failure means its state is unknown. If Chrome is absent, start it without taking focus `
     + `(\`open -g -a "Google Chrome"\`), wait ten seconds and list browser connections once more before giving up. `
     + `${begin}Keep the link and the code out of every message, `
     + `file and reply. Before you switch ${site}'s account, note which account Chrome was signed in to there; when you finish or give up, `
