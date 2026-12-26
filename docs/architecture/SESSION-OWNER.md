@@ -222,9 +222,13 @@ the hourly clock and clears its no-post streak. The holder's unrelated watch alo
 pause the clock. The watch must still belong to the holder, with a recent confirmed observation
 and no recorded gap in its observation history. The owner uses the watcher's current cursor to
 check coverage, including observations recorded since the watch was accepted. A renewal
-in the named series keeps that coverage; a lost, expired or unrenewed watch returns the request to
-normal review. An already-delivered reminder rechecks current coverage when the holder declares
-its outcome, so a newly verified wait does not require another post. Otherwise the wake applies
+in the named series keeps the binding, without another partial. If observations are interrupted
+but the holder still has an active named renewing series, that series still owns its next wake.
+The first sustained gap gets one quiet recovery check through the hold clock. It asks for a real
+finding or blocker and does not require a thread post. A series with no active successor, or
+a one-shot watch without coverage, returns to normal review. An already-delivered reminder
+checks the same wait when the holder declares its outcome, so an active named series
+does not require another post. Otherwise the wake applies
 when the standing is `waiting`, `quiet` or `held`; a turn running now (`working`) is left alone,
 and a web chat holder is never woken. The owner admits one service input to the holder under
 `request-quiet:<requestId>:<n>` through the carrier that follows handoffs, and records
@@ -239,8 +243,8 @@ three hourly reminders") so the Inbox router reassigns it; the count lives on th
 began, when a request the holder was waiting on settles, or when the holder is seen working. A wait on
 something itself stuck is woken at once and then every 15 minutes.
 
-A request held for 30 minutes, or whose holder waits 30 minutes on a watch that is not named on
-the request, gets exactly one
+A request held for 30 minutes, or whose holder waits 30 minutes on an unnamed watch or a named
+renewing series with interrupted coverage, gets exactly one
 hold wake per hold episode (`HOLD_WAKE_MS`; `hold_since_ms` and `hold_woken_at_ms` on the request row,
 cleared when the request is seen neither held nor watching, so a later hold wakes once again), under
 `request-hold:<requestId>:<n>`. A holder waiting on its own watch receives it; a holder whose next turn is

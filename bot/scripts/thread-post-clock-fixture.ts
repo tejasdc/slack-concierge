@@ -4,7 +4,7 @@
 // one, that a hold of thirty minutes gets exactly one wake per episode, and that neither wake rings his phone.
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
-import {mkdtempSync,rmSync} from 'node:fs';
+import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {REQUEST_STANDING_TEST_AUTHORIZATION} from '../src/test-authorizations';
@@ -116,7 +116,7 @@ try {
   await tick(2*MINUTE);
   assert.deepEqual(quietInputs(quietId).map(input=>input.id),[`request-quiet:${quietId}:1`],'woken an hour after the last post he could read, though a quiet reply came in between');
   assert.equal(quietInputs(quietId)[0]!.session_id,quiet.id);
-  assert.match(wakeText(quietInputs(quietId)[0]!.id),/no update in Tejas's thread for \d+ minutes.*watch with confirmed coverage.*sessions post --thread \S+ --keep-working --action-id.*final reply/s);
+  assert.match(wakeText(quietInputs(quietId)[0]!.id),/no update in Tejas's thread for \d+ minutes.*active renewing series.*sessions post --thread \S+ --keep-working --action-id.*final reply/s);
 
   // The wake's own turn cannot declare an outcome until it has posted into the thread.
   db.query("UPDATE turns SET status='cancelled' WHERE status='queued' AND session_id<>?").run(quiet.id);
@@ -156,7 +156,7 @@ try {
   const watchWakeTurn=run();
   assert.equal(watchWakeTurn.sessionId,expiring.id);
   assert.equal(watchWakeTurn.inputId,`request-quiet:${expiringId}:1`);
-  const {recordWatchObservation,waitForWatchObservationWorker,stopWatchObservationWorker,WATCH_GAP_MS}=await import('../src/watch-observation');
+  const {recordWatchObservation,startWatchObservationWorker,waitForWatchObservationWorker,stopWatchObservationWorker,WATCH_GAP_MS}=await import('../src/watch-observation');
   addWatch('watch-interrupted',expiring.id,clock+2*HOUR);
   const interrupted=db.query("SELECT watch_id,created_at_ms,last_observed_ms,gaps_json FROM watches WHERE watch_id='watch-interrupted'").get() as Parameters<typeof recordWatchObservation>[0];
   (communication as any).stopped=false;
@@ -190,6 +190,61 @@ try {
   await tick(HOUR+MINUTE);
   assert.equal(row(expiringId).stalled_at_ms,null);
   assert.equal(quietInputs(expiringId).length,2,'ordinary recovery resumes after the bound watch expires');
+  // The actual file watcher renews twice from one binding. The last lease then
+  // sees the same kind of observation interruption as the reported incident.
+  db.query("UPDATE turns SET status='cancelled' WHERE status='queued' AND session_id<>?").run(expiring.id);
+  const oldReminder=run();
+  assert.equal(oldReminder.inputId,`request-quiet:${expiringId}:2`);
+  const {registerWatch,runWatchTick,cancelWatch}=await import('../src/watches');
+  const path=join(scratch,'renewal-marker');
+  writeFileSync(path,'baseline');
+  const named=await registerWatch({kind:'file',path,until:'3h',renew:true,sessionId:expiring.id,
+    originInputId:oldReminder.inputId,originRunId:oldReminder.source.run_id,actionId:'renew-test'},clock);
+  (communication as any).stopped=false;
+  communication.reply({source:oldReminder.source,action_id:'bind-renewing-watch',request_id:expiringId,final:false,
+    text:'The file watch will wake me.',waiting_on_watch:named.watch.id});
+  const watchTick=()=>runWatchTick({admit:()=>{},stateDir:scratch,routerBotDir:()=>scratch},clock);
+  startWatchObservationWorker();
+  await waitForWatchObservationWorker();
+  try {
+    let lastId=named.watch.id;
+    for(const text of ['first change','second change']){
+      clock+=1000;
+      writeFileSync(path,text);
+      await watchTick();
+      const successor=db.query("SELECT watch_id FROM watches WHERE series_id=? AND state='accepted'").get(named.watch.id) as {watch_id:string};
+      assert.notEqual(successor.watch_id,lastId);
+      lastId=successor.watch_id;
+    }
+    clock+=WATCH_GAP_MS+1;
+    await watchTick();
+    const before=requestThreadPostMs(db,row(expiringId));
+    communication.outcome({source:oldReminder.source,action_id:'quiet-renewing-outcome',outcome:'done'});
+    assert.equal(requestThreadPostMs(db,row(expiringId)),before);
+    (communication as any).stopped=true;
+    endTurns(expiring.id);
+    (communication as any).quietChecks.clear();
+    await tick(0);
+    await tick(HOUR+MINUTE);
+    assert.equal(quietInputs(expiringId).length,2,'a renewed series with a gap never demands a progress post');
+    const [recovery]=holdInputs(expiringId);
+    assert.ok(recovery);
+    assert.match(wakeText(recovery.id),/gap in its named renewing watch.*finish quietly/s);
+    db.query("UPDATE turns SET status='cancelled' WHERE status='queued' AND session_id<>?").run(expiring.id);
+    const recoveryTurn=run();
+    assert.equal(recoveryTurn.inputId,recovery.id);
+    await tick(16*MINUTE);
+    (communication as any).stopped=false;
+    communication.outcome({source:recoveryTurn.source,action_id:'quiet-recovery-outcome',outcome:'done'});
+    (communication as any).stopped=true;
+    endTurns(expiring.id);
+    await tick(HOUR+MINUTE);
+    assert.equal(quietInputs(expiringId).length,2);
+    assert.equal(holdInputs(expiringId).length,1,'the recovery wake does not create its own new hold episode');
+    cancelWatch(expiring.id,named.watch.id,clock);
+    await tick(16*MINUTE);
+    assert.equal(quietInputs(expiringId).length,3,'without a successor room for ordinary recovery returns');
+  } finally { stopWatchObservationWorker(); }
   assert.deepEqual(errors,[]);
   console.log('thread post clock fixture passed');
 } finally {

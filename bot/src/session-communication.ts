@@ -85,7 +85,7 @@ import {ProviderCapabilityUnavailableError} from './provider-policy';
 import {codexAccountSwitchReply} from './codex-account-switch-receipt';
 import { log } from './log';
 import { deliverRequestReminder } from './request-reminder-carrier';
-import { HOLD_WAKE_MS, PARKED_WAKE_MS, PARKED_WAKE_WINDOW_MS, parkedWakeText, QUIET_WAKE_MS, QUIET_WAKES_BEFORE_STALL, QUIET_WAKES_PER_WINDOW, QUIET_WAKE_WINDOW_MS, coveringRequestWatch, dependencySettledSince, dependencyStuck, holdWakeText, liveWatchOf, quietWakeText, requestStanding, requestThreadPostMs, requestThreadRoots, runPostedIntoRequestThread } from './request-standing';
+import { HOLD_WAKE_MS, PARKED_WAKE_MS, PARKED_WAKE_WINDOW_MS, parkedWakeText, QUIET_WAKE_MS, QUIET_WAKES_BEFORE_STALL, QUIET_WAKES_PER_WINDOW, QUIET_WAKE_WINDOW_MS, requestWatchWait, dependencySettledSince, dependencyStuck, holdWakeText, liveWatchOf, quietWakeText, requestStanding, requestThreadPostMs, requestThreadRoots, runPostedIntoRequestThread } from './request-standing';
 import { heldPrerequisite } from './request-prerequisite-hold';
 import { STEP_ASKS, finishedTodoRefusal, type TodoState } from './question-todos';
 import {boundSearchResponse,conceptQuery} from './search-response-boundary';
@@ -1668,18 +1668,18 @@ export class SessionCommunicationCoordinator {
             // A turn opened by the hourly quiet wake of a thread request owes that thread a post he can read (or the request's final
             // reply): a quiet progress reply or a bare `done` left concierge:9427 silent for hours (2026-12-23).
             const quietWake=input.outcome!=='failed'&&actor.inputId?/^request-quiet:([^:]+):\d+/.exec(actor.inputId):null;
-            let coveredRequestId:string|null=null;
+            let waitingRequestId:string|null=null;
             if(quietWake){
                 const open=db.query('SELECT request_id,source_session_id,target_session_id,thread_root_input_id FROM session_communication_requests WHERE request_id=? AND outcome IS NULL AND thread_root_input_id IS NOT NULL')
                     .get(quietWake[1]) as {request_id:string;source_session_id:number;target_session_id:number;thread_root_input_id:string}|null;
-                if(open?.target_session_id===actor.session&&coveringRequestWatch(db,actor.session,open.request_id,this.now()))
-                    coveredRequestId=open.request_id;
-                if(open&&!coveredRequestId&&!runPostedIntoRequestThread(db,open,actor.session,nativeRunId(actor.turn))){
+                if(open?.target_session_id===actor.session&&requestWatchWait(db,actor.session,open.request_id,this.now()))
+                    waitingRequestId=open.request_id;
+                if(open&&!waitingRequestId&&!runPostedIntoRequestThread(db,open,actor.session,nativeRunId(actor.turn))){
                     const root=requestThreadRoots(db,open.request_id,open.thread_root_input_id,open.source_session_id)[0]!;
                     throw new Error(`This turn was woken because Tejas's thread has had no update and the request is still open. Post one first: sessions post --thread ${root} --keep-working --action-id <A> -- <a finding, milestone or real blocker for Tejas>. Or close the request with a final reply. Then declare the outcome (failed is always allowed).`);
                 }
             }
-            if(coveredRequestId)db.query('UPDATE session_communication_requests SET quiet_streak_since_ms=NULL,quiet_streak_count=0 WHERE request_id=? AND outcome IS NULL').run(coveredRequestId);
+            if(waitingRequestId)db.query('UPDATE session_communication_requests SET quiet_streak_since_ms=NULL,quiet_streak_count=0 WHERE request_id=? AND outcome IS NULL').run(waitingRequestId);
             if(turnDeclaredByAction(actor.turn,actor.session,actor.inputId))
                 throw new Error('This turn already declared the outcome for this input by action.');
             let journalFailure:unknown;
@@ -4774,19 +4774,22 @@ export class SessionCommunicationCoordinator {
         // A turn running now is a continuation and starts the count again. The wake's own turn is not: otherwise every wake
         // would reset the bound it is counted against.
         if (standing.state === 'working') {
-            if (request.quiet_streak_count > 0 && !this.onlyQuietWakeLive(request)) clearStreak();
-            this.endHold(request);
+            const reminderTurn = this.onlyQuietWakeLive(request);
+            if (request.quiet_streak_count > 0 && !reminderTurn) clearStreak();
+            if (!reminderTurn || requestWatchWait(db, request.target_session_id, request.request_id, now)?.coverage !== 'interrupted')
+                this.endHold(request);
             return recheck(now + STILL_WAITING_AFTER_MS);
         }
-        const covered = coveringRequestWatch(db, request.target_session_id, request.request_id, now);
-        if (covered) {
+        const wait = requestWatchWait(db, request.target_session_id, request.request_id, now);
+        if (wait?.coverage === 'confirmed') {
             // The accepted partial records what will wake this request. A watch elsewhere
             // in the same session alone cannot account for silence in this thread.
             if (request.quiet_streak_count > 0) clearStreak();
             this.endHold(request);
-            return recheck(Math.min(covered.deadline_ms, now + STILL_WAITING_AFTER_MS));
+            return recheck(Math.min(wait.deadlineMs, now + STILL_WAITING_AFTER_MS));
         }
-        const holding = standing.state === 'held' || liveWatchOf(db, request.target_session_id, request.request_id, now) !== null;
+        const interrupted = wait?.coverage === 'interrupted';
+        const holding = interrupted || standing.state === 'held' || liveWatchOf(db, request.target_session_id, request.request_id, now) !== null;
         request = holding ? this.beginHold(request, now) : this.endHold(request);
         const threadRoot = requestThreadRoots(db, request.request_id, request.thread_root_input_id!, request.source_session_id)[0]!;
         let holdDue = Infinity;
@@ -4795,11 +4798,14 @@ export class SessionCommunicationCoordinator {
         if (holding && request.hold_woken_at_ms === null) {
             holdDue = request.hold_since_ms! + HOLD_WAKE_MS;
             if (now >= holdDue) {
-                const sent = this.sendHoldWake(request, standing, threadRoot, now);
+                const sent = this.sendHoldWake(request, standing, threadRoot, now, interrupted);
                 if (sent !== 'sent') return recheck(sent);
                 return recheck(now + STILL_WAITING_AFTER_MS);
             }
         }
+        // The series still owns its next wake. Its one recovery check can diagnose
+        // the gap without asking the worker for another thread post each hour.
+        if (interrupted) return again(Math.min(wait.deadlineMs, now + STILL_WAITING_AFTER_MS));
         const lastPost = requestThreadPostMs(db, request);
         // A post he can read that came after the streak began is the only word that starts the count again, besides a dependency that settled.
         if (request.quiet_streak_since_ms !== null && request.quiet_streak_count > 0
@@ -4866,7 +4872,7 @@ export class SessionCommunicationCoordinator {
      * turn is held would only queue the wake behind the same limit, so its requester gets it and the holder is named.
      * Returns 'sent', or the time to look again.
      */
-    private sendHoldWake(request: RequestRow, standing: ReturnType<typeof requestStanding> & {}, threadRoot: string, now: number): 'sent' | number {
+    private sendHoldWake(request: RequestRow, standing: ReturnType<typeof requestStanding> & {}, threadRoot: string, now: number, interrupted: boolean): 'sent' | number {
         const holder = getSessionById(request.target_session_id);
         const toRequester = standing.state === 'held';
         const recipient = toRequester ? getSessionById(request.source_session_id) : holder;
@@ -4880,7 +4886,9 @@ export class SessionCommunicationCoordinator {
         try {
             deliverRequestReminder({ eventId: '', identity: `request-hold:${request.request_id}:${sent + 1}`, acceptedInputId: null, sourceSessionId: recipient.id,
                 sourceInputId, sourceRunId: nativeRunId(accepted.turn_id), requestId: request.request_id,
-                text: holdWakeText(standing, requestLabel(request.payload_json), Math.round((now - request.hold_since_ms!) / 60_000), threadRoot, toRequester ? standing.holder.title : null), owner: this.dependencies.owner! });
+                text: interrupted
+                    ? `${requestLabel(request.payload_json)} has a gap in its named renewing watch. The series is still active and will report when it fires or expires. Check whether the missing observations need recovery. Post only a useful finding or real blocker; otherwise finish quietly.`
+                    : holdWakeText(standing, requestLabel(request.payload_json), Math.round((now - request.hold_since_ms!) / 60_000), threadRoot, toRequester ? standing.holder.title : null), owner: this.dependencies.owner! });
             db.query('UPDATE session_communication_requests SET hold_woken_at_ms=? WHERE request_id=? AND outcome IS NULL').run(now, request.request_id);
             this.quietWakeTimes!.push(now);
             log('info', 'session_request_hold_wake', { request_id: request.request_id, recipient_session_id: `concierge:${recipient.id}`, number: sent + 1, standing: standing.state });
