@@ -150,6 +150,26 @@ try {
   assert.deepEqual(quietInputs(expiringId).map(input=>({id:input.id,session:input.session_id})),[{id:`request-quiet:${expiringId}:1`,session:expiring.id}],'the holder is woken after its watch expired');
 
   assert.equal(phoneNotices(),noticesBefore,'neither wake created a phone notification or a notify-me');
+  // A reminder may already have reached the agent when the wait is recorded.
+  // Its outcome uses current coverage, so entering the watch wait needs no post.
+  db.query("UPDATE turns SET status='cancelled' WHERE status='queued' AND session_id<>?").run(expiring.id);
+  const watchWakeTurn=run();
+  assert.equal(watchWakeTurn.sessionId,expiring.id);
+  assert.equal(watchWakeTurn.inputId,`request-quiet:${expiringId}:1`);
+  addWatch('watch-confirmed',expiring.id,clock+2*HOUR);
+  (communication as any).stopped=false;
+  communication.reply({source:watchWakeTurn.source,action_id:'bind-watch',request_id:expiringId,final:false,
+    text:'Waiting for the check to run.',waiting_on_watch:'watch-confirmed'});
+  const visibleBeforeQuietClose=requestThreadPostMs(db,row(expiringId));
+  communication.outcome({source:watchWakeTurn.source,action_id:'watch-covered-done',outcome:'done'});
+  assert.equal(requestThreadPostMs(db,row(expiringId)),visibleBeforeQuietClose);
+  (communication as any).stopped=true;
+  endTurns(expiring.id);
+  await tick(HOUR+MINUTE);
+  assert.equal(quietInputs(expiringId).length,1,'the bound watch prevents another hourly wake');
+  assert.deepEqual(holdInputs(expiringId),[]);
+  await tick(HOUR);
+  assert.equal(quietInputs(expiringId).length,2,'ordinary recovery resumes after the bound watch expires');
   assert.deepEqual(errors,[]);
   console.log('thread post clock fixture passed');
 } finally {

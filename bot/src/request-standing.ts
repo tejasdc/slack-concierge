@@ -117,13 +117,13 @@ function dependencies(source:Database,holder:number,requestId:string):{agents:St
  * holder (many agents wait without naming it). It wakes the session when it fires, fails or expires, so a request held on
  * it is not quiet. A gap in coverage is not a live watch.
  */
-export function liveWatchOf(source:Database,holder:number,requestId:string,nowMs:number):{deadlineMs:number;label:string}|null{
+export function liveWatchOf(source:Database,holder:number,requestId:string,nowMs:number):{deadlineMs:number;label:string;named:boolean}|null{
  const row=source.query(`SELECT watch.deadline_ms,watch.condition_json,
    coalesce(watch.series_id,watch.watch_id) IN (SELECT coalesce(named.series_id,named.watch_id) FROM session_communication_events reply
     JOIN watches named ON named.watch_id=json_extract(reply.payload_json,'$.waitingOnWatch') WHERE reply.request_id=? AND reply.kind='progress') AS named
   FROM watches watch WHERE watch.session_id=? AND watch.state IN ('accepted','observing') AND watch.deadline_ms>? AND watch.gaps_json IN ('[]','')
-  ORDER BY named DESC,watch.deadline_ms ASC LIMIT 1`).get(requestId,holder,nowMs) as {deadline_ms:number;condition_json:string}|null;
- return row?{deadlineMs:row.deadline_ms,label:/slack-concierge-deployment/.test(row.condition_json)?'a Concierge release':'something it is watching'}:null;
+  ORDER BY named DESC,watch.deadline_ms ASC LIMIT 1`).get(requestId,holder,nowMs) as {deadline_ms:number;condition_json:string;named:number}|null;
+ return row?{deadlineMs:row.deadline_ms,named:!!row.named,label:/slack-concierge-deployment/.test(row.condition_json)?'a Concierge release':'something it is watching'}:null;
 }
 
 

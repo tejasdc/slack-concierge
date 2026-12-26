@@ -152,21 +152,26 @@ try {
   endTurns(j.id);await tick(61*60_000);
   assert.equal(streakOf().count,1);assert.equal(stalledAt(resetId),null);
 
-  // A live watch no longer keeps the hourly thread-post wake away (2026-12-23: a holder waited a day behind its own watch):
-  // its holder gets one hold wake at thirty minutes and the hourly wake like any other. Standing still reads `waiting`.
+  // The confirmed request dependency earns silence. A different watch in the
+  // same session does not exempt a request from the thread-post clock.
   const holdInputs=(requestId:string)=>(db.query("SELECT id FROM session_inputs WHERE id LIKE ? AND id NOT LIKE '%:session:%' ORDER BY id").all(`request-hold:${requestId}:%`) as {id:string}[]).map(row=>row.id);
+  assert.deepEqual(holdInputs(watchUnnamedId),[`request-hold:${watchUnnamedId}:1`]);
+  assert.deepEqual(holdInputs(watchNamedId),[]);
+  assert.deepEqual(quietInputs(watchNamedId),[]);
   for(const [id,watch,session] of [[watchUnnamedId,'watch-unnamed',k.id],[watchNamedId,'watch-named',m.id]] as const){
-    assert.deepEqual(holdInputs(id),[`request-hold:${id}:1`],`one hold wake for ${id}, to the holder waiting on its own watch`);
     endTurns(session);
     const live=standing(id);assert.equal(live.state,'waiting');assert.equal(live.text,'Waiting for something it is watching');
     db.query('UPDATE watches SET deadline_ms=? WHERE watch_id=?').run(clock+190*60_000,watch);
-    assert.equal(standing(id).until,new Date(clock+190*60_000).toISOString(),'until is the watch deadline');
+    assert.equal(standing(id).until,new Date(clock+190*60_000).toISOString());
   }
   await tick(16*60_000);
-  for(const id of [watchUnnamedId,watchNamedId])assert.ok(quietInputs(id).length>=1,'the live watch did not suppress the hourly wake');
-  endTurns(k.id);endTurns(m.id);
+  assert.ok(quietInputs(watchUnnamedId).length>=1);
+  assert.deepEqual(quietInputs(watchNamedId),[]);
   db.query("UPDATE watches SET gaps_json='[{\"gap\":1}]' WHERE watch_id='watch-named'").run();
   assert.equal(standing(watchNamedId).state,'quiet','a gap in coverage is not a live watch');
+  await tick(16*60_000);
+  assert.deepEqual(quietInputs(watchNamedId),[`request-quiet:${watchNamedId}:1`],'coverage lost: ordinary recovery resumes');
+  endTurns(m.id);
   db.query("UPDATE watches SET gaps_json='[]' WHERE watch_id='watch-named'").run();
 
   // Quiet with nothing to wait on gets its wake too; stalled says so.

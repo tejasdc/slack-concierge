@@ -1663,9 +1663,10 @@ export class SessionCommunicationCoordinator {
         // reply): a quiet progress reply or a bare `done` left concierge:9427 silent for hours (2026-12-23).
         const quietWake=input.outcome!=='failed'&&actor.inputId?/^request-quiet:([^:]+):\d+/.exec(actor.inputId):null;
         if(quietWake){
-            const open=db.query('SELECT request_id,source_session_id,thread_root_input_id FROM session_communication_requests WHERE request_id=? AND outcome IS NULL AND thread_root_input_id IS NOT NULL')
-                .get(quietWake[1]) as {request_id:string;source_session_id:number;thread_root_input_id:string}|null;
-            if(open&&!runPostedIntoRequestThread(db,open,actor.session,nativeRunId(actor.turn))){
+            const open=db.query('SELECT request_id,source_session_id,target_session_id,thread_root_input_id FROM session_communication_requests WHERE request_id=? AND outcome IS NULL AND thread_root_input_id IS NOT NULL')
+                .get(quietWake[1]) as {request_id:string;source_session_id:number;target_session_id:number;thread_root_input_id:string}|null;
+            const covered=open?.target_session_id===actor.session&&liveWatchOf(db,actor.session,open.request_id,this.now())?.named;
+            if(open&&!covered&&!runPostedIntoRequestThread(db,open,actor.session,nativeRunId(actor.turn))){
                 const root=requestThreadRoots(db,open.request_id,open.thread_root_input_id,open.source_session_id)[0]!;
                 throw new Error(`This turn was woken because Tejas's thread has had no update and the request is still open. Post one first: sessions post --thread ${root} --keep-working --action-id <A> -- <a finding, milestone or real blocker for Tejas>. Or close the request with a final reply. Then declare the outcome (failed is always allowed).`);
             }
@@ -4774,10 +4775,15 @@ export class SessionCommunicationCoordinator {
             this.endHold(request);
             return recheck(now + STILL_WAITING_AFTER_MS);
         }
-        // Held, or its holder waits on a watch of its own: the one hold wake comes at thirty minutes. A live watch no longer
-        // keeps the hourly thread-post wake away: a watch that fires or expires wakes the holder, but it posts nothing in his
-        // thread (2026-12-23: concierge:12233 waited a day behind its own watch without a word).
-        const holding = standing.state === 'held' || liveWatchOf(db, request.target_session_id, request.request_id, now) !== null;
+        const watch = liveWatchOf(db, request.target_session_id, request.request_id, now);
+        if (watch?.named) {
+            // The accepted partial records what will wake this request. A watch elsewhere
+            // in the same session alone cannot account for silence in this thread.
+            if (request.quiet_streak_count > 0) clearStreak();
+            this.endHold(request);
+            return recheck(Math.min(watch.deadlineMs, now + STILL_WAITING_AFTER_MS));
+        }
+        const holding = standing.state === 'held' || watch !== null;
         request = holding ? this.beginHold(request, now) : this.endHold(request);
         const threadRoot = requestThreadRoots(db, request.request_id, request.thread_root_input_id!, request.source_session_id)[0]!;
         let holdDue = Infinity;
