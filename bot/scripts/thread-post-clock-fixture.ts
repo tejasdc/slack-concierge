@@ -12,6 +12,7 @@ import {REQUEST_STANDING_TEST_AUTHORIZATION} from '../src/test-authorizations';
 const scratch=mkdtempSync(join(tmpdir(),'concierge-thread-post-clock-'));
 process.env.CONCIERGE_STATE_DIR=scratch;
 process.env.CONCIERGE_CAPTURE_STATE_DIR=join(scratch,'capture');
+process.env.CONCIERGE_WORKSPACE_ROOT=scratch;
 process.env.CONCIERGE_TEST_MODE='1';
 process.env.CONCIERGE_TEST_AUTHORIZATION=REQUEST_STANDING_TEST_AUTHORIZATION;
 
