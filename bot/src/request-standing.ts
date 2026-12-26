@@ -135,17 +135,20 @@ export function liveWatchOf(source:Database,holder:number,requestId:string,nowMs
  * observation interval cannot be proved. Preserve that distinction for recovery.
  */
 export function requestWatchWait(source:Database,holder:number,requestId:string,nowMs:number):
- {deadlineMs:number;coverage:'confirmed'|'interrupted'}|undefined {
+ {confirmedDeadlineMs?:number;interruptedDeadlineMs?:number}|undefined {
  const watches=source.query(`SELECT * FROM (${waitingWatchesSql}) WHERE named ORDER BY deadline_ms ASC`)
   .all(requestId,holder,nowMs) as WaitingWatch[];
- let renewingDeadline:number|undefined;
+ let confirmedDeadlineMs:number|undefined;
+ let interruptedDeadlineMs:number|undefined;
  for(const watch of watches){
   const observation=observationForWatch(watch);
   if(nowMs-observation.lastObservedAt<=WATCH_GAP_MS && ['[]',''].includes(observation.gapsJson))
-   return {deadlineMs:watch.deadline_ms,coverage:'confirmed'};
-  if(watch.renew_ms!==null)renewingDeadline??=watch.deadline_ms;
+   confirmedDeadlineMs??=watch.deadline_ms;
+  else if(watch.renew_ms!==null)
+   interruptedDeadlineMs??=watch.deadline_ms;
  }
- return renewingDeadline===undefined?undefined:{deadlineMs:renewingDeadline,coverage:'interrupted'};
+ if(confirmedDeadlineMs!==undefined||interruptedDeadlineMs!==undefined)
+  return {confirmedDeadlineMs,interruptedDeadlineMs};
 }
 
 /** The standing of one open local or peer communication request, or null when it is not open. */

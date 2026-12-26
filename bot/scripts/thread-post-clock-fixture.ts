@@ -218,27 +218,43 @@ try {
     }
     clock+=WATCH_GAP_MS+1;
     await watchTick();
+    addWatch('watch-also-confirmed',expiring.id,clock+3*HOUR);
+    communication.reply({source:oldReminder.source,action_id:'bind-second-watch',request_id:expiringId,final:false,
+      text:'A separate check will wake me too.',waiting_on_watch:'watch-also-confirmed'});
+    const scanWithConfirmedWatch=async(ms:number)=>{
+      clock+=ms;
+      db.query("UPDATE watches SET last_observed_ms=? WHERE watch_id='watch-also-confirmed'").run(clock);
+      await scan();
+    };
     const before=requestThreadPostMs(db,row(expiringId));
     communication.outcome({source:oldReminder.source,action_id:'quiet-renewing-outcome',outcome:'done'});
     assert.equal(requestThreadPostMs(db,row(expiringId)),before);
     (communication as any).stopped=true;
     endTurns(expiring.id);
     (communication as any).quietChecks.clear();
-    await tick(0);
-    await tick(HOUR+MINUTE);
+    await scanWithConfirmedWatch(0);
+    await scanWithConfirmedWatch(HOUR+MINUTE);
     assert.equal(quietInputs(expiringId).length,2,'a renewed series with a gap never demands a progress post');
     const [recovery]=holdInputs(expiringId);
-    assert.ok(recovery);
+    assert.ok(recovery,'a second confirmed watch cannot hide the interrupted renewal');
     assert.match(wakeText(recovery.id),/gap in its named renewing watch.*finish quietly/s);
     db.query("UPDATE turns SET status='cancelled' WHERE status='queued' AND session_id<>?").run(expiring.id);
     const recoveryTurn=run();
     assert.equal(recoveryTurn.inputId,recovery.id);
-    await tick(16*MINUTE);
+    const holdTimes=()=>[row(expiringId).hold_since_ms,row(expiringId).hold_woken_at_ms];
+    const originalHoldTimes=holdTimes();
+    assert.ok(originalHoldTimes.every(time=>typeof time==='number'));
+    await scanWithConfirmedWatch(16*MINUTE);
+    assert.deepEqual(holdTimes(),originalHoldTimes);
     (communication as any).stopped=false;
     communication.outcome({source:recoveryTurn.source,action_id:'quiet-recovery-outcome',outcome:'done'});
     (communication as any).stopped=true;
     endTurns(expiring.id);
-    await tick(HOUR+MINUTE);
+    await scanWithConfirmedWatch(HOUR+MINUTE);
+    assert.deepEqual(holdTimes(),originalHoldTimes);
+    db.query("UPDATE watches SET state='cancelled' WHERE watch_id='watch-also-confirmed'").run();
+    await tick(31*MINUTE);
+    assert.deepEqual(holdTimes(),originalHoldTimes);
     assert.equal(quietInputs(expiringId).length,2);
     assert.equal(holdInputs(expiringId).length,1,'the recovery wake does not create its own new hold episode');
     cancelWatch(expiring.id,named.watch.id,clock);

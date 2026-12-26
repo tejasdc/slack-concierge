@@ -4773,22 +4773,23 @@ export class SessionCommunicationCoordinator {
         };
         // A turn running now is a continuation and starts the count again. The wake's own turn is not: otherwise every wake
         // would reset the bound it is counted against.
+        const wait = requestWatchWait(db, request.target_session_id, request.request_id, now);
+        const interrupted = wait?.interruptedDeadlineMs !== undefined;
         if (standing.state === 'working') {
             const reminderTurn = this.onlyQuietWakeLive(request);
             if (request.quiet_streak_count > 0 && !reminderTurn) clearStreak();
-            if (!reminderTurn || requestWatchWait(db, request.target_session_id, request.request_id, now)?.coverage !== 'interrupted')
-                this.endHold(request);
+            if (!reminderTurn || !interrupted) this.endHold(request);
             return recheck(now + STILL_WAITING_AFTER_MS);
         }
-        const wait = requestWatchWait(db, request.target_session_id, request.request_id, now);
-        if (wait?.coverage === 'confirmed') {
+        if (wait?.confirmedDeadlineMs !== undefined) {
             // The accepted partial records what will wake this request. A watch elsewhere
             // in the same session alone cannot account for silence in this thread.
             if (request.quiet_streak_count > 0) clearStreak();
-            this.endHold(request);
-            return recheck(Math.min(wait.deadlineMs, now + STILL_WAITING_AFTER_MS));
+            if (!interrupted) {
+                this.endHold(request);
+                return recheck(Math.min(wait.confirmedDeadlineMs, now + STILL_WAITING_AFTER_MS));
+            }
         }
-        const interrupted = wait?.coverage === 'interrupted';
         const holding = interrupted || standing.state === 'held' || liveWatchOf(db, request.target_session_id, request.request_id, now) !== null;
         request = holding ? this.beginHold(request, now) : this.endHold(request);
         const threadRoot = requestThreadRoots(db, request.request_id, request.thread_root_input_id!, request.source_session_id)[0]!;
@@ -4805,7 +4806,7 @@ export class SessionCommunicationCoordinator {
         }
         // The series still owns its next wake. Its one recovery check can diagnose
         // the gap without asking the worker for another thread post each hour.
-        if (interrupted) return again(Math.min(wait.deadlineMs, now + STILL_WAITING_AFTER_MS));
+        if (interrupted) return again(Math.min(wait.interruptedDeadlineMs, now + STILL_WAITING_AFTER_MS));
         const lastPost = requestThreadPostMs(db, request);
         // A post he can read that came after the streak began is the only word that starts the count again, besides a dependency that settled.
         if (request.quiet_streak_since_ms !== null && request.quiet_streak_count > 0
