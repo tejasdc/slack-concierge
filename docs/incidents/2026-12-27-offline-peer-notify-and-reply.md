@@ -33,6 +33,10 @@ confirms them. Use the shared peer availability breaker so sustained refusal
 continues to surface through the existing repair path. The historical failed
 reply remains recorded with its original disposition.
 
+An outage detected by any peer operation also clears that peer's cached reply
+retry ages. When the origin had already reported a reply as pending, the first
+transient error after reconnect no longer exhausts an old retry window.
+
 ## Acceptance scenario
 
 - **Seed:** An isolated owner with a queued incoming delivery and a retained

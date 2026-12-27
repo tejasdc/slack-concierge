@@ -373,7 +373,7 @@ async function child(){
   const before=notices();
   const realNow=Date.now;
   let now=realNow();
-  let mode:'timeout'|'refused'|'ready'|'canceled'='timeout';
+  let mode:'timeout'|'refused'|'ready'|'canceled'|'pending'|'retry-after-reconnect'='timeout';
   const calls:string[]=[];
   const replyBodies:unknown[]=[];
   const originalFetch=globalThis.fetch;
@@ -388,13 +388,19 @@ async function child(){
    const route=new URL(String(input)).pathname.split('/').at(-1)!;
    assert.ok(route==='notify'||route==='replies','reconciliation must never post the original request');
    calls.push(route);
-   if(route==='replies')replyBodies.push(JSON.parse(String(init?.body)));
+   const replyBody=route==='replies'?JSON.parse(String(init?.body)):null;
+   if(replyBody)replyBodies.push(replyBody);
    if(mode==='timeout'){
     now+=16*60_000; // Reproduce expiry of the old operation budget without waiting in real time.
     throw new DOMException('Peer timed out','TimeoutError');
    }
    if(mode==='refused')throw Object.assign(new Error('Connection refused'),{code:'ECONNREFUSED'});
-   return Response.json(route==='replies'?{eventId,recorded:'duplicate'}:{outcome:mode==='canceled'?'canceled':null});
+   if(mode==='retry-after-reconnect'){
+    mode='ready';
+    return new Response(null,{status:503});
+   }
+   return Response.json(replyBody?{eventId:replyBody.eventId,recorded:mode==='pending'?'pending':'duplicate'}:
+    {outcome:mode==='canceled'?'canceled':null});
   }) as typeof fetch;
   try{
    await methods.report(delivery());
@@ -423,6 +429,24 @@ async function child(){
    assert.deepEqual(replyBodies[1],replyBodies[0],'reconnect carries the original event and payload');
    await methods.report(delivery());
    assert.ok(delivery().notified_fingerprint,'only an answer acknowledges the changed status');
+
+   const pendingId='offline-origin-pending-fixture';
+   db.query("INSERT INTO session_peer_replies(event_id,request_id,kind,payload_json,created_at_ms) VALUES(?,?,'progress',?,?)").run(pendingId,requestId,reply,now);
+   const pendingStatus=()=>db.query('SELECT status FROM session_peer_replies WHERE event_id=?').get(pendingId)?.status;
+   mode='pending';
+   await methods.forwardReplies(delivery());
+   assert.equal(pendingStatus(),'pending','an origin holding the reply has not confirmed delivery');
+   mode='timeout';
+   await methods.report(delivery()); // Status delivery, rather than the reply, discovers the outage.
+   await methods.forwardReplies(delivery());
+   assert.equal(pendingStatus(),'pending');
+   mode='retry-after-reconnect';
+   now+=61_000;
+   await methods.forwardReplies(delivery());
+   assert.equal(pendingStatus(),'forwarded','offline time cannot exhaust an earlier pending reply on the first transient reconnect error');
+   assert.equal(notices().length,before.length+1,'reconnect creates no additional repair notice');
+   await methods.report(delivery());
+
    mode='canceled';
    await methods.report(delivery());
    assert.ok(delivery().closed_at_ms,'the unchanged queued status still checks for origin cancellation');

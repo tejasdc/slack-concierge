@@ -516,7 +516,12 @@ export class SessionPeers {
     })();
   }
   private note(peer:string,error:unknown) {
-    if(error instanceof PeerError&&error.kind==='unreachable'){this.unreachable.set(peer,this.now());return;}
+    if(error instanceof PeerError&&error.kind==='unreachable'){
+      this.unreachable.set(peer,this.now());
+      // Another operation can detect the outage before a pending reply tries again.
+      this.replyFirstTries.delete(peer);
+      return;
+    }
     this.unreachable.delete(peer);
   }
   /** Transport unavailability belongs to peer reconciliation, not the operation's retry budget. */
@@ -2540,7 +2545,7 @@ export class SessionPeers {
           // this status again. Keep a turn question eligible for later bounded retry windows.
           // Other replies count from this process's first try, so a reply stored before a
           // restart or while a peer slept gets a full window instead of being dropped unsent.
-          startedAtMs:turnNeed?this.now():this.replyFirstTry(reply.event_id),
+          startedAtMs:turnNeed?this.now():this.replyFirstTry(row.peer,reply.event_id),
           run:async()=>{
             const response=await this.tryPeerDelivery(row.peer,()=>client.request<{eventId?:string;recorded?:string;reason?:string}>('POST',
               `/sessions/v1/peers/requests/${encodeURIComponent(row.request_id)}/replies`,this.replyBody(row,reply)));
@@ -2553,10 +2558,7 @@ export class SessionPeers {
             ?attempt>=PEER_REPLY_SCHEMA_MISMATCH_ATTEMPTS?'permanent':'unknown'
             :error instanceof PeerError&&error.kind==='refused'&&error.status!==null&&error.status<500?'permanent':'transient',
         });
-        if(answer===PEER_DELIVERY_DEFERRED){
-          this.replyFirstTries.delete(reply.event_id);
-          break;
-        }
+        if(answer===PEER_DELIVERY_DEFERRED)break;
         if(answer.recorded==='pending')continue;
         // Forwarded means the origin confirmed it holds this exact event. A refusal is recorded as
         // one; any other answer (an origin from before confirmations) leaves it pending and resent.
@@ -2566,7 +2568,7 @@ export class SessionPeers {
           continue;
         }
         db.query("UPDATE session_peer_replies SET status='forwarded',error=NULL WHERE event_id=?").run(reply.event_id);
-        this.replyFirstTries.delete(reply.event_id);
+        this.replyFirstTries.get(row.peer)?.delete(reply.event_id);
         forwarded=true;
         this.unreachable.delete(row.peer);
         log('info','session_peer_reply_forwarded',{request_id:row.request_id,peer:row.peer,event_id:reply.event_id,kind:reply.kind});
@@ -2577,7 +2579,7 @@ export class SessionPeers {
         // contract mismatch stays uncertain, keeps its existing state and is never told as refused.
         const refusal=error instanceof RetryBudgetExhaustedError&&error.reason==='permanent'?error.lastError:null;
         if(refusal instanceof PeerError&&refusal.kind==='refused'&&(refusal.status===400||refusal.status===422)){
-          this.replyFirstTries.delete(reply.event_id);
+          this.replyFirstTries.get(row.peer)?.delete(reply.event_id);
           this.refuseForwardedReply(row,reply,refusal.message);
           continue;
         }
@@ -2588,7 +2590,7 @@ export class SessionPeers {
         const deadline=error instanceof RetryBudgetExhaustedError&&error.reason==='deadline';
         const status=deadline?'failed_deadline':'failed_budget';
         db.query('UPDATE session_peer_replies SET status=?,error=? WHERE event_id=?').run(status,error instanceof Error?error.message:String(error),reply.event_id);
-        this.replyFirstTries.delete(reply.event_id);
+        this.replyFirstTries.get(row.peer)?.delete(reply.event_id);
         log('error',deadline?'session_peer_reply_deadline_exhausted':'session_peer_reply_budget_exhausted',
           {request_id:row.request_id,peer:row.peer,event_id:reply.event_id,attempts:error instanceof RetryBudgetExhaustedError?error.attempts:null,...errorFields(error)});
       }
@@ -2638,10 +2640,12 @@ export class SessionPeers {
       catch(error){log('warn','session_peer_reply_refusal_return_waiting',{request_id:reply.request_id,event_id:reply.event_id,...errorFields(error)});}
     }
   }
-  private readonly replyFirstTries=new Map<string,number>();
-  private replyFirstTry(eventId:string) {
-    let at=this.replyFirstTries.get(eventId);
-    if(at===undefined){at=this.now();this.replyFirstTries.set(eventId,at);}
+  private readonly replyFirstTries=new Map<string,Map<string,number>>();
+  private replyFirstTry(peer:string,eventId:string) {
+    let firstTries=this.replyFirstTries.get(peer);
+    if(!firstTries){firstTries=new Map();this.replyFirstTries.set(peer,firstTries);}
+    let at=firstTries.get(eventId);
+    if(at===undefined){at=this.now();firstTries.set(eventId,at);}
     return at;
   }
   /** Report execution changes to the origin; retried until the origin has them. Replies travel in `forwardReplies`. */
