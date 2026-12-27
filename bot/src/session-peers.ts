@@ -314,6 +314,7 @@ function currentHolderOf(sessionId:number):number {
 
 type CatalogueRow={peer:string;remote_session_id:string;address:string;runtime_thread_id:string|null;view_json:string;updated_at_ms:number};
 const OFFLINE_MS=60_000;
+const PEER_DELIVERY_DEFERRED=Symbol('peer delivery deferred');
 const evidenceTime=(result:any):string|null=>{const times=(result.evidence??[]).map((item:any)=>item.at).filter((at:unknown)=>typeof at==='string');return times.length?times.sort().pop():null;};
 export const offlineNote=(peer:string)=>`${peer} is offline — its sessions come from the transcript archive and its last catalogue and cannot resume until ${peer} is back.`;
 type PeerEventRow={event_id:string;request_id:string;kind:'progress'|'final'|'overdue';payload_json:string;status:string;error:string|null;accepted_input_id:string|null;created_at_ms:number};
@@ -515,8 +516,22 @@ export class SessionPeers {
     })();
   }
   private note(peer:string,error:unknown) {
-    if(error instanceof PeerError&&error.kind==='unreachable'){this.unreachable.set(peer,this.now());return;}
+    if(error instanceof PeerError&&error.kind==='unreachable'){
+      this.unreachable.set(peer,this.now());
+      // Another operation can detect the outage before a pending reply tries again.
+      this.replyFirstTries.delete(peer);
+      return;
+    }
     this.unreachable.delete(peer);
+  }
+  /** Transport unavailability belongs to peer reconciliation, not the operation's retry budget. */
+  private async tryPeerDelivery<T>(peer:string,send:()=>Promise<T>):Promise<T|typeof PEER_DELIVERY_DEFERRED> {
+    try {return await send();}
+    catch(error) {
+      if(!(error instanceof PeerError)||error.kind!=='unreachable')throw error;
+      this.note(peer,error);
+      return PEER_DELIVERY_DEFERRED;
+    }
   }
   /** Seen unreachable within the last minute; a probe decides otherwise. */
   offline(peer:string){const at=this.unreachable.get(peer);return at!==undefined&&this.now()-at<OFFLINE_MS;}
@@ -2520,7 +2535,7 @@ export class SessionPeers {
   private async forwardReplies(row:DeliveryRow) {
     if(this.stopped)return;
     const client=this.dependencies.clients.get(row.peer);
-    if(!client)return;
+    if(!client||this.offline(row.peer))return;
     let forwarded=false;
     for(const reply of db.query("SELECT * FROM session_peer_replies WHERE request_id=? AND status='pending' ORDER BY rowid").all(row.request_id) as ReplyRow[]) {
       const turnNeed=JSON.parse(reply.payload_json).turnOutcome==='needs_you';
@@ -2530,9 +2545,11 @@ export class SessionPeers {
           // this status again. Keep a turn question eligible for later bounded retry windows.
           // Other replies count from this process's first try, so a reply stored before a
           // restart or while a peer slept gets a full window instead of being dropped unsent.
-          startedAtMs:turnNeed?this.now():this.replyFirstTry(reply.event_id),
+          startedAtMs:turnNeed?this.now():this.replyFirstTry(row.peer,reply.event_id),
           run:async()=>{
-            const response=await client.request<{eventId?:string;recorded?:string;reason?:string}>('POST',`/sessions/v1/peers/requests/${encodeURIComponent(row.request_id)}/replies`,this.replyBody(row,reply),undefined,false);
+            const response=await this.tryPeerDelivery(row.peer,()=>client.request<{eventId?:string;recorded?:string;reason?:string}>('POST',
+              `/sessions/v1/peers/requests/${encodeURIComponent(row.request_id)}/replies`,this.replyBody(row,reply)));
+            if(response===PEER_DELIVERY_DEFERRED)return response;
             if(response?.eventId!==reply.event_id||!['recorded','duplicate','refused','pending'].includes(response.recorded??''))
               throw new PeerReplyContractError('The peer answered, but did not confirm this reply by event ID and recorded status.');
             return response;
@@ -2541,6 +2558,7 @@ export class SessionPeers {
             ?attempt>=PEER_REPLY_SCHEMA_MISMATCH_ATTEMPTS?'permanent':'unknown'
             :error instanceof PeerError&&error.kind==='refused'&&error.status!==null&&error.status<500?'permanent':'transient',
         });
+        if(answer===PEER_DELIVERY_DEFERRED)break;
         if(answer.recorded==='pending')continue;
         // Forwarded means the origin confirmed it holds this exact event. A refusal is recorded as
         // one; any other answer (an origin from before confirmations) leaves it pending and resent.
@@ -2550,7 +2568,7 @@ export class SessionPeers {
           continue;
         }
         db.query("UPDATE session_peer_replies SET status='forwarded',error=NULL WHERE event_id=?").run(reply.event_id);
-        this.replyFirstTries.delete(reply.event_id);
+        this.replyFirstTries.get(row.peer)?.delete(reply.event_id);
         forwarded=true;
         this.unreachable.delete(row.peer);
         log('info','session_peer_reply_forwarded',{request_id:row.request_id,peer:row.peer,event_id:reply.event_id,kind:reply.kind});
@@ -2561,7 +2579,7 @@ export class SessionPeers {
         // contract mismatch stays uncertain, keeps its existing state and is never told as refused.
         const refusal=error instanceof RetryBudgetExhaustedError&&error.reason==='permanent'?error.lastError:null;
         if(refusal instanceof PeerError&&refusal.kind==='refused'&&(refusal.status===400||refusal.status===422)){
-          this.replyFirstTries.delete(reply.event_id);
+          this.replyFirstTries.get(row.peer)?.delete(reply.event_id);
           this.refuseForwardedReply(row,reply,refusal.message);
           continue;
         }
@@ -2572,7 +2590,7 @@ export class SessionPeers {
         const deadline=error instanceof RetryBudgetExhaustedError&&error.reason==='deadline';
         const status=deadline?'failed_deadline':'failed_budget';
         db.query('UPDATE session_peer_replies SET status=?,error=? WHERE event_id=?').run(status,error instanceof Error?error.message:String(error),reply.event_id);
-        this.replyFirstTries.delete(reply.event_id);
+        this.replyFirstTries.get(row.peer)?.delete(reply.event_id);
         log('error',deadline?'session_peer_reply_deadline_exhausted':'session_peer_reply_budget_exhausted',
           {request_id:row.request_id,peer:row.peer,event_id:reply.event_id,attempts:error instanceof RetryBudgetExhaustedError?error.attempts:null,...errorFields(error)});
       }
@@ -2622,10 +2640,12 @@ export class SessionPeers {
       catch(error){log('warn','session_peer_reply_refusal_return_waiting',{request_id:reply.request_id,event_id:reply.event_id,...errorFields(error)});}
     }
   }
-  private readonly replyFirstTries=new Map<string,number>();
-  private replyFirstTry(eventId:string) {
-    let at=this.replyFirstTries.get(eventId);
-    if(at===undefined){at=this.now();this.replyFirstTries.set(eventId,at);}
+  private readonly replyFirstTries=new Map<string,Map<string,number>>();
+  private replyFirstTry(peer:string,eventId:string) {
+    let firstTries=this.replyFirstTries.get(peer);
+    if(!firstTries){firstTries=new Map();this.replyFirstTries.set(peer,firstTries);}
+    let at=firstTries.get(eventId);
+    if(at===undefined){at=this.now();firstTries.set(eventId,at);}
     return at;
   }
   /** Report execution changes to the origin; retried until the origin has them. Replies travel in `forwardReplies`. */
@@ -2646,8 +2666,10 @@ export class SessionPeers {
       &&!!db.query("SELECT 1 FROM turns WHERE id=? AND status='queued'").get(target.turn_id);
     const unchanged=fingerprint===row.notified_fingerprint;
     if(unchanged&&!queued)return;
+    if(this.offline(row.peer))return;
     try {
-      const notify=()=>client.request<{outcome:string|null}>('POST',`/sessions/v1/peers/requests/${encodeURIComponent(row.request_id)}/notify`,{},undefined,false);
+      const notify=()=>this.tryPeerDelivery(row.peer,()=>client.request<{outcome:string|null}>('POST',
+        `/sessions/v1/peers/requests/${encodeURIComponent(row.request_id)}/notify`,{}));
       // An unchanged queued target only needs one origin check after reconnect.
       // Reopening the full retry budget each interval would produce repeated
       // retry-stopped repair notices while the origin is offline.
@@ -2656,6 +2678,7 @@ export class SessionPeers {
         classifyError:(error)=>error instanceof PeerError&&error.kind==='refused'
           &&!(error.status===404&&this.now()-row.created_at_ms<=PEER_REQUEST_ORPHAN_GRACE_MS)?'permanent':'transient',
       });
+      if(answer===PEER_DELIVERY_DEFERRED)return;
       this.unreachable.delete(row.peer);
       db.query('UPDATE session_peer_deliveries SET notified_fingerprint=?,closed_at_ms=CASE WHEN ? THEN ? ELSE closed_at_ms END WHERE request_id=?').run(fingerprint,answer?.outcome?1:0,this.now(),row.request_id);
       if(answer?.outcome==='canceled'&&!db.query("SELECT 1 FROM session_peer_replies WHERE request_id=? AND kind='final' AND status NOT IN ('refused','refused_unreturned')").get(row.request_id))

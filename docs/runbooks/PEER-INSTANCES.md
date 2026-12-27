@@ -715,11 +715,17 @@ by one of the functions above, never by a second, peer-only projection.
   status `queued_offline`; the exact delivery body is retained and handed over when the Mac
   answers again (every minute while something is owed), then the request proceeds as usual
   and the requester sees a progress note. `sessions context` answers from the archived
-  transcript. Requests already delivered keep their rows on both sides; the target retries
-  its notifications and replies, and the origin's 30-minute inspection reports the queue.
+  transcript. Requests already delivered keep their rows on both sides. A transport timeout
+  defers status notifications and retained replies to the existing peer reconciliation.
+  The target keeps the last acknowledged status and the original pending replies; when
+  the peer answers again, it can acknowledge the current status and exact reply events.
+  An unchanged queued status still checks whether the origin withdrew it. The origin's
+  30-minute inspection reports the queue.
 - A sleeping peer is never a notice to Tejas (his decision, September 27, 2026, after a Mac
   in his bag produced a "stopped" and a "running again" for every brief wake). The peer
   connection breaker still backs off and logs, but publishes nothing (`announce:false`).
+  Status and reply delivery use that same availability check, so a sleeping peer does
+  not spend either operation's retry budget or create a separate stopped-retrying notice.
   A request still waiting on the sleeping peer at its 30-minute due time gets one overdue
   note to the requesting agent, which decides whether Tejas needs to know; the request
   stays recorded and resumes by itself.
