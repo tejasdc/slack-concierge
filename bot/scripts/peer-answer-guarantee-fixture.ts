@@ -53,6 +53,7 @@ async function child(){
  const sourceInput=retainSessionInput({sessionId:source.id,scope:'fixture',actionId:'peer-guarantee-source',kind:'input',origin:'human',payload:{text:'fixture'}}).input;
  const turn=db.query("INSERT INTO turns(session_id,slack_user_msg_ts,user_text,accepted_input_id,status) VALUES(?,?,'fixture','fixture','done') RETURNING id").get(source.id,`fixture-${sourceInput.id}`) as {id:number};
  const owner=new SessionOwner({wake(){},steer(){return false;},async stop(){return false;},available(){return true;}} as any,process.cwd());
+ await checkOfflinePeerDelivery();
  const requestId='peer-answer-guarantee-original-request';
  const requestPayload={peer:'mac',answerGuaranteeVersion:1,requestedEffect:'work',text:'Exact retained request'};
  const exactStatus=(id:string,changes:Record<string,unknown>={})=>({requestId:id,sessionId:`concierge:${target.id}`,address:sessionAddress(target),
@@ -346,12 +347,90 @@ async function child(){
     'the same legacy final is accepted after a fresh exact upgraded ready status');
   await peers.stop();
   assert.equal(cancelPosts,1,'the exact explicit cancellation is also sent through the normal peer revoke path');
-  console.log(JSON.stringify({fixture:'peer-answer-guarantee',progressingRetainedRepliesOutliveStatusDeadline:true,malformedStatusPreservedProof:true,nestedExecutionAndReplyValidation:true,
+  console.log(JSON.stringify({fixture:'peer-answer-guarantee',offlineDeliveryReconcilesQuietly:true,sustainedPeerRefusalAnnounced:true,
+   progressingRetainedRepliesOutliveStatusDeadline:true,malformedStatusPreservedProof:true,nestedExecutionAndReplyValidation:true,
    emptyProgressRejectedBeforeWrite:true,malformedInputErrorRejectedBeforeWrite:true,
    replyDispositionContextValidated:true,validFinalWorkDispositionAccepted:true,
    overlapSerialized:true,exactHoldRecoverySingleRead:true,historicalNoticeIdentitiesPreserved:true,progressPreserved:true,
    failedReadsBlockCachedInference:true,explicitCancelEffective:true,unresolvedDutyBlocksRemoteCancel:true,
    independentFinalProofUsable:true,noReplay:requestPosts===0}));
  }finally{globalThis.fetch=oldFetch;await peers.stop();}
+
+ async function checkOfflinePeerDelivery(){
+  const {ensureTable}=await import('../src/repair-notices');
+  ensureTable(db);
+  const requestId='offline-delivery-fixture';
+  const eventId='offline-reply-fixture';
+  const input=retainSessionInput({sessionId:target.id,scope:'fixture',actionId:'offline-delivery',kind:'input',origin:'agent',payload:{text:'Retained request'}}).input;
+  const queuedTurn=db.query("INSERT INTO turns(session_id,slack_user_msg_ts,user_text,accepted_input_id,status) VALUES(?,'offline-delivery','Retained request',?,'queued') RETURNING id").get(target.id,input.id) as {id:number};
+  db.query('UPDATE session_inputs SET turn_id=? WHERE id=?').run(queuedTurn.id,input.id);
+  db.query(`INSERT INTO session_peer_deliveries(request_id,peer,origin_session_id,origin_input_id,origin_run_id,target_session_id,target_input_id,created_at_ms)
+    VALUES(?,'fixture','concierge:1','fixture-input','fixture-run',?,?,?)`).run(requestId,target.id,input.id,Date.now());
+  const reply=JSON.stringify({text:'Exact retained progress',source:{input_id:input.id,run_id:'fixture-run'}});
+  db.query("INSERT INTO session_peer_replies(event_id,request_id,kind,payload_json,created_at_ms) VALUES(?,?,'progress',?,?)").run(eventId,requestId,reply,Date.now());
+  const savedReply=()=>db.query('SELECT status,payload_json FROM session_peer_replies WHERE event_id=?').get(eventId);
+  const notices=()=>db.query("SELECT key FROM repair_notices WHERE kind='retry_stopped' ORDER BY key").all() as {key:string}[];
+  const before=notices();
+  const realNow=Date.now;
+  let now=realNow();
+  let mode:'timeout'|'refused'|'ready'|'canceled'='timeout';
+  const calls:string[]=[];
+  const replyBodies:unknown[]=[];
+  const originalFetch=globalThis.fetch;
+  const instance=new SessionPeers({self:'cloud',clients:new Map([['fixture',new PeerClient('fixture','http://fixture.invalid','fixture')]]),owner,
+   isOwnerAlive:()=>true,onError:error=>{throw error;},now:()=>now});
+  const methods=instance as any;
+  methods.stopped=false;
+  methods.wake=()=>{};
+  const delivery=()=>methods.delivery(requestId);
+  Date.now=()=>now;
+  globalThis.fetch=(async(input:RequestInfo|URL,init?:RequestInit)=>{
+   const route=new URL(String(input)).pathname.split('/').at(-1)!;
+   assert.ok(route==='notify'||route==='replies','reconciliation must never post the original request');
+   calls.push(route);
+   if(route==='replies')replyBodies.push(JSON.parse(String(init?.body)));
+   if(mode==='timeout'){
+    now+=16*60_000; // Reproduce expiry of the old operation budget without waiting in real time.
+    throw new DOMException('Peer timed out','TimeoutError');
+   }
+   if(mode==='refused')throw Object.assign(new Error('Connection refused'),{code:'ECONNREFUSED'});
+   return Response.json(route==='replies'?{eventId,recorded:'duplicate'}:{outcome:mode==='canceled'?'canceled':null});
+  }) as typeof fetch;
+  try{
+   await methods.report(delivery());
+   assert.equal(delivery().notified_fingerprint,null,'a timeout cannot acknowledge a new status');
+   assert.equal(delivery().closed_at_ms,null);
+   now+=61_000;
+   await methods.forwardReplies(delivery());
+   assert.deepEqual(savedReply(),{status:'pending',payload_json:reply},'a timeout retains the exact reply');
+   await methods.report(delivery());
+   assert.deepEqual(calls,['notify','replies'],'hot wakes respect the peer offline backoff');
+   assert.deepEqual(notices(),before,'transport timeouts file no operation repair notice');
+
+   mode='refused';
+   now+=61_000;
+   await methods.report(delivery());
+   assert.deepEqual(notices(),before,'a new refusal does not announce a routine restart');
+   now+=61*60_000;
+   await methods.report(delivery());
+   assert.equal(notices().length,before.length+1,'sustained refusal still announces through the shared peer breaker');
+   assert.ok(notices().some(notice=>notice.key.startsWith('retry:peer:fixture:')));
+
+   mode='ready';
+   now+=61_000;
+   await methods.forwardReplies(delivery());
+   assert.deepEqual(savedReply(),{status:'forwarded',payload_json:reply});
+   assert.deepEqual(replyBodies[1],replyBodies[0],'reconnect carries the original event and payload');
+   await methods.report(delivery());
+   assert.ok(delivery().notified_fingerprint,'only an answer acknowledges the changed status');
+   mode='canceled';
+   await methods.report(delivery());
+   assert.ok(delivery().closed_at_ms,'the unchanged queued status still checks for origin cancellation');
+  }finally{
+   Date.now=realNow;
+   globalThis.fetch=originalFetch;
+   await instance.stop();
+  }
+ }
 }
 if(import.meta.main){if(process.argv[2]==='--child')child().then(()=>process.exit(0),error=>{console.error(error);process.exit(1);});else console.log(JSON.stringify(await checkPeerAnswerGuarantee()));}
