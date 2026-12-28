@@ -173,6 +173,7 @@ import {sessionInputEnvelope,sessionInputIdentityContext,sessionInputInstruction
 import {passiveContextFor,passiveContextPrompt,passiveContextAttachments} from './session-passive-context';
 import {thinkAloudInstructions} from './think-aloud-instructions';
 import {INBOX_INSTRUCTIONS,markResultAnsweredByPost,minutesText,pebbleArrivalWaitMs,relayUnpostedAnswer} from './session-inbox';
+import {shareArrivalWaitMs} from './inbox-producer-sources';
 import {readClaudeCachedMessage,readCodexHistoryMessage,readClaudeHistory,readCodexHistory} from './provider-history';
 import {ProviderHistoryPageClient} from './provider-history-page-client';
 import {ATTENTION_INSTRUCTION,releaseFocusForPost,settleExitedProcessReport,topicPromptContext} from './session-topics';
@@ -1272,7 +1273,11 @@ export class SessionExecutionHost {
     // copies in one conversation (September 23, 2026).
     if(sessionMetadata(getSessionById(input.session_id)!).inbox&&payload.capture) {
       const wait=pebbleArrivalWaitMs(payload.capture.source,input.created_at);
-      const arrival=wait===null?'':`Arrived late: this note reached the server ${minutesText(wait)} after he recorded it. The wait happened before his phone sent it, not in the Inbox; he cannot tell that from his side.\n`;
+      // A late share names only the two recorded times: nothing retained says whether the phone,
+      // the network or an earlier failed upload held it, so the router must not guess.
+      const shareWait=shareArrivalWaitMs(payload.capture.source,input.created_at);
+      const arrival=wait!==null?`Arrived late: this note reached the server ${minutesText(wait)} after he recorded it. The wait happened before his phone sent it, not in the Inbox; he cannot tell that from his side.\n`
+        :shareWait!==null?`Arrived late: this share reached the server ${minutesText(shareWait)} after his iPhone recorded it (see recordedAt). Where it waited is not recorded; do not attribute it to his phone, the network or the Inbox. Tell him it arrived late when you answer it.\n`:'';
       prompt=`Retained captureId: ${payload.capture.id}\nSource: ${JSON.stringify(payload.capture.source)}\n${arrival}\n`+prompt;
     }
     if(payload.replyToMessage)prompt+=`\n\n<reply-target>\n${JSON.stringify(payload.replyToMessage)}\n</reply-target>`;

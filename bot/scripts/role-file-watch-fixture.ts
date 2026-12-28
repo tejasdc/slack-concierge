@@ -196,6 +196,19 @@ try {
   const oldPrepared = {id:saved.id,author:{kind:"human",via:"iPhone share"},content:original};
   const [refreshed] = withCurrentAuthors([oldPrepared]);
   assert.equal(refreshed!.author.via,ownerAuthor.via,"previously prepared conversations also show the delay");
+  // A Share Sheet capture sent straight to the Inbox (no Reader intake) is late from two minutes,
+  // as the real Dec 28 screenshot share was: recorded 01:38:54Z, accepted 08:19:22Z.
+  const {shareArrivalWaitMs} = await import("../src/inbox-producer-sources");
+  const direct = {kind:"thinkering", recordedAt:"2026-12-28T01:38:54.373Z", metadata:{producer:"ios-share-extension",via:"thnkring-share"}};
+  assert.equal(shareArrivalWaitMs(direct,"2026-12-28 08:19:22"),Date.parse("2026-12-28T08:19:22Z")-Date.parse(direct.recordedAt));
+  assert.equal(shareArrivalWaitMs(direct,"2026-12-28 01:40:55"),120_627,"two minutes or more is late");
+  assert.equal(shareArrivalWaitMs(direct,"2026-12-28 01:40:54"),null,"a share arriving within two minutes is not flagged");
+  assert.equal(shareArrivalWaitMs({...direct,metadata:{...direct.metadata,readerIntake:"x"}},"2026-12-28 02:30:00"),null,
+    "a share that went through Reader keeps its one-hour window");
+  const directSaved = retainSessionInput({id:"capture:delayed-direct-share-fixture",sessionId:holder.id, scope:"capture:fixture", actionId:"delayed-direct-share", kind:"inbox-capture",
+    origin:"human", payload:{text:"Shared from iPhone: Screenshot.png",capture:{source:direct}}}).input;
+  const directAuthor = acceptedInputAuthor({...directSaved,created_at:"2026-12-28 08:19:22"}).author;
+  assert.match(directAuthor.via!, /^iPhone share · Delayed delivery · Shared .* · Reached Inbox /);
   assert.equal(refreshed!.content,original);
   assert.equal((prepared as any).content,original);
   assert.equal(acceptedInputAuthor({...capture,created_at:"2026-11-19 06:07:00"}).author.via,"iPhone share");

@@ -63,20 +63,34 @@ export function readerCaptureRefusal(metadata:Record<string,unknown>|undefined):
   return null;
 }
 
-// An hour is the Inbox escalation window. Use the first accepted arrival, even when
-// the producer retries or the capture is projected in another thread.
+// A share that went through Reader first waits for Reader's sorting agent by design, so only an
+// hour (the Inbox escalation window) counts as late. A Share Sheet capture sent straight to the
+// Inbox normally lands seconds after the extension records it, so it uses Pebble's two-minute
+// boundary: on 2026-12-28 a screenshot shared at 8:38 PM reached the Inbox at 3:19 AM and showed
+// as an ordinary capture. Both use the first accepted arrival, even when the producer retries or
+// the capture is projected in another thread.
 const READER_SHARE_LATE_MS = 60 * 60_000;
-type ReaderSource = {kind?: unknown; metadata?: Record<string, unknown>; recordedAt?: unknown};
+export const SLOW_DIRECT_SHARE_ARRIVAL_MS = 2 * 60_000;
+type ShareSource = {kind?: unknown; metadata?: Record<string, unknown>; recordedAt?: unknown};
 
-export function readerShareDeliveryDoor(door: string, source: ReaderSource, acceptedAt: string, formatTime: (ms: number) => string): string {
-  const metadata = source.metadata;
-  const readerShare = source.kind === "reader" && metadata?.readerOrigin === "share"
-    || source.kind === "thinkering" && metadata?.producer === "ios-share-extension" && typeof metadata.readerIntake === "string";
-  if (!readerShare || typeof source.recordedAt !== "string") return door;
+/** How long one of his shares took to reach the Inbox, when that counts as late, else null. */
+export function shareArrivalWaitMs(source: ShareSource | null | undefined, acceptedAt: string): number | null {
+  const metadata = source?.metadata;
+  const iosShare = source?.kind === "thinkering" && metadata?.producer === "ios-share-extension";
+  const throughReader = source?.kind === "reader" && metadata?.readerOrigin === "share" || iosShare && typeof metadata?.readerIntake === "string";
+  if (!(iosShare || throughReader) || typeof source?.recordedAt !== "string") return null;
   const shared = Date.parse(source.recordedAt);
   const arrived = Date.parse(acceptedAt.includes("T") ? acceptedAt : acceptedAt.replace(" ", "T") + "Z");
-  if (!Number.isFinite(shared) || !Number.isFinite(arrived) || arrived - shared < READER_SHARE_LATE_MS) return door;
-  return `${door} · Delayed delivery · Shared ${formatTime(shared)} · Reached Inbox ${formatTime(arrived)}`;
+  if (!Number.isFinite(shared) || !Number.isFinite(arrived)) return null;
+  const wait = arrived - shared;
+  return wait >= (throughReader ? READER_SHARE_LATE_MS : SLOW_DIRECT_SHARE_ARRIVAL_MS) ? wait : null;
+}
+
+export function shareDeliveryDoor(door: string, source: ShareSource, acceptedAt: string, formatTime: (ms: number) => string): string {
+  const wait = shareArrivalWaitMs(source, acceptedAt);
+  if (wait === null) return door;
+  const shared = Date.parse(source.recordedAt as string);
+  return `${door} · Delayed delivery · Shared ${formatTime(shared)} · Reached Inbox ${formatTime(shared + wait)}`;
 }
 
 /** What his Inbox shows beside a Reader capture: "Reader · Readwise", "Reader · Chrome extension". */
