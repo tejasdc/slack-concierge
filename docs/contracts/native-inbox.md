@@ -2,11 +2,16 @@
 
 ## Delayed Reader shares
 
-A Reader share that reaches the Inbox at least an hour after its recorded share time carries
-`Delayed delivery` in its source byline, with the original share time and the first Inbox acceptance
-time. This includes the iPhone share-extension handoff recorded as a thnkr.ing capture. The single
-accepted capture keeps its original author, words and source identity. The Inbox still orders by
-arrival, and retries keep the first receipt and byline.
+A share that reaches the Inbox late carries `Delayed delivery` in its source byline, with the
+original share time and the first Inbox acceptance time. A Reader share, including the iPhone
+share-extension handoff that went through Reader sorting, is late from one hour, because sorting
+waits by design. An iPhone Share Sheet capture sent straight to the Inbox is late from two minutes,
+Pebble's boundary, because it normally lands within seconds. The Inbox router's input for a late
+direct share carries an "Arrived late" line that names the wait without attributing it, since
+nothing retained says whether the phone, the network or a failed earlier upload held it. One rule
+(`shareArrivalWaitMs`) serves both the byline and the router line. The single accepted capture
+keeps its original author, words and source identity. The Inbox still orders by arrival, and
+retries keep the first receipt and byline.
 
 ## Waiting captures
 
