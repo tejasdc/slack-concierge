@@ -66,7 +66,7 @@ export function readerCaptureRefusal(metadata:Record<string,unknown>|undefined):
 // A share that went through Reader first waits for Reader's sorting agent by design, so only an
 // hour (the Inbox escalation window) counts as late. A Share Sheet capture sent straight to the
 // Inbox normally lands seconds after the extension records it, so it uses Pebble's two-minute
-// boundary: on 2026-12-28 a screenshot shared at 8:38 PM reached the Inbox at 3:19 AM and showed
+// boundary: a screenshot shared 2026-12-28T01:38:54Z reached the Inbox at 08:19:22Z and showed
 // as an ordinary capture. Both use the first accepted arrival, even when the producer retries or
 // the capture is projected in another thread.
 const READER_SHARE_LATE_MS = 60 * 60_000;
