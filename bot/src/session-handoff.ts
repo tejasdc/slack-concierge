@@ -413,6 +413,46 @@ export function peerDeliveryTransfers(requestId:string,sessionId:number,inputId:
   return null;
 }
 
+/** Source inputs that still bind an outgoing child to this exact local obligation.
+ * The child's source never changes, even when both obligations move. */
+export function movedRequestSources(requestId:string,holder:number,inputId:string) {
+  const sources:{holder:number;inputId:string;handoffs:string[]}[]=[];
+  const seen=new Set<number>();
+  const handoffs:string[]=[];
+  while(!seen.has(holder)){
+    seen.add(holder);
+    const input=getAcceptedSessionInput(inputId);
+    if(!input||input.session_id!==holder)break;
+    const previous=db.query(`SELECT handoff.id,handoff.predecessor_session_id,handoff.inventory_json
+      FROM session_handoff_items item JOIN session_handoffs handoff ON handoff.id=item.handoff_id
+      WHERE item.kind='owed' AND item.ref=? AND item.to_session_id=?
+        AND handoff.state='accepted' AND handoff.successor_session_id=item.to_session_id
+        AND handoff.predecessor_session_id=item.from_session_id`).all(requestId,holder) as Pick<HandoffRow,'id'|'predecessor_session_id'|'inventory_json'>[];
+    if(previous.length>1)return [];
+    const handoff=previous[0];
+    // A generic brief may stand for several requests. An explicit inherited input has
+    // its original request identity. A shared brief cannot attribute a new child by itself.
+    const exactInput=input.request_id===requestId||input.request_id===null&&input.id===`request:${requestId}`;
+    const dedicatedBrief=handoff&&input.id===`handoff:${handoff.id}`&&
+       (db.query("SELECT count(*) AS n FROM session_handoff_items WHERE handoff_id=? AND kind='owed'").get(handoff.id) as {n:number}).n===1;
+    if(input.request_id&&input.request_id!==requestId)return [];
+    if(exactInput||dedicatedBrief)
+      sources.push({holder,inputId,handoffs:[...handoffs]});
+    if(!handoff)return sources;
+    const items=(JSON.parse(handoff.inventory_json) as Inventory).items;
+    const originals=items.filter(item=>item.kind==='owed'&&item.source==='local'&&item.ref===requestId);
+    if(originals.length!==1||typeof originals[0].targetInputId!=='string')return [];
+    const original=originals[0].targetInputId;
+    if(input.id!==`handoff:${handoff.id}`&&input.id!==`handoff-input:${handoff.id}:${original}`&&
+       !db.query(`SELECT 1 FROM codex_custody_successors WHERE handoff_id=? AND placement_input_id=?
+         AND successor_session_id=?`).get(handoff.id,input.id,holder))return [];
+    handoffs.push(handoff.id);
+    holder=handoff.predecessor_session_id;
+    inputId=original;
+  }
+  return [];
+}
+
 function proposedHandoff(inputId:string,actionId:string):HandoffRow|null {
   return db.query('SELECT * FROM session_handoffs WHERE requesting_input_id=? AND action_id=?').get(inputId,actionId) as HandoffRow|null;
 }

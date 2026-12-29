@@ -74,7 +74,7 @@ import { followerFraming } from './thread-followers';
 import { requestIdFor as peerRequestId } from './session-peers';
 import { expireQuestionsForFinalReply, fileWorkerNeedInThread, fileWorkerNeedWithoutThread, inboxPostTopicRoot, placeFirstInboxPost, resolveInboxPostPromise, linkForwardedReplyWork, refreshRootMemo, linkInboxDispatchWork, postAgentAnswer, notifyFiledAgentAnswer, recordSessionMessageRoute, releaseFocusForPost, routableMessage, routedMessageFor, topicOfRoot, topicsCommand } from './session-topics';
 import type {unfiledReceivedInputs} from './session-topics';
-import { PeerError, type SessionPeers, type PeerActor } from './session-peers';
+import { PeerError, type SessionPeers, type PeerActor, type PeerWatchWait } from './session-peers';
 import { answersHisOwnMessage, QUIET_REASON_REQUIRED, recordRequesterDecisionReturn, recordTurnOutcome, turnDeclaredByAction, withdrawOpenNeed, type DeclaredTurnOutcome } from './session-turn-outcome';
 import {turnRoutedInput} from './inbox-routing-result';
 import {acceptedInputAuthor,sessionAuthor} from './session-message-author';
@@ -1604,8 +1604,29 @@ export class SessionCommunicationCoordinator {
         db.transaction(()=>recordSessionEvent({eventId:`feature-resolution-revision:${accepted.id}`,sessionId:actor.session,inputId:accepted.id,
             kind:'feature_resolution_revision',payload:snapshot.completion}))();
     }
+    private passivePeerWait(holder:number):boolean {
+        return !db.query(`SELECT 1 FROM turns turn WHERE turn.session_id=? AND turn.status IN ('running','delivering','queued')
+            AND (NOT EXISTS (SELECT 1 FROM session_inputs input WHERE input.id=turn.accepted_input_id
+                AND (input.id LIKE 'request-quiet:%' OR input.id LIKE 'request-hold:%'))
+              OR EXISTS (SELECT 1 FROM turn_steering_messages steering WHERE steering.turn_id=turn.id AND steering.status<>'failed')
+              OR EXISTS (SELECT 1 FROM background_job_status job WHERE job.turn_id=turn.id)) LIMIT 1`).get(holder);
+    }
+
+    /** The routed entrance reads outside the outcome transaction. Committed retries need no peer. */
+    async prepareOutcomeWatchWait(input:{source:CommunicationSource;action_id:string;outcome:string}) {
+        const wake=input.outcome==='done'&&input.source?.input_id?.match(/^request-quiet:([^:]+):\d+/);
+        if(!wake||!this.dependencies.peers)return;
+        const actor=this.actor(input.source);
+        if(db.query('SELECT 1 FROM session_inputs WHERE scope=? AND action_id=? AND receipt_json IS NOT NULL')
+            .get(`communication:${actor.inputId}`,input.action_id))return;
+        const parent=db.query('SELECT * FROM session_communication_requests WHERE request_id=? AND thread_root_input_id IS NOT NULL')
+            .get(wake[1]) as RequestRow|null;
+        if(!parent||parent.outcome||parent.target_session_id!==actor.session||!this.passivePeerWait(actor.session))return;
+        return this.dependencies.peers.readWatchWait(parent);
+    }
+
     /** A live session declares its turn's outcome as a retained, retry-safe action. */
-    outcome(input:{source:CommunicationSource;action_id:string;outcome:DeclaredTurnOutcome;text?:string;quiet_because?:string;summary?:string;his_words?:string;why_not_answered?:string;only_he_can?:string;todo?:string;todo_checked?:TodoState|null|'unavailable';decision_id?:string;approval_action?:string}) {
+    outcome(input:{source:CommunicationSource;action_id:string;outcome:DeclaredTurnOutcome;text?:string;quiet_because?:string;summary?:string;his_words?:string;why_not_answered?:string;only_he_can?:string;todo?:string;todo_checked?:TodoState|null|'unavailable';decision_id?:string;approval_action?:string},remoteWatchWait?:PeerWatchWait) {
         if(this.stopped)throw new Error('Session communication is not accepting requests.');
         const actor=this.actor(input.source);action(input.action_id);
         if(!actor.inputId)throw new Error('Outcome requires an exact native source input and run.');
@@ -1672,7 +1693,8 @@ export class SessionCommunicationCoordinator {
             if(quietWake){
                 const open=db.query('SELECT request_id,source_session_id,target_session_id,thread_root_input_id FROM session_communication_requests WHERE request_id=? AND outcome IS NULL AND thread_root_input_id IS NOT NULL')
                     .get(quietWake[1]) as {request_id:string;source_session_id:number;target_session_id:number;thread_root_input_id:string}|null;
-                if(open?.target_session_id===actor.session&&requestWatchWait(db,actor.session,open.request_id,this.now()))
+                if(open?.target_session_id===actor.session&&(requestWatchWait(db,actor.session,open.request_id,this.now())||
+                    input.outcome==='done'&&this.passivePeerWait(actor.session)&&remoteWatchWait?.(this.now())))
                     waitingRequestId=open.request_id;
                 if(open&&!waitingRequestId&&!runPostedIntoRequestThread(db,open,actor.session,nativeRunId(actor.turn))){
                     const root=requestThreadRoots(db,open.request_id,open.thread_root_input_id,open.source_session_id)[0]!;
@@ -4777,7 +4799,15 @@ export class SessionCommunicationCoordinator {
             recheck(now + 10 * 60_000);
         }
     }
-    private inspectQuietRequest(request: RequestRow) {
+    private async inspectQuietRequest(request: RequestRow) {
+        const peers=this.dependencies.peers;
+        const remoteWatchWait=peers&&this.passivePeerWait(request.target_session_id)
+            ? peers.readWatchWait(request) : undefined;
+        const peerEvidence=remoteWatchWait ? await remoteWatchWait : undefined;
+        const current=this.row(request.request_id);
+        if(!current||current.outcome||current.stalled_at_ms!==null||current.target_session_id!==request.target_session_id||
+           current.target_input_id!==request.target_input_id||this.stopped)return;
+        request=current;
         const now = this.now();
         const recheck = (at: number) => { this.quietChecks.set(request.request_id, at); };
         const holder = getSessionById(request.target_session_id);
@@ -4791,11 +4821,18 @@ export class SessionCommunicationCoordinator {
         };
         // A running turn is not a post he can read: a holder that works for hours without posting is the case the clock exists for
         // (b952e83b, 2026-12-29: 3 h 6 min in one turn). So a working holder follows the same thread-post clock and holds nothing.
-        const working = standing.state === 'working';
-        const wait = requestWatchWait(db, request.target_session_id, request.request_id, now);
+        const localWait = requestWatchWait(db, request.target_session_id, request.request_id, now);
+        const peerWait = peerEvidence&&this.passivePeerWait(request.target_session_id) ? peerEvidence(now) : undefined;
+        // Standing treats every open peer request as work in progress. For this clock only,
+        // an exact returning child with a named watch can prove a passive wait.
+        const working = standing.state === 'working' && !peerWait;
+        const wait = {
+            confirmedDeadlineMs:localWait?.confirmedDeadlineMs ?? peerWait?.confirmedDeadlineMs,
+            interruptedDeadlineMs:localWait?.interruptedDeadlineMs ?? peerWait?.interruptedDeadlineMs
+        };
         const interrupted = wait?.interruptedDeadlineMs !== undefined;
         // The turn a recovery wake itself opened is the holder acting on the gap in its renewing watch: leave that episode alone.
-        if (working && interrupted && this.onlyQuietWakeLive(request)) return recheck(now + STILL_WAITING_AFTER_MS);
+        if (standing.state === 'working' && interrupted && this.onlyQuietWakeLive(request)) return recheck(now + STILL_WAITING_AFTER_MS);
         if (!working && wait?.confirmedDeadlineMs !== undefined) {
             // The accepted partial records what will wake this request. A watch elsewhere
             // in the same session alone cannot account for silence in this thread.

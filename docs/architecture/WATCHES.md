@@ -216,6 +216,15 @@ widen the gap if a recent cursor had not reached disk. Restoring a ledger backup
 separate cursor store likewise widens coverage gaps, never invents observation. The sidecar is
 derived watch evidence; registrations and terminal outcomes are authoritative in the ledger.
 
+The authenticated exact peer request status can include watch evidence for an open delivery
+with a named progress reply. The recipient checks the reply's author against the exact
+accepted handoffs, then checks the watch series under the current recipient. The response
+carries only observation timing and the relevant deadlines. Confirmation and an interrupted
+renewal can coexist. The parent stays quiet on confirmed coverage and gets one private
+recovery wake per hold episode when renewal continues across a gap. A gap without renewal
+leaves the ordinary reminders in effect. See [session ownership](SESSION-OWNER.md#requests-and-returns)
+and the [peer-watch incident](../incidents/2026-12-29-peer-watch-wait.md).
+
 On 2026-10-31 at 08:16:55 UTC, an unchanged file watch's one-row update occupied the owner loop
 for 1,975 ms with 143 ms of process CPU over the lag interval. Similar calls occupied 1,041 and
 1,144 ms at 08:22 and 08:24. Two independent history reads ended 118 ms after the first lag;

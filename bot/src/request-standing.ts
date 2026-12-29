@@ -118,8 +118,10 @@ function dependencies(source:Database,holder:number,requestId:string):{agents:St
  * holder (many agents wait without naming it). It wakes the session when it fires, fails or expires, so a request held on
  * it is not quiet. A gap in coverage is not a live watch.
  */
-type WaitingWatch={watch_id:string;deadline_ms:number;condition_json:string;created_at_ms:number;
- last_observed_ms:number|null;gaps_json:string;named:number;renew_ms:number|null};
+export type WaitWatch={watch_id:string;deadline_ms:number;created_at_ms:number;
+ last_observed_ms:number|null;gaps_json:string;renew_ms:number|null};
+type WaitingWatch=WaitWatch&{condition_json:string;named:number};
+export type WatchWait={confirmedDeadlineMs?:number;interruptedDeadlineMs?:number};
 const waitingWatchesSql=`SELECT watch.watch_id,watch.deadline_ms,watch.condition_json,watch.created_at_ms,watch.last_observed_ms,watch.gaps_json,watch.renew_ms,
    coalesce(watch.series_id,watch.watch_id) IN (SELECT coalesce(named.series_id,named.watch_id) FROM session_communication_events reply
     JOIN watches named ON named.watch_id=json_extract(reply.payload_json,'$.waitingOnWatch') WHERE reply.request_id=? AND reply.kind='progress') AS named
@@ -134,21 +136,30 @@ export function liveWatchOf(source:Database,holder:number,requestId:string,nowMs
  * A named renewal will still report a fire or expiry even when the previous
  * observation interval cannot be proved. Preserve that distinction for recovery.
  */
-export function requestWatchWait(source:Database,holder:number,requestId:string,nowMs:number):
- {confirmedDeadlineMs?:number;interruptedDeadlineMs?:number}|undefined {
+export function requestWatchWait(source:Database,holder:number,requestId:string,nowMs:number):WatchWait|undefined {
  const watches=source.query(`SELECT * FROM (${waitingWatchesSql}) WHERE named ORDER BY deadline_ms ASC`)
   .all(requestId,holder,nowMs) as WaitingWatch[];
+ const {confirmedDeadlineMs,interruptedDeadlineMs}=watchWaitEvidence(watches,nowMs);
+ if(confirmedDeadlineMs!==undefined||interruptedDeadlineMs!==undefined)
+  return {confirmedDeadlineMs,interruptedDeadlineMs};
+}
+
+export function watchWaitEvidence(watches:WaitWatch[],nowMs:number):WatchWait&{confirmedObservedAtMs?:number} {
  let confirmedDeadlineMs:number|undefined;
+ let confirmedObservedAtMs:number|undefined;
  let interruptedDeadlineMs:number|undefined;
  for(const watch of watches){
   const observation=observationForWatch(watch);
-  if(nowMs-observation.lastObservedAt<=WATCH_GAP_MS && ['[]',''].includes(observation.gapsJson))
-   confirmedDeadlineMs??=watch.deadline_ms;
+  if(nowMs-observation.lastObservedAt<=WATCH_GAP_MS && ['[]',''].includes(observation.gapsJson)){
+   if(confirmedDeadlineMs===undefined){
+    confirmedDeadlineMs=watch.deadline_ms;
+    confirmedObservedAtMs=observation.lastObservedAt;
+   }
+  }
   else if(watch.renew_ms!==null)
    interruptedDeadlineMs??=watch.deadline_ms;
  }
- if(confirmedDeadlineMs!==undefined||interruptedDeadlineMs!==undefined)
-  return {confirmedDeadlineMs,interruptedDeadlineMs};
+ return {confirmedDeadlineMs,confirmedObservedAtMs,interruptedDeadlineMs};
 }
 
 /** The standing of one open local or peer communication request, or null when it is not open. */

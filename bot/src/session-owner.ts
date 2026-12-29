@@ -6208,7 +6208,8 @@ ${input.text}`;
             throw new SessionOwnerError('Peer request intake requires an authenticated peer.',403,'PEER_UNAUTHORIZED');
           result=await peers.accept(body,parts.length===3);
         }
-        else if(request.method==='GET'&&parts[1]==='requests'&&parts.length===3)result=peers.status(parts[2]!);
+        else if(request.method==='GET'&&parts[1]==='requests'&&parts.length===3)
+          result=peers.status(parts[2]!,url.searchParams.get('watchWait')==='1'&&request.headers.get('x-concierge-verified-peer')==='1');
         else if(request.method==='POST'&&parts[1]==='requests'&&parts[3]==='replies'&&parts.length===4)result=peers.receiveReply(parts[2]!,body);
         else if(request.method==='POST'&&parts[1]==='requests'&&parts[3]==='notify'&&parts.length===4)result=await peers.notified(parts[2]!);
         else if(request.method==='POST'&&parts[1]==='requests'&&parts[3]==='cancel'&&parts.length===4){
