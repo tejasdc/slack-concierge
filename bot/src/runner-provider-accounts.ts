@@ -731,7 +731,13 @@ export function runnerAccountHome(key: AccountProvider, accountLabel: string): s
  */
 export function runnerAccountReadHome(key: AccountProvider, accountLabel: string): string | null {
   const signedIn = runnerAccountHome(key, accountLabel);
-  if (signedIn || key !== "claude-code") return signedIn;
+  if (signedIn) return signedIn;
+  // The shared App Server writes every Codex conversation into the live root whichever account it
+  // is signed into, so reading one needs that root, not the account's current sign-in. After the
+  // live root switched accounts, every timestamp read for tejas@chann.app's conversations was
+  // refused and their kept windows were rebuilt on each read (2026-12-29, concierge:12055).
+  if (key === "codex") return existsSync(liveRoot(key)) ? liveRoot(key) : null;
+  if (key !== "claude-code") return null;
   const recorded = claudeAccountFolders(accountLabel);
   return recorded.length === 1 ? recorded[0]! : null;
 }

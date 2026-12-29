@@ -315,6 +315,8 @@ const CODEX_WINDOW_PAGE=20;
 const CODEX_WINDOW_TOPUP_PAGES=25;
 const CODEX_WINDOW_BUILD_PAGES=60;
 export const CODEX_WINDOW_DIALOGUE=40;
+/** The runner's own refusal bound for one timestamp read (runner-provider-history-client). */
+const RUNNER_TIMESTAMP_IDENTITIES=2000;
 
 function codexWindowPath(thread:string){
   if(!/^[A-Za-z0-9-]{8,80}$/.test(thread))throw new Error("INVALID_HISTORY_REQUEST");
@@ -394,10 +396,18 @@ export async function readCodexHistoryWindow(input:{sessionUuid:string;want?:{di
     // or the whole rollout when nothing usable is kept.
     const resumable=met>=0?loaded!.mark:null;
     const identities=pages.flatMap(page=>page.data.flatMap(entry=>typeof entry?.turnId==='string'&&typeof entry?.item?.id==='string'?[{turnId:entry.turnId,itemId:entry.item.id}]:[]));
-    let undated=false;
+    // A runner read asks again for every kept item still without its provider time, so a window
+    // kept while the runner could not date it is dated by the next read that can.
+    const listed=new Set(identities.map(identity=>JSON.stringify([identity.turnId,identity.itemId])));
+    if(input.runner&&input.account&&met>=0)for(const segment of kept!.segments)for(const entry of segment.entries){
+      const key=JSON.stringify([entry.turnId,entry.id]);
+      if(identities.length<RUNNER_TIMESTAMP_IDENTITIES&&!listed.has(key)&&entry.messages.some(message=>message.timestampSource!=="provider")){
+        identities.push({turnId:entry.turnId,itemId:entry.id});listed.add(key);
+      }
+    }
     const read=input.runner&&input.account?null:await codexTranscriptTimestampsAfter(thread,request,resumable);
     const timestamps=input.runner&&input.account
-      ?await runnerCodexTimestampsOrNone(input.runner,input.account,thread,identities,()=>{undated=true;})
+      ?await runnerCodexTimestampsOrNone(input.runner,input.account,thread,identities,()=>noteDetail('timestamps','unavailable'))
       :read?.timestamps??new Map<string,string|null>();
     noteDetail('timestamps_from',input.runner&&input.account?'runner':'local');
     lap('timestamps_ms');
@@ -421,6 +431,10 @@ export async function readCodexHistoryWindow(input:{sessionUuid:string;want?:{di
         if(index>0)segments.push({entries:landing.entries.slice(0,index),next:landing.next});
         segments.push(...kept!.segments.slice(at+1));
       }
+      for(const segment of segments)for(const entry of segment.entries)for(const message of entry.messages){
+        const timestamp=message.timestampSource==="provider"?undefined:timestamps.get(JSON.stringify([message.turnId,message.id]));
+        if(timestamp){message.createdAt=timestamp;message.timestampSource="provider";}
+      }
     }
     // Keep the newest pages that hold the readable window; older pages are read on demand.
     let keep=segments.length;
@@ -432,9 +446,10 @@ export async function readCodexHistoryWindow(input:{sessionUuid:string;want?:{di
     // A rollout that only gained bookkeeping (token counts) leaves the kept window as it was.
     const text=JSON.stringify(window);
     lap('window_build_ms');
-    // A window built without the runner's times is served but not kept: top-ups date only newly
-    // listed items, so keeping it would leave these messages undated until a full rebuild.
-    if(!undated)saveCodexWindow(thread,text===loaded?.text?null:text,read?.mark??null);
+    // A window is kept even when the runner could not date it: not keeping it made every read of
+    // a live conversation list 25 pages and rebuild (0.4-3.7 s per read, concierge:12055 on
+    // 2026-12-29). Its undated items are asked for again on each later runner read, above.
+    saveCodexWindow(thread,text===loaded?.text?null:text,read?.mark??null);
     lap('window_save_ms');
   }
   // Answer with the newest pages that complete what was asked, not the whole kept window.

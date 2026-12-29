@@ -874,6 +874,9 @@ Claude account's folder by its recorded account even after its sign-in lapsed; l
 resuming, forking and restore keep requiring a signed-in home. A read whose account has no folder
 on the runner is refused as `PROVIDER_ACCOUNT_HOME_UNAVAILABLE: … for <account>`, naming it. On
 2026-12-17 hey@tejas.nyc's cleared sign-in made every history read of its conversations fail.
+A Codex history read whose account is not the live root's current sign-in reads the live root
+(`~/.codex`), where the shared App Server writes every conversation; on 2026-12-29 an account
+switch made every Codex timestamp read for tejas@chann.app fail.
 
 Usage breakdown follows the same boundary. The runner scans its registered account homes into its
 own incremental cache. For a report, the owner sends a compressed, one-week snapshot of the
