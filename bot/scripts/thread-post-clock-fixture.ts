@@ -323,10 +323,12 @@ try {
   for(const instance of [macPeers,macCommunication]){(instance as any).stopped=false;instance.wake=()=>{};}
   let mode:'current'|'old'|'offline'|'stale'='current';
   let afterRead:(()=>void)|undefined;
+  let holdTransport:(()=>Promise<void>)|undefined;
   let reads=0;
   const listener=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(request){
     if(request.headers.get('authorization')!=='Bearer fixture')return new Response(null,{status:401});
     reads++;
+    await holdTransport?.();
     if(mode==='offline')return new Response(null,{status:503});
     const url=new URL(request.url);
     if(mode==='old')url.search='';
@@ -394,14 +396,49 @@ try {
 
     const inspect=async()=>{
       (server as any).quietWakeTimes=[];
-      await (server as any).inspectQuietRequest(row(parent));
+      (server as any).inspectQuietRequest(row(parent));
+      await server.idle();
     };
     const postOutcome=(source:ReturnType<typeof start>,action_id:string)=>route(new Request('http://fixture/session-communication/outcome',
       {method:'POST',body:JSON.stringify({source,action_id,outcome:'done'})}));
     clock+=2*HOUR;
     const observe=(watch:string)=>db.query('UPDATE watches SET last_observed_ms=? WHERE watch_id=?').run(clock,watch);
     observe('peer-original');
-    await inspect();
+    live(recipientFinal.holder,'mac-running-watch-event');
+    retainSessionInput({id:'mac-queued-watch-event',sessionId:recipientFinal.holder,scope:'peer-watch-fixture',actionId:'queued',
+      kind:'input',origin:'service',payload:{text:'A second watch event is queued.'}});
+    enqueueSessionInput('mac-queued-watch-event');
+    const busyMac=macPeers.status(child,true);
+    assert.equal(busyMac.stillWorking,true);
+    assert.ok(busyMac.watchWait?.confirmedDeadlineMs,'a busy Mac still confirms its named watch');
+    db.query('UPDATE turns SET provider_input_acknowledged_at=NULL WHERE id=?').run(recipientFinal.turn);
+    assert.equal(macPeers.status(child,true).watchWait,undefined,'the current placement must be acknowledged');
+    db.query('UPDATE turns SET provider_input_acknowledged_at=CURRENT_TIMESTAMP WHERE id=?').run(recipientFinal.turn);
+    const entered=Promise.withResolvers<void>();
+    const releaseRead=Promise.withResolvers<void>();
+    holdTransport=()=>{entered.resolve();return releaseRead.promise;};
+    for(const entry of db.query('SELECT request_id FROM session_communication_requests WHERE request_id<>?').all(parent) as {request_id:string}[])
+      (server as any).quietChecks.set(entry.request_id,Number.MAX_SAFE_INTEGER);
+    let scanTimeout:ReturnType<typeof setTimeout>|undefined;
+    try {
+      const scan=(server as any).scanQuietRequests();
+      await Promise.race([
+        (async()=>{
+          await entered.promise;
+          const readsWhilePending=reads;
+          await scan;
+          await (server as any).scanQuietRequests();
+          assert.equal(reads,readsWhilePending,'successive reconciliation scans keep a single in-flight check');
+        })(),
+        new Promise<never>((_,reject)=>{scanTimeout=setTimeout(()=>reject(new Error('Quiet scan waited for the held peer read')),2_000);})
+      ]);
+      assert.equal(quietInputs(parent).length,0,'the pending read emitted no wake');
+    } finally {
+      if(scanTimeout)clearTimeout(scanTimeout);
+      holdTransport=undefined;
+      releaseRead.resolve();
+    }
+    await server.idle();
     assert.equal(quietInputs(parent).length,0,'the exact inherited child accounts for the passive wait');
     mode='old';
     await inspect();
@@ -442,6 +479,7 @@ try {
     db.query("UPDATE watches SET series_id='peer-original',renew_ms=? WHERE watch_id='peer-renewal'").run(8*HOUR);
     const completed=await postOutcome(quietWake,'renewed');
     assert.equal(completed.ok,true,await completed.clone().text());
+    endTurns(recipientFinal.holder);
     mode='offline';
     const beforeRetry=reads;
     assert.equal((await (await postOutcome(quietWake,'renewed')).json()).duplicate,true);
@@ -470,6 +508,7 @@ try {
     db.query("UPDATE watches SET renew_ms=NULL WHERE watch_id='peer-renewal'").run();
     await inspect();
     assert.equal(quietInputs(parent).length,2,'a gap without renewal brings back ordinary reminders');
+    console.log('busy Mac watch and nonblocking quiet scan passed');
     console.log('peer watch wait fixture passed');
   }finally{listener.stop(true);}
   assert.deepEqual(errors,[]);

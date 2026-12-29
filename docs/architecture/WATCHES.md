@@ -218,7 +218,8 @@ derived watch evidence; registrations and terminal outcomes are authoritative in
 
 The authenticated exact peer request status can include watch evidence for an open delivery
 with a named progress reply. The recipient checks the reply's author against the exact
-accepted handoffs, then checks the watch series under the current recipient. The response
+accepted handoffs, then checks the watch series under the current recipient. The recipient
+can confirm an acknowledged delivery while it is handling or queuing its own watch events. The response
 carries only observation timing and the relevant deadlines. Confirmation and an interrupted
 renewal can coexist. The parent stays quiet on confirmed coverage and gets one private
 recovery wake per hold episode when renewal continues across a gap. A gap without renewal

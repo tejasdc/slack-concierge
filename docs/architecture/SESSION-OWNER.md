@@ -249,7 +249,9 @@ something itself stuck is woken at once and then every 15 minutes.
 The clock and the quiet outcome check can also follow an exact returning peer work request.
 The sender matches the child's retained source input to the parent obligation, following
 accepted handoffs that moved both when needed. It reads the recipient's current watch evidence
-through the authenticated exact request status immediately before deciding. A current holder
+through the authenticated exact request status immediately before deciding. The clock uses a
+keyed task outside the shared reconciliation sweep, so a sleeping peer does not delay
+unrelated admissions or returns. A current holder
 with only a quiet or hold wake in flight can use this evidence. A failed read, a settled
 child, or an active work turn leaves the ordinary clock and outcome rules in effect.
 

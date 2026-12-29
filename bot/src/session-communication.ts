@@ -1622,7 +1622,7 @@ export class SessionCommunicationCoordinator {
         const parent=db.query('SELECT * FROM session_communication_requests WHERE request_id=? AND thread_root_input_id IS NOT NULL')
             .get(wake[1]) as RequestRow|null;
         if(!parent||parent.outcome||parent.target_session_id!==actor.session||!this.passivePeerWait(actor.session))return;
-        return this.dependencies.peers.readWatchWait(parent);
+        return this.dependencies.peers.prepareWatchWait(parent)?.();
     }
 
     /** A live session declares its turn's outcome as a retained, retry-safe action. */
@@ -4799,15 +4799,30 @@ export class SessionCommunicationCoordinator {
             recheck(now + 10 * 60_000);
         }
     }
-    private async inspectQuietRequest(request: RequestRow) {
+    private inspectQuietRequest(request: RequestRow) {
+        const key=`quiet-watch:${request.request_id}`;
+        if(this.tasks.has(key))return;
         const peers=this.dependencies.peers;
-        const remoteWatchWait=peers&&this.passivePeerWait(request.target_session_id)
-            ? peers.readWatchWait(request) : undefined;
-        const peerEvidence=remoteWatchWait ? await remoteWatchWait : undefined;
-        const current=this.row(request.request_id);
-        if(!current||current.outcome||current.stalled_at_ms!==null||current.target_session_id!==request.target_session_id||
-           current.target_input_id!==request.target_input_id||this.stopped)return;
-        request=current;
+        const read=peers&&this.passivePeerWait(request.target_session_id)
+            ? peers.prepareWatchWait(request) : undefined;
+        if(!read)return this.applyQuietCheck(request);
+        // A sleeping peer can hold this check for the read deadline. Keep the shared
+        // reconciliation lane free for accepted inputs, returns and other requests.
+        this.schedule(key,async()=>{
+            if(this.stopped)return;
+            const evidence=await read();
+            if(this.stopped)return;
+            const current=this.row(request.request_id);
+            if(current.outcome||current.stalled_at_ms!==null||!current.thread_root_input_id)return;
+            if(current.target_session_id!==request.target_session_id||current.target_input_id!==request.target_input_id){
+                this.wake();
+                return;
+            }
+            this.applyQuietCheck(current,evidence);
+            this.arm();
+        });
+    }
+    private applyQuietCheck(request: RequestRow,peerEvidence?:PeerWatchWait) {
         const now = this.now();
         const recheck = (at: number) => { this.quietChecks.set(request.request_id, at); };
         const holder = getSessionById(request.target_session_id);
