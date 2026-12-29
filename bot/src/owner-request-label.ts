@@ -17,6 +17,7 @@ const mutationPaths=[
  '/consultations','/resurrections','/resurrections/native',
  '/peers/requests','/peers/requests/corrected-attachment','/peers/requests/:id/replies','/peers/requests/:id/notify','/peers/requests/:id/cancel','/peers/requests/:id/prompt-answer',
  '/peers/operations','/peers/operations/:id/outcome','/peers/links','/peers/lab','/peers/project-notices','/peers/mac-disk-warning',
+ '/peers/handoff-proposals','/peers/handoff-proposals/confirm',
  '/handoffs','/handoffs/:id/accept','/handoffs/:id/withdraw','/agent-report','/focus-hold','/focus-hold/release',
  '/pause-all','/pause-all/resume','/pause-all/peer','/inbox/queue-actions','/inbox/areas','/inbox/areas/:id/actions',
  '/journal/observations','/canvas-observations','/sessions/:id/canvas-observations','/sessions/:id/feature-requests','/mac-browser-fallback',

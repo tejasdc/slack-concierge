@@ -98,6 +98,9 @@ wording and Tejas's quoted reasons as dated evidence, not current operating auth
 - A new native conversation answers complete empty history only while its retained creation has no first input, turns or provider binding; see [history index](docs/architecture/PROVIDER-HISTORY-INDEX.md).
 - Marked messages held by per-session Pause retain their original admission identity;
   see [session recovery](docs/architecture/SESSION-OWNER.md#identity-and-admission).
+- The current requester for open work on another Concierge instance can forward
+  an authenticated [handoff proposal](docs/runbooks/ROUTER-ACTIONS.md#provider-change-handoff).
+  Acceptance still belongs to the successor on the predecessor's machine.
 - Claude Code resumed directly in the terminal retains a command source for its
   current prompt through the managed hooks. See
   [terminal Claude Code turns](docs/architecture/SESSION-OWNER.md#terminal-claude-code-turns).

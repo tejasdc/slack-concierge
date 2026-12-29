@@ -1039,6 +1039,21 @@ provider-change` is refused with the exact handoff command instead. Ordinary
 The [session owner](../architecture/SESSION-OWNER.md#provider-change-handoff) owns the
 transfer and fencing contract.
 
+An agent on another Concierge instance can propose only for an open work request
+whose requester place it holds. Name both the discovered peer address and the
+exact existing request:
+
+```bash
+router-actions.sh sessions handoff 'mac/session:…' --request '<peer-request-id>' \
+  --provider cx-luna --reason '<reason for the provider change>' <source-flags> --action-id A
+```
+
+The other instance must answer live. The returned receipt identifies the proposal
+and successor. The Mac-local successor reads its brief and acknowledges its own
+current inventory. The Mac-local predecessor can withdraw the proposal. A dropped
+connection can leave a proposal unconfirmed. Retry only with the same live source,
+action ID and arguments to recover its receipt.
+
 **Watching without waiting.** `sessions watch file <absolute-path> --until <ISO time|90s|30m|2h|1d> [--renew]`,
 `sessions watch command --cwd <dir> --until … -- <argv…>`, `sessions watch list` and
 `sessions watch cancel <watch-id>` (each with the run's `--source-input/--source-run` and, except

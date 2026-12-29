@@ -2367,7 +2367,7 @@ export class SessionCommunicationCoordinator {
         return handoffObligations(actor.session,target,{inputId:actor.inputId,runId:nativeRunId(actor.turn)});
     }
     async handoff(input:{source:CommunicationSource;verb:'propose'|'accept'|'withdraw';address?:string;provider?:string;model?:string;effort?:string;
-      reason?:string;session_name?:string;action_id?:string;handoff_id?:string;digest?:string}) {
+      reason?:string;session_name?:string;action_id?:string;handoff_id?:string;digest?:string;request_id?:string}) {
         if(this.stopped)throw new Error('Session communication is not accepting requests.');
         const actor=this.actor(input.source);
         if(!actor.inputId)throw new Error('Handoff requires an exact native source input and run.');
@@ -2375,11 +2375,20 @@ export class SessionCommunicationCoordinator {
             this.fenced(actor);
             if(!input.address||!input.provider||!input.reason||!input.action_id)throw new Error('Handoff needs predecessor address, provider, reason and stable action ID.');
             action(input.action_id);
+            const remote=this.dependencies.peers?.splitAddress(input.address);
+            if(remote){
+                if(!input.request_id)throw new Error('A peer handoff needs --request with the exact open peer request ID.');
+                return this.peers().forwardHandoff(this.peerActor(actor),{...remote,requestId:input.request_id,provider:input.provider,
+                    model:input.model,effort:input.effort,reason:input.reason,sessionName:input.session_name,actionId:input.action_id},
+                    ()=>{this.fenced(this.actor(input.source));});
+            }
+            if(input.request_id!==undefined)throw new Error('An exact peer request is only used with a discovered peer handoff address.');
             const proposed=await proposeHandoff({actorSession:actor.session,inputId:actor.inputId,runId:nativeRunId(actor.turn),
                 predecessorId:this.address(input.address).session,provider:input.provider,model:input.model,effort:input.effort,
                 reason:input.reason,sessionName:input.session_name,actionId:input.action_id});
             this.wake();return proposed;
         }
+        if(input.request_id!==undefined)throw new Error('Peer requester authority is for proposals only.');
         if(!input.handoff_id)throw new Error('Name the exact handoff ID.');
         if(input.verb==='accept'){
             if(!input.digest)throw new Error('Acknowledge the exact inventory digest.');

@@ -24,8 +24,9 @@ import {TURN_STATE} from './session-receipt-state';
 import {meaningIndex} from './meaning-index';
 import {isSignInRenewalAction} from './signin-hold-view';
 import {boundRenewalDiagnostic, preauthFailure, sanitizePreauthError, type RenewalDiagnostic} from './signin-renewal-diagnostic';
-import {supersededBy} from './session-handoff';
-import {acceptedInputForTurn,carryingTurn,enqueueSessionInput,getAcceptedSessionInput,handedToARun, withdrawUnstartedServiceInput,humanAuthored,isInferredFinal,nativeRunId,recordSessionEvent,recoverUnsentSteeredInput,retainSessionInput,sessionInputProvenance,sessionMetadata,updateSessionMetadata} from './session-inputs';
+import {proposePeerHandoff,supersededBy} from './session-handoff';
+import {PEER_HANDOFF_ROUTE,PEER_HANDOFF_SCOPE,peerHandoffSource,readPeerHandoffProposal,type HandoffSelection,type PeerHandoffProposal} from './peer-handoff-proposal';
+import {acceptedInputForTurn,carryingTurn,enqueueSessionInput,getAcceptedSessionInput,handedToARun, withdrawUnstartedServiceInput,humanAuthored,isInferredFinal,nativeRunId,recordSessionEvent,recoverUnsentSteeredInput,retainSessionInput,sessionInputProvenance,sessionMetadata,stablePayload,updateSessionMetadata} from './session-inputs';
 import {heldRequestNotice,inputHold,readInputExecution,resolveSessionAddress,sessionAddress,SessionOwnerError,type SessionOwner} from './session-owner';
 import {log,errorFields} from './log';
 import {deliverRequestReminder} from './request-reminder-carrier';
@@ -474,6 +475,7 @@ export class SessionPeers {
   private readonly tasks=new Map<string,Promise<void>>();
   private readonly again=new Set<string>();
   private readonly requestReconciliations=new Map<string,Promise<void>>();
+  private readonly handoffProposals=new Map<string,{payload:string;validate:()=>void}>();
   private reconciliation:Promise<void>|null=null;
   private reconciliationDirty=false;
   private stopped=true;
@@ -842,6 +844,78 @@ export class SessionPeers {
   }
   owns(requestId:string){return !!db.query('SELECT 1 FROM session_peer_requests WHERE request_id=?').get(requestId);}
   hasDelivery(requestId:string){return !!db.query('SELECT 1 FROM session_peer_deliveries WHERE request_id=?').get(requestId);}
+  private handoffRequest(actor:PeerActor,requestId:string,peer:string):PeerHandoffProposal['requestSource'] {
+    const request=this.row(requestId);
+    if(request.peer!==peer||!holdsRequesterPlace(actor.session,request.source_session_id))
+      throw new SessionOwnerError('Only the holder of this peer request’s requester place can propose its handoff.',409,'PEER_HANDOFF_REQUESTER');
+    const operation=db.query(`SELECT id FROM session_inputs
+      WHERE request_id=? AND kind='request' AND source_input_id=? AND action_id=? ORDER BY rowid LIMIT 1`)
+      .get(requestId,request.source_input_id,request.action_id) as {id:string}|null;
+    if(request.outcome||!['recorded','admitted'].includes(request.status)||request.delivery_json!==null
+      ||!request.remote_session_id||!request.remote_address||request.remote_operation_id!==`request:${requestId}`
+      ||!request.source_turn_id||!operation||JSON.parse(request.payload_json).requestedEffect!=='work')
+      throw new SessionOwnerError('The peer request must still be open work with an exact acceptance receipt.',409,'PEER_HANDOFF_REQUEST_STATE');
+    return {inputId:request.source_input_id,runId:nativeRunId(request.source_turn_id),
+      operationId:operation.id,recipientSessionId:request.remote_session_id};
+  }
+  async forwardHandoff(actor:PeerActor,input:HandoffSelection&{peer:string;address:string;requestId:string},validateActor:()=>void) {
+    const client=this.client(input.peer);
+    const requestSource=this.handoffRequest(actor,input.requestId,input.peer);
+    const proposal=readPeerHandoffProposal({...input,destination:input.peer,
+      requestSource,
+      origin:{peer:this.self,sessionId:`concierge:${actor.session}`,inputId:actor.inputId,runId:nativeRunId(actor.turn)}});
+    const validate=()=>{
+      if(this.stopped)throw new Error('Session communication is not accepting peer proposals.');
+      validateActor();
+      if(!isDeepStrictEqual(requestSource,this.handoffRequest(actor,input.requestId,input.peer)))
+        throw new SessionOwnerError('The original peer request proof changed.',409,'PEER_HANDOFF_REQUEST_STATE');
+    };
+    validate();
+    const id=peerHandoffSource(proposal),payload=stablePayload(proposal);
+    // Freeze the caller's action before crossing the peer boundary. A changed retry cannot
+    // send another proposal, including when it names a different peer or predecessor.
+    const sentId=`${id}:sent`;
+    retainSessionInput({id:sentId,scope:PEER_HANDOFF_SCOPE,actionId:sentId,sessionId:actor.session,kind:'action',origin:'agent',
+      sourceInputId:actor.inputId,sourceRunId:proposal.origin.runId,payload:proposal});
+    if(this.handoffProposals.has(id))throw new Error('This exact peer handoff is already being checked. Retry the same action if its result is unknown.');
+    this.handoffProposals.set(id,{payload,validate});
+    try {
+      const result=await client.request<Awaited<ReturnType<typeof proposePeerHandoff>>>('POST',PEER_HANDOFF_ROUTE,proposal,25_000,false);
+      if(!result||typeof result.handoffId!=='string'||typeof result.address!=='string'||!result.address.startsWith('session:')
+        ||typeof result.successor!=='string'||!['proposed','accepted','withdrawn'].includes(result.state))
+        throw new PeerError('The peer did not return the exact handoff receipt.','unreachable');
+      db.query('UPDATE session_inputs SET receipt_json=? WHERE id=?').run(JSON.stringify({state:'completed',handoff:result}),sentId);
+      return {...result,peer:input.peer,address:this.presentedAddress(input.peer,result.address),
+        successor:this.presentedSession(input.peer,result.successor)};
+    }catch(error){
+      if(error instanceof PeerError&&(error.kind==='unreachable'||error.status!==null&&error.status>=500))
+        throw new SessionOwnerError(`Peer handoff proposal is unconfirmed: ${error.message} Retry only the same action and arguments from this live source to recover its receipt.`,503,'PEER_HANDOFF_UNCONFIRMED');
+      throw error;
+    }finally{
+      this.handoffProposals.delete(id);
+    }
+  }
+  confirmHandoffRequester(body:unknown) {
+    const proposal=readPeerHandoffProposal(body);
+    const pending=this.handoffProposals.get(peerHandoffSource(proposal));
+    if(proposal.origin.peer!==this.self||!pending||pending.payload!==stablePayload(proposal))
+      throw new SessionOwnerError('The requester owner has no matching live handoff proposal.',409,'PEER_HANDOFF_NOT_ATTESTED');
+    pending.validate();
+    return {confirmed:true};
+  }
+  async receiveHandoffProposal(body:unknown) {
+    const proposal=readPeerHandoffProposal(body);
+    if(this.stopped||proposal.destination!==this.self)
+      throw new SessionOwnerError('This peer is not accepting the addressed handoff proposal.',409,'PEER_HANDOFF_DESTINATION');
+    const requester=this.client(proposal.origin.peer);
+    const predecessor=resolveSessionAddress(proposal.address);
+    const result=await proposePeerHandoff(predecessor.id,proposal,async()=>{
+      const answer=await requester.request<{confirmed:boolean}>('POST',`${PEER_HANDOFF_ROUTE}/confirm`,proposal,4_000,false);
+      if(answer?.confirmed!==true)throw new SessionOwnerError('The requester owner did not attest this exact proposal.',409,'PEER_HANDOFF_NOT_ATTESTED');
+    });
+    this.wake();
+    return result;
+  }
   private presentedSession(peer:string,remote:string){return receiveSessionFromPeer(remote,peer,this.self);}
   private presentedAddress(peer:string,address:string){return address.startsWith('session:')?`${peer}/${address}`:address;}
   async ask(actor:PeerActor|ContextPeerActor,input:{peer:string;action_id:string;address?:string;provider?:string;effort?:string;escalationReason?:string;purpose?:'research'|'design-critique'|'design-review';providerReason?:string;project?:string;title?:string;summary?:string;text:string;

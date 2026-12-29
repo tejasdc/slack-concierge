@@ -5,6 +5,8 @@ import {nativeRunId,sessionMetadata,updateSessionMetadata} from './session-input
 import {proposeHandoff,queuedWorkMovable,withdrawHandoff} from './session-handoff';
 import {log} from './log';
 import {automaticMoveRefusal,type MoveKindRefusal} from './automatic-move-kind';
+import {PINNED_SQL,pinned} from './provider-session-pin';
+export {PINNED_SQL,pinned} from './provider-session-pin';
 
 /**
  * Moves agent sessions whose queued work their provider cannot start (its allowance is spent or a
@@ -53,24 +55,6 @@ function receiver(session:SessionRow):{target:NonNullable<ReturnType<typeof newW
   const target=startable.filter(room=>room.used<RECEIVER_STOP_PERCENT)
     .sort((a,b)=>Number(a.provider==='antigravity')-Number(b.provider==='antigravity')||b.providerRoom-a.providerRoom||a.used-b.used)[0]??null;
   return {target,reason:target?null:startable.length?'receiver_above_stop':'no_receiver'};
-}
-
-/**
- * Pinned means Tejas himself chose this session's provider or model: the owner recorded it at creation
- * (providerChosenBy), or, for sessions made before that record, his own create named a provider or model,
- * or his model control cleared Automatic's choice. An agent-passed --provider, the owner's own transfers
- * and handoff successors are not his choice and may move. PINNED_SQL must match this rule.
- */
-export const PINNED_SQL=`(COALESCE(json_extract(session.native_metadata_json,'$.providerChosenBy'),'')='tejas'
-  OR json_extract(session.native_metadata_json,'$.automaticProviderChoice') IS 0
-  OR EXISTS (SELECT 1 FROM session_inputs made WHERE made.session_id=session.id AND made.kind='create' AND made.origin='human'
-    AND (COALESCE(json_extract(made.payload_json,'$.provider'),'auto')<>'auto' OR json_extract(made.payload_json,'$.model') IS NOT NULL)))`;
-
-export function pinned(session:SessionRow):boolean {
-  const meta=sessionMetadata(session);
-  return meta.providerChosenBy==='tejas'||meta.automaticProviderChoice===false
-    ||!!db.query(`SELECT 1 FROM session_inputs made WHERE made.session_id=? AND made.kind='create' AND made.origin='human'
-      AND (COALESCE(json_extract(made.payload_json,'$.provider'),'auto')<>'auto' OR json_extract(made.payload_json,'$.model') IS NOT NULL) LIMIT 1`).get(session.id);
 }
 
 /** At most one skip line per session and reason in this window, in memory: a restart may repeat one. */

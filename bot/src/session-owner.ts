@@ -6182,6 +6182,11 @@ ${input.text}`;
           catch(error){throw new SessionOwnerError(error instanceof Error?error.message:String(error));}
         }
         else if(request.method==='POST'&&parts[1]==='project-notices'&&parts.length===2&&this.projectSetup)result=this.projectSetup.acceptNotice(body);
+        else if(request.method==='POST'&&parts[1]==='handoff-proposals'&&(parts.length===2||parts.length===3&&parts[2]==='confirm')){
+          if(request.headers.get('x-concierge-verified-peer')!=='1')
+            throw new SessionOwnerError('Peer handoff proposals require an authenticated peer.',403,'PEER_UNAUTHORIZED');
+          result=parts.length===2?await peers.receiveHandoffProposal(body):peers.confirmHandoffRequester(body);
+        }
         else if(request.method==='POST'&&parts[1]==='links'&&parts.length===2&&this.peerLinks)result=await this.peerLinks.receive(body);
         else if(request.method==='POST'&&parts[1]==='lab'&&parts.length===2&&this.selfMachine==='cloud')result=await peerLabRequest(body);
         else if(request.method==='POST'&&parts[1]==='topics'&&parts.length===2&&this.selfMachine==='cloud'){
@@ -6231,9 +6236,11 @@ ${input.text}`;
       else if(parts[0]==='handoffs'&&this.communication) {
         object(body);const source={input_id:body.sourceInputId,run_id:body.sourceRunId};
         if(request.method==='POST'&&parts.length===1){
-          only(body,['clientActionId','sourceInputId','sourceRunId','predecessorAddress','provider','model','effort','reason','sessionName']);
+          only(body,['clientActionId','sourceInputId','sourceRunId','predecessorAddress','provider','model','effort','reason','sessionName','peerRequestId']);
+          if(body.peerRequestId!==undefined&&request.headers.get('x-concierge-verified-peer')==='1')
+            throw new SessionOwnerError('Start a forwarded proposal through the requester’s own admitted source entrance.',403,'PEER_HANDOFF_LOCAL_SOURCE');
           result=await this.communication.handoff({source,verb:'propose',address:body.predecessorAddress,provider:body.provider,
-            model:body.model,effort:body.effort,reason:body.reason,session_name:body.sessionName,action_id:actionId(body)});
+            model:body.model,effort:body.effort,reason:body.reason,session_name:body.sessionName,action_id:actionId(body),request_id:body.peerRequestId});
         } else if(request.method==='POST'&&parts.length===3&&parts[2]==='accept'){
           only(body,['clientActionId','sourceInputId','sourceRunId','digest']);
           result=await this.communication.handoff({source,verb:'accept',handoff_id:parts[1]!,digest:body.digest,action_id:actionId(body)});
