@@ -86,7 +86,7 @@ import type {SessionCommunicationCoordinator} from './session-communication';
 import {resolveReplySession} from './slack-thread-identity';
 import type { ProviderCapabilities } from './providers';
 import type {ProviderHistoryMessage,ProviderHistoryPage} from './provider-history';
-import {projectAcceptedInput,projectSessionHistory,projectSessionHistoryMessage,sessionMessageInputProjection} from './session-history-projection';
+import {agentAuthorsOnce,projectAcceptedInput,projectSessionHistory,projectSessionHistoryMessage,sessionMessageInputProjection} from './session-history-projection';
 import {sessionMessageMetadataProjection} from './session-message-metadata';
 import {acceptedInputAuthor,authorSession,sessionAuthor,withCurrentAuthors} from './session-message-author';
 import {routedMaterialSource} from './session-routed-material';
@@ -5471,10 +5471,10 @@ ${input.text}`;
       .all(...params,limit??-1) as any[]).map(row=>({...row,payload:JSON.parse(row.payload_json)}));
     const entries=rows.flatMap(row=>row.kind==='message'&&row.payload.message?[{sessionId:row.session_id,message:row.payload.message}]:[]);
     const metadata=sessionMessageMetadataProjection(entries),identity=sessionMessageInputProjection(entries);
-    const trusted=trustedContentReader();
+    const trusted=trustedContentReader(),agents=agentAuthorsOnce();
     const events=rows.filter(row=>{if(trusted)return true;const input=row.input_id?getAcceptedSessionInput(row.input_id):row.turn_id?acceptedInputForTurn(row.turn_id):null;return input?inputContentVisible(input):!opaqueSessionProtected(row.session_id);}).map(row=>{
       const payload=row.payload;
-      const projected=row.kind==='message'&&payload.message?projectSessionHistoryMessage(row.session_id,payload.message,metadata,identity):null;
+      const projected=row.kind==='message'&&payload.message?projectSessionHistoryMessage(row.session_id,payload.message,metadata,identity,agents):null;
       const inputId=projected?.inputId??row.input_id;
       const owner=getSessionById(row.session_id);
       const root=owner&&sessionMetadata(owner).inbox&&inputId&&['message','accepted','inbox_capture','result','post'].includes(row.kind)

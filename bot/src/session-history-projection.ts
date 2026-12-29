@@ -73,12 +73,27 @@ export function sessionMessageInputProjection(entries:readonly {sessionId:number
  * thread is one request plus every message carrying that `inputId`, with no ordering
  * heuristic and no different answer after a reload.
  */
-export function projectSessionHistoryMessage(sessionId:number,message:ProviderHistoryMessage,metadata:SessionMessageMetadataProjection=sessionMessageMetadataProjection([{sessionId,message}]),identity:SessionMessageInputProjection=sessionMessageInputProjection([{sessionId,message}])) {
-  const projected=projectMessageOrigin(sessionId,message,metadata,identity);
+export function projectSessionHistoryMessage(sessionId:number,message:ProviderHistoryMessage,metadata:SessionMessageMetadataProjection=sessionMessageMetadataProjection([{sessionId,message}]),identity:SessionMessageInputProjection=sessionMessageInputProjection([{sessionId,message}]),agents:AgentAuthors=agentAuthorsOnce()) {
+  const projected=projectMessageOrigin(sessionId,message,metadata,identity,agents);
   return projected.inputId?{...projected,message:{...projected.message,inputId:projected.inputId}}:projected;
 }
 
-function projectMessageOrigin(sessionId:number,message:ProviderHistoryMessage,metadata:SessionMessageMetadataProjection,identity:SessionMessageInputProjection):{inputId?:string;message:ProviderHistoryMessage} {
+/**
+ * An agent message's author is its own session, named by the one author-session rule. One page
+ * or event batch names each session once: naming it per message made a 205-message Codex window
+ * (concierge:12055) do about 1,400 ledger reads, ~80 ms, on every open (2026-12-29). It is named
+ * per read, not stored with the kept window, so a rename or model change shows on the next read.
+ */
+export type AgentAuthors=(sessionId:number)=>ReturnType<typeof authorSession>;
+export function agentAuthorsOnce():AgentAuthors {
+  const named=new Map<number,ReturnType<typeof authorSession>>();
+  return sessionId=>{
+    if(!named.has(sessionId))named.set(sessionId,authorSession(sessionId));
+    return named.get(sessionId);
+  };
+}
+
+function projectMessageOrigin(sessionId:number,message:ProviderHistoryMessage,metadata:SessionMessageMetadataProjection,identity:SessionMessageInputProjection,agents:AgentAuthors):{inputId?:string;message:ProviderHistoryMessage} {
   const source=identity(sessionId,message);
   message=metadata(sessionId,message);
   if(message.role==='user'&&source&&message.id===`context:${source}`) {
@@ -86,7 +101,7 @@ function projectMessageOrigin(sessionId:number,message:ProviderHistoryMessage,me
     if(accepted?.session_id===sessionId&&JSON.parse(accepted.payload_json).responseMode==='context')
       return {inputId:source,message:projectAcceptedInput({...message,responseMode:'context'},accepted)};
   }
-  if(message.role!=='user')return {inputId:source,message:{...message,author:{kind:'agent' as const,session:authorSession(sessionId)}}};
+  if(message.role!=='user')return {inputId:source,message:{...message,author:{kind:'agent' as const,session:agents(sessionId)}}};
   message={...message,author:{kind:'unknown'}};
   const chatInputs=db.query(`SELECT DISTINCT input.* FROM session_owner_events event
     JOIN sessions session ON session.id=event.session_id AND session.provider_id IN ('chatgpt','gemini-web')
@@ -186,6 +201,7 @@ export function projectSessionHistory(sessionId:number,page:ProviderHistoryPage)
   const metadata=sessionMessageMetadataProjection(entries),identity=sessionMessageInputProjection(entries);
   const session=getSessionById(sessionId);
   const owned=!!session&&(sessionMetadata(session).origin??'native')==='native';
-  const projected=page.messages.map(message=>projectSessionHistoryMessage(sessionId,message,metadata,identity).message);
+  const agents=agentAuthorsOnce();
+  const projected=page.messages.map(message=>projectSessionHistoryMessage(sessionId,message,metadata,identity,agents).message);
   return {...page,messages:owned?projected.filter(message=>message.role!=='user'||message.author?.kind!=='unknown'):projected};
 }
