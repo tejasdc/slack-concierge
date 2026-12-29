@@ -24,7 +24,9 @@ import {TURN_STATE} from './session-receipt-state';
 import {meaningIndex} from './meaning-index';
 import {isSignInRenewalAction} from './signin-hold-view';
 import {boundRenewalDiagnostic, preauthFailure, sanitizePreauthError, type RenewalDiagnostic} from './signin-renewal-diagnostic';
-import {peerDeliveryTransfers,proposePeerHandoff,supersededBy,withdrawClosedPeerHandoff} from './session-handoff';
+import {movedRequestSources,peerDeliveryTransfers,proposePeerHandoff,supersededBy,withdrawClosedPeerHandoff} from './session-handoff';
+import {peerWatchWaitEvidence,type WaitWatch,type WatchWait} from './request-standing';
+import {WATCH_GAP_MS} from './watch-observation';
 import {PEER_HANDOFF_ROUTE,PEER_HANDOFF_SCOPE,peerHandoffSource,readPeerHandoffProposal,type HandoffSelection,type PeerHandoffProposal} from './peer-handoff-proposal';
 import {acceptedInputForTurn,carryingTurn,enqueueSessionInput,getAcceptedSessionInput,handedToARun, withdrawUnstartedServiceInput,humanAuthored,isInferredFinal,nativeRunId,recordSessionEvent,recoverUnsentSteeredInput,retainSessionInput,sessionInputProvenance,sessionMetadata,stablePayload,updateSessionMetadata} from './session-inputs';
 import {heldRequestNotice,inputHold,readInputExecution,resolveSessionAddress,sessionAddress,SessionOwnerError,type SessionOwner} from './session-owner';
@@ -436,6 +438,71 @@ const peerStatusRecipient=(row:PeerRequestRow,status:unknown)=>{
   const recipient=currentPeerRecipient({...row,remote_status_json:JSON.stringify(status)});
   return {sessionId:recipient.sessionId,address:recipient.address};
 };
+export type PeerWatchWait = (nowMs:number)=>WatchWait|undefined;
+type WatchWaitParent={request_id:string;target_session_id:number;target_input_id:string|null};
+const exactParent=(parent:WatchWaitParent)=>db.query(`SELECT 1 FROM session_communication_requests
+  WHERE request_id=? AND target_session_id=? AND target_input_id=? AND outcome IS NULL
+    AND stalled_at_ms IS NULL AND thread_root_input_id IS NOT NULL`)
+  .get(parent.request_id,parent.target_session_id,parent.target_input_id);
+
+function parentPeerChildren(parent:WatchWaitParent):PeerRequestRow[] {
+  if(!parent.target_input_id||!exactParent(parent))return [];
+  return movedRequestSources(parent.request_id,parent.target_session_id,parent.target_input_id).flatMap(source=>{
+    const input=getAcceptedSessionInput(source.inputId);
+    const turn=input&&readInputExecution(input).turn;
+    if(!turn||turn.session_id!==source.holder)return [];
+    return (db.query(`SELECT * FROM session_peer_requests child
+      WHERE source_turn_id=? AND source_input_id=? AND source_session_id=? AND outcome IS NULL
+        AND status IN ('admitted','recorded') AND stalled_at_ms IS NULL AND remote_operation_id IS NOT NULL
+        AND json_extract(payload_json,'$.requestedEffect')='work'
+        AND json_extract(payload_json,'$.responseMode') IS NOT 'context'
+        AND NOT EXISTS (SELECT 1 FROM session_peer_events event WHERE event.request_id=child.request_id
+          AND event.kind='final' AND event.superseded_by_event_id IS NULL)`)
+      .all(turn.id,input!.id,parent.target_session_id) as PeerRequestRow[]).filter(child=>{
+        const authority=JSON.parse(child.payload_json).authorityInputId;
+        if(!returnsToRequester(child)||authority&&authority!==source.inputId)return false;
+        return source.handoffs.every(handoff=>db.query(
+          "SELECT 1 FROM session_handoff_items WHERE handoff_id=? AND kind='sent' AND ref=?").get(handoff,child.request_id));
+      });
+  });
+}
+
+function watchWaitFromStatus(row:PeerRequestRow,raw:unknown,startedAt:number,now:number):WatchWait|undefined {
+  const {status}=peerRequestStatus(raw,{requestId:row.request_id,...peerStatusRecipient(row,raw),requestedEffect:'work'});
+  if(!status||status.stalled||status.inputError||status.execution?.stopped||
+     status.execution?.acknowledged!==true||!status.execution.acknowledgedAt||
+     !watchWaitDeliveryState(status.execution.status,status.inputState)||
+     status.replies.some(reply=>reply.kind==='final'&&!['refused','refused_unreturned'].includes(reply.status)))return;
+  const placement=currentPeerRecipient({...row,remote_status_json:JSON.stringify(status)});
+  if(!placement.inputId||status.operationId!==placement.inputId||status.custodyPlacement&&!placement.custodyPlacement)return;
+  const known=currentPeerRecipient(row);
+  if(known.custodyPlacement){
+    const prior=JSON.parse(row.remote_status_json!).custodyPlacement.transfers;
+    if(!placement.custodyPlacement||!isDeepStrictEqual(prior,status.custodyPlacement.transfers.slice(0,prior.length)))return;
+  }
+  const facts=status.watchWait;
+  const elapsedMs=now-startedAt;
+  if(!record(facts)||facts.version!==1||!Number.isSafeInteger(facts.readAtMs)||
+     !Number.isSafeInteger(elapsedMs)||elapsedMs<0||elapsedMs>WATCH_GAP_MS)return;
+  for(const key of ['confirmedDeadlineMs','confirmedObservedAtMs','interruptedDeadlineMs'])
+    if(facts[key]!==undefined&&!Number.isSafeInteger(facts[key]))return;
+  if((facts.confirmedDeadlineMs===undefined)!==(facts.confirmedObservedAtMs===undefined))return;
+  // The clocks belong to different machines. Deduct the full sender elapsed time
+  // from the age and lease budgets reported as of the recipient's read.
+  const deadlineOnSender=(recipientDeadline:number|undefined)=>{
+    if(recipientDeadline===undefined)return;
+    const remainingMs=recipientDeadline-facts.readAtMs;
+    const deadline=startedAt+remainingMs;
+    if(Number.isSafeInteger(remainingMs)&&remainingMs>elapsedMs&&Number.isSafeInteger(deadline))return deadline;
+  };
+  const ageMs=facts.readAtMs-facts.confirmedObservedAtMs;
+  const confirmedDeadlineMs=Number.isSafeInteger(ageMs)&&ageMs>=0&&ageMs<=WATCH_GAP_MS-elapsedMs
+    ?deadlineOnSender(facts.confirmedDeadlineMs):undefined;
+  const interruptedDeadlineMs=deadlineOnSender(facts.interruptedDeadlineMs);
+  if(confirmedDeadlineMs!==undefined||interruptedDeadlineMs!==undefined)return {confirmedDeadlineMs,interruptedDeadlineMs};
+}
+const watchWaitDeliveryState=(turnStatus:string,inputState:string)=>
+  ['running','delivering','done'].includes(turnStatus)&&['accepted','admitted','running','completed'].includes(inputState);
 type Dependencies={self:string;clients:Map<string,PeerClient>;owner:SessionOwner;now?:()=>number;onError:(error:unknown)=>void;isOwnerAlive:(owner:string)=>boolean;onWake?:()=>void;hasPendingOperations?:()=>boolean};
 const hash=(value:string)=>createHash('sha256').update(value).digest('hex');
 const object=(value:unknown):Record<string,any>=>{if(!value||typeof value!=='object'||Array.isArray(value))throw new SessionOwnerError('A JSON object is required.');return value as Record<string,any>;};
@@ -844,6 +911,39 @@ export class SessionPeers {
   }
   owns(requestId:string){return !!db.query('SELECT 1 FROM session_peer_requests WHERE request_id=?').get(requestId);}
   hasDelivery(requestId:string){return !!db.query('SELECT 1 FROM session_peer_deliveries WHERE request_id=?').get(requestId);}
+  prepareWatchWait(parent:WatchWaitParent):(()=>Promise<PeerWatchWait>)|undefined {
+    const children=parentPeerChildren(parent);
+    if(!children.length)return;
+    return ()=>this.readWatchWait(parent,children);
+  }
+  private async readWatchWait(parent:WatchWaitParent,children:PeerRequestRow[]):Promise<PeerWatchWait> {
+    const startedAt=this.now();
+    const reads=await Promise.all(children.map(async child=>{
+      try{
+        const status=await this.client(child.peer).request<unknown>('GET',
+          `/sessions/v1/peers/requests/${encodeURIComponent(child.request_id)}?watchWait=1`,
+          undefined, WATCH_GAP_MS, false, this.peerReadController.signal, true);
+        return {child,status};
+      }catch{return null;}
+    }));
+    return now=>{
+      const current=parentPeerChildren(parent);
+      const wait:WatchWait={};
+      for(const read of reads){
+        if(!read)continue;
+        const child=current.find(row=>row.request_id===read.child.request_id&&row.peer===read.child.peer&&
+          row.remote_operation_id===read.child.remote_operation_id&&row.remote_session_id===read.child.remote_session_id&&
+          row.remote_address===read.child.remote_address);
+        if(!child)continue;
+        const evidence=watchWaitFromStatus(child,read.status,startedAt,now);
+        if(evidence?.confirmedDeadlineMs!==undefined)
+          wait.confirmedDeadlineMs=Math.min(wait.confirmedDeadlineMs??Infinity,evidence.confirmedDeadlineMs);
+        if(evidence?.interruptedDeadlineMs!==undefined)
+          wait.interruptedDeadlineMs=Math.min(wait.interruptedDeadlineMs??Infinity,evidence.interruptedDeadlineMs);
+      }
+      if(wait.confirmedDeadlineMs!==undefined||wait.interruptedDeadlineMs!==undefined)return wait;
+    };
+  }
   private handoffRequestSource(request:PeerRequestRow):PeerHandoffProposal['requestSource'] {
     const requestId=request.request_id;
     const operation=db.query(`SELECT id FROM session_inputs
@@ -2350,7 +2450,7 @@ export class SessionPeers {
         originalRunId:provenance.correctionProof.runId,reason:provenance.correctionProof.reason}:{}),
       ...(version===1?{answerGuaranteeVersion:1}:{})};}
   /** What the origin needs to settle its request: the exact execution facts, never an outcome guessed here. */
-  status(requestId:string) {
+  status(requestId:string,includeWatchWait=false) {
     const row=this.delivery(requestId);
     const provenance=JSON.parse(row.origin_provenance_json??'{}');
     const acceptedAnswerGuaranteeVersion=provenance.answerGuaranteeVersion;
@@ -2376,7 +2476,8 @@ export class SessionPeers {
     // successors: after an ordinary provider-change handoff on the Mac (2026-11-16, request
     // ed4dd1b9) the origin refused each status read as session_id_mismatch and held every reply
     // from the new session as pending, because nothing told it the request had moved.
-    const transfers=turn?peerDeliveryTransfers(row.request_id,row.target_session_id,row.target_input_id)??[]:[];
+    const placementTransfers=turn?peerDeliveryTransfers(row.request_id,row.target_session_id,row.target_input_id):null;
+    const transfers=placementTransfers??[];
     const steeringCount=turn?(db.query("SELECT count(*) AS count FROM turn_steering_messages WHERE turn_id=? AND status<>'failed'").get(turn.id) as any).count:0;
     const shared=turn?(db.query(`SELECT count(*) AS count FROM session_inputs WHERE turn_id=? AND (id IN (SELECT target_input_id FROM session_peer_deliveries) OR id IN (SELECT target_input_id FROM session_communication_requests WHERE target_input_id IS NOT NULL))`).get(turn.id) as any).count:0;
     const dedicated=!!turn&&turn.accepted_input_id===input.id&&!!turn.provider_input_acknowledged_at&&!input.steering_id&&shared===1&&steeringCount===0;
@@ -2397,6 +2498,29 @@ export class SessionPeers {
         completion:completionTurn?{settled:!!completionTurn.settled,status:completionTurn.status,completed:completionTurn.status==='done'&&!!completionTurn.provider_input_acknowledged_at&&!completionTurn.stop_requested_at}:null};
     });
     const answerTask={kind:'peer_delivery' as const,id:`${row.peer}:${requestId}`};
+    const inputState=current.saved.state??current.observed.state;
+    let watchWait;
+    if(includeWatchWait&&placementTransfers&&row.requested_effect==='work'&&row.closed_at_ms===null&&row.stalled_at_ms===null&&
+       turn&&turn.id===observed.turn?.id&&turn.session_id===row.target_session_id&&input.session_id===row.target_session_id&&
+       observed.acknowledgedAt&&turn.provider_input_acknowledged_at&&!turn.stop_requested_at&&!current.saved.error&&
+       watchWaitDeliveryState(turn.status,inputState)&&
+       session.status!=='archived'&&!sessionMetadata(session).suspended&&
+       !replies.some(reply=>reply.kind==='final'&&!['refused','refused_unreturned'].includes(reply.status))){
+      const authors=[`concierge:${row.target_session_id}`,...transfers.map(transfer=>transfer.fromSessionId)];
+      const readAtMs=this.now();
+      const watches=db.query(`SELECT watch_id,deadline_ms,created_at_ms,last_observed_ms,gaps_json,renew_ms FROM watches watch
+        WHERE watch.session_id=? AND watch.state IN ('accepted','observing') AND watch.deadline_ms>?
+          AND coalesce(watch.series_id,watch.watch_id) IN (
+            SELECT coalesce(named.series_id,named.watch_id) FROM session_peer_replies reply
+            JOIN watches named ON named.watch_id=json_extract(reply.payload_json,'$.waitingOnWatch')
+            WHERE reply.request_id=? AND reply.kind='progress' AND reply.action_key IS NOT NULL
+              AND reply.status NOT IN ('refused','refused_unreturned')
+              AND json_extract(reply.payload_json,'$.responding_session_id') IN (SELECT value FROM json_each(?)))
+        ORDER BY watch.deadline_ms`).all(row.target_session_id,readAtMs,requestId,JSON.stringify(authors)) as WaitWatch[];
+      const evidence=peerWatchWaitEvidence(watches,readAtMs);
+      if(evidence.confirmedDeadlineMs!==undefined||evidence.interruptedDeadlineMs!==undefined)
+        watchWait={version:1,readAtMs,...evidence};
+    }
     let answerTaskReady=false;
     try{requireChatGptTaskResolved(answerTask);answerTaskReady=true;}catch{}
     return {requestId,answerGuaranteeVersion:1,acceptedAnswerGuaranteeVersion:acceptedAnswerGuaranteeVersion===1?1:null,
@@ -2407,12 +2531,12 @@ export class SessionPeers {
         placementTurnId:custodyPlacement.placement_turn_id,transfers}}
         :turn&&transfers.length?{custodyPlacement:{version:1,canonicalInputId:transfers[0].fromInputId,
           predecessorSessionId:transfers[transfers.length-1].fromSessionId,placementInputId:input.id,placementTurnId:turn.id,transfers}}:{}),
-      inputState:current.saved.state??current.observed.state,inputError:current.saved.error??null,stillWorking:['running','queued'].includes(execution),
+      inputState,inputError:current.saved.error??null,stillWorking:['running','queued'].includes(execution),
       execution:turn?{turnId:turn.id,runId:nativeRunId(turn.id),status:turn.status,settled:!!turn.settled,acknowledged:!!turn.provider_input_acknowledged_at,acknowledgedAt:observed.acknowledgedAt??null,stopped:!!turn.stop_requested_at,stoppedByTejasAtMs:turn.status==='cancelled'?stoppedByTejas(turn.id)?.atMs??null:null,dedicated,answersWithTurn,
         steeringStatus:observed.steering?.status??null,text:turn.status==='done'?turn.agent_text||null:null,error:turn.status!=='done'?turn.agent_text??null:null,sha256:turn.agent_text?hash(turn.agent_text):null}:null,
       // A continuation held for a sign-in or a reset is this request's hold, told to its sender.
       hold:inputHold(current.input),updating:updateDraining(),
-      replies,stalled:row.stalled_at_ms===null?null:{atMs:row.stalled_at_ms,reason:row.stalled_reason??'the worker sent no final reply after one reminder'}};
+      replies,...(watchWait?{watchWait}:{}),stalled:row.stalled_at_ms===null?null:{atMs:row.stalled_at_ms,reason:row.stalled_reason??'the worker sent no final reply after one reminder'}};
   }
   private deliveryReceipt(row:DeliveryRow) {
     const status=this.status(row.request_id);

@@ -204,7 +204,12 @@ export function requestApiHandler(_coordinator: RoutedRequestCoordinator | null,
         // A broken micro UI card is refused before anything is recorded (micro-ui-questions.ts).
         if (operation === 'post'||operation === 'outcome'||operation === 'reply') await refuseBrokenMicroUi(input?.text);
         if (operation === 'post') return Response.json(await withLinkCheck(sessions.post(input),input,owner));
-        if (operation === 'outcome') {await sessions.prepareHeldResolutionCompletion(input);return Response.json(await withMicroUiQuestionCheck(sessions.outcome(await withTodoState(input)),input));}
+        if (operation === 'outcome') {
+          await sessions.prepareHeldResolutionCompletion(input);
+          const prepared=await withTodoState(input);
+          const watchWait=await sessions.prepareOutcomeWatchWait(prepared);
+          return Response.json(await withMicroUiQuestionCheck(sessions.outcome(prepared,watchWait),input));
+        }
         if (operation === 'answer') return Response.json(sessions.handleChatGptAnswer(input));
         if (operation === 'legacy-link') return Response.json(sessions.classifyLegacyChatGpt(input));
         if (operation === 'chatgpt-recover') return Response.json(await sessions.recoverChatGptNeverSent(input));

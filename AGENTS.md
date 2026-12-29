@@ -149,6 +149,9 @@ wording and Tejas's quoted reasons as dated evidence, not current operating auth
 - Final replies expire only questions linked to that dispatch; repair an older
   sibling expiry through the exact-event restoration described in the
   [native Inbox contract](docs/contracts/native-inbox.md).
+- Quiet reminders and outcomes can follow fresh named-watch evidence from the exact
+  returning peer delivery. See [session ownership](docs/architecture/SESSION-OWNER.md#requests-and-returns)
+  and [watches](docs/architecture/WATCHES.md).
 - Bug-button intake stays independent; later duplicate-report consolidation retains the
   human correction and acting agent, while scoped secondary routing keeps the original
   report in its primary topic. See [native Inbox](docs/contracts/native-inbox.md).

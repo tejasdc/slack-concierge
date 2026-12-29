@@ -246,6 +246,15 @@ three hourly reminders") so the Inbox router reassigns it; the count lives on th
 began or when a request the holder was waiting on settles; a holder seen working no longer starts it again. A wait on
 something itself stuck is woken at once and then every 15 minutes.
 
+The clock and the quiet outcome check can also follow an exact returning peer work request.
+The sender matches the child's retained source input to the parent obligation, following
+accepted handoffs that moved both when needed. It reads the recipient's current watch evidence
+through the authenticated exact request status immediately before deciding. The clock uses a
+keyed task outside the shared reconciliation sweep, so a sleeping peer does not delay
+unrelated admissions or returns. A current holder
+with only a quiet or hold wake in flight can use this evidence. A failed read, a settled
+child, or an active work turn leaves the ordinary clock and outcome rules in effect.
+
 A request held for 30 minutes, or whose holder waits 30 minutes on an unnamed watch or a named
 renewing series with interrupted coverage, gets exactly one
 hold wake per hold episode (`HOLD_WAKE_MS`; `hold_since_ms` and `hold_woken_at_ms` on the request row,

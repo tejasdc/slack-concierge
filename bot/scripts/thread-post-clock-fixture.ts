@@ -309,6 +309,292 @@ try {
   for(let i=0;i<4;i++){await tick(HOUR+STILL_WAITING_AFTER_MS);db.query("UPDATE turns SET status='done' WHERE status='queued' AND session_id=?").run(queuedWake.id);db.query("INSERT OR IGNORE INTO turns(id,session_id,status) SELECT 'x',?, 'running' WHERE 0").run(queuedWake.id);}
   assert.equal(quietInputs(queuedId).length,3,'three wakes at most');
   assert.ok(row(queuedId).stalled_at_ms!==null,'the third wake without a post stalls the request');
+
+  // Replay the cross-machine case through two isolated owners and the real exact status route.
+  const {PeerClient,SessionPeers}=await import('../src/session-peers');
+  const {enqueueSessionInput,retainSessionInput}=await import('../src/session-inputs');
+  const {sessionAddress}=await import('../src/session-owner');
+  const {getSessionById}=await import('../src/state');
+  const {requestApiHandler}=await import('../src/routed-request-api');
+  const mac=new SessionOwner({available:()=>true,wake:()=>{},stop:async()=>false,steer:()=>false},scratch);
+  let macClockOffset=0;
+  const macPeers=new SessionPeers({self:'mac',clients:new Map(),owner:mac,now:()=>clock+macClockOffset,onError:error=>errors.push(error),isOwnerAlive:()=>true});
+  const macCommunication=new SessionCommunicationCoordinator({owner:mac,peers:macPeers,now:()=>clock,onError:error=>errors.push(error),isOwnerAlive:()=>true});
+  mac.communication=macCommunication;
+  for(const instance of [macPeers,macCommunication]){(instance as any).stopped=false;instance.wake=()=>{};}
+  let mode:'current'|'old'|'offline'|'stale'='current';
+  let afterRead:(()=>void)|undefined;
+  let holdTransport:(()=>Promise<void>)|undefined;
+  let reads=0;
+  const listener=Bun.serve({hostname:'127.0.0.1',port:0,async fetch(request){
+    if(request.headers.get('authorization')!=='Bearer fixture')return new Response(null,{status:401});
+    reads++;
+    await holdTransport?.();
+    if(mode==='offline')return new Response(null,{status:503});
+    const url=new URL(request.url);
+    if(mode==='old')url.search='';
+    const response=(await mac.handle(new Request(url,{headers:{'x-concierge-verified-peer':'1'}})))!;
+    const data=await response.json();
+    if(mode==='stale'&&data.watchWait)data.watchWait.readAtMs-=WATCH_GAP_MS+1;
+    afterRead?.();
+    return Response.json(data,{status:response.status});
+  }});
+  try{
+    const peers=new SessionPeers({self:'cloud',clients:new Map([['mac',new PeerClient('mac',`http://127.0.0.1:${listener.port}`,'fixture')]]),
+      owner,now:()=>clock,onError:error=>errors.push(error),isOwnerAlive:()=>true});
+    const server=new SessionCommunicationCoordinator({owner,peers,now:()=>clock,onError:error=>errors.push(error),isOwnerAlive:()=>true});
+    (server as any).stopped=false;server.wake=()=>{};
+    const route=requestApiHandler(null,null,server,owner);
+    const start=(id:string)=>{
+      const input=enqueueSessionInput(id);
+      db.query("UPDATE turns SET status='running',provider_admission_intended_at=CURRENT_TIMESTAMP,provider_input_acknowledged_at=CURRENT_TIMESTAMP WHERE id=?").run(input.turn_id);
+      return {input_id:id,run_id:nativeRunId(input.turn_id!),turn:input.turn_id!,holder:input.session_id};
+    };
+    const live=(holder:number,id:string,requestId?:string)=>start(retainSessionInput({id,sessionId:holder,scope:'peer-watch-fixture',actionId:id,
+      kind:'input',origin:'agent',payload:{text:'Disposable watch fixture.'},requestId}).input.id);
+    const move=async(coordinator:typeof server,source:ReturnType<typeof start>)=>{
+      const proposed=await coordinator.handoff({verb:'propose',address:sessionAddress(getSessionById(source.holder)!),
+        source,provider:'cx-luna',reason:'Exercise accepted watch custody',action_id:`move-${source.holder}`}) as {handoffId:string;digest:string};
+      const successor=start(`handoff:${proposed.handoffId}`);
+      const accepted=await coordinator.handoff({verb:'accept',source:successor,handoff_id:proposed.handoffId,digest:proposed.digest,
+        action_id:`accept-${successor.holder}`}) as {accepted:boolean};
+      assert.equal(accepted.accepted,true);
+      return successor;
+    };
+    const original=await create();
+    const parent=(await server.ask({source:router.source,action_id:'ask-peer-watch-parent',address:original.address,thread:root,
+      transcriptCorrections:[],summary:'Follow the Mac check',text:'Follow the Mac check for this thread.',requestedEffect:'work'})).request_id;
+    enqueueSessionInput(row(parent).target_input_id);
+    const inherited=await move(server,live(original.id,'move-queued-parent'));
+    const source=start(row(parent).target_input_id);
+    assert.match(source.input_id,/^handoff-input:/);
+    endTurns(inherited.holder);
+    const child=randomUUID(),recipient=await create();
+    const delivery=live(recipient.id,`request:${child}`,child);
+    db.query(`INSERT INTO session_peer_deliveries(request_id,peer,origin_session_id,origin_input_id,origin_run_id,target_session_id,target_input_id,
+      requested_effect,origin_provenance_json,created_at_ms) VALUES(?,'cloud',?,?,?,?,?,'work','{}',?)`)
+      .run(child,`concierge:${source.holder}`,source.input_id,source.run_id,recipient.id,delivery.input_id,clock);
+    db.query(`INSERT INTO session_peer_requests(request_id,peer,source_session_id,source_turn_id,source_input_id,action_id,payload_json,payload_hash,
+      remote_session_id,remote_address,remote_operation_id,status,due_at_ms,created_at_ms,thread_root_input_id)
+      VALUES(?,'mac',?,?,?,?,'{"requestedEffect":"work","returnToRequester":true}','fixture',?,?,?,'admitted',?,?,?)`)
+      .run(child,source.holder,source.turn,source.input_id,child,`concierge:${recipient.id}`,recipient.address,delivery.input_id,clock+HOUR,clock,root);
+    endTurns(source.holder);
+    const holder=await move(server,live(source.holder,'move-parent-and-child'));
+    endTurns(holder.holder);
+    const bind=(watch:string,actor:ReturnType<typeof start>)=>macCommunication.reply({source:actor,action_id:`bind-${watch}`,
+      request_id:child,final:false,text:'The Mac watch will wake me.',waiting_on_watch:watch});
+    addWatch('peer-original',recipient.id,clock+10*HOUR);
+    bind('peer-original',delivery);
+    endTurns(recipient.id);
+    const recipientNext=await move(macCommunication,live(recipient.id,'move-first-recipient'));
+    endTurns(recipientNext.holder);
+    const recipientFinal=await move(macCommunication,live(recipientNext.holder,'move-second-recipient'));
+    endTurns(recipientFinal.holder);
+    const initial=macPeers.status(child,true);
+    assert.equal(initial.custodyPlacement?.transfers.length,2);
+    assert.ok(initial.watchWait?.confirmedDeadlineMs);
+    assert.equal(macPeers.status(child).watchWait,undefined,'ordinary exact reads omit the optional facts');
+
+    const inspect=async()=>{
+      (server as any).quietWakeTimes=[];
+      (server as any).inspectQuietRequest(row(parent));
+      await server.idle();
+    };
+    const postOutcome=(source:ReturnType<typeof start>,action_id:string)=>route(new Request('http://fixture/session-communication/outcome',
+      {method:'POST',body:JSON.stringify({source,action_id,outcome:'done'})}));
+    clock+=2*HOUR;
+    const observe=(watch:string)=>db.query('UPDATE watches SET last_observed_ms=? WHERE watch_id=?').run(clock,watch);
+    observe('peer-original');
+    live(recipientFinal.holder,'mac-running-watch-event');
+    retainSessionInput({id:'mac-queued-watch-event',sessionId:recipientFinal.holder,scope:'peer-watch-fixture',actionId:'queued',
+      kind:'input',origin:'service',payload:{text:'A second watch event is queued.'}});
+    enqueueSessionInput('mac-queued-watch-event');
+    const busyMac=macPeers.status(child,true);
+    assert.equal(busyMac.stillWorking,true);
+    assert.ok(busyMac.watchWait?.confirmedDeadlineMs,'a busy Mac still confirms its named watch');
+    db.query('UPDATE turns SET provider_input_acknowledged_at=NULL WHERE id=?').run(recipientFinal.turn);
+    assert.equal(macPeers.status(child,true).watchWait,undefined,'the current placement must be acknowledged');
+    db.query('UPDATE turns SET provider_input_acknowledged_at=CURRENT_TIMESTAMP WHERE id=?').run(recipientFinal.turn);
+    const entered=Promise.withResolvers<void>();
+    const releaseRead=Promise.withResolvers<void>();
+    holdTransport=()=>{entered.resolve();return releaseRead.promise;};
+    for(const entry of db.query('SELECT request_id FROM session_communication_requests WHERE request_id<>?').all(parent) as {request_id:string}[])
+      (server as any).quietChecks.set(entry.request_id,Number.MAX_SAFE_INTEGER);
+    let scanTimeout:ReturnType<typeof setTimeout>|undefined;
+    try {
+      const scan=(server as any).scanQuietRequests();
+      await Promise.race([
+        (async()=>{
+          await entered.promise;
+          const readsWhilePending=reads;
+          await scan;
+          await (server as any).scanQuietRequests();
+          assert.equal(reads,readsWhilePending,'successive reconciliation scans keep a single in-flight check');
+        })(),
+        new Promise<never>((_,reject)=>{scanTimeout=setTimeout(()=>reject(new Error('Quiet scan waited for the held peer read')),2_000);})
+      ]);
+      assert.equal(quietInputs(parent).length,0,'the pending read emitted no wake');
+    } finally {
+      if(scanTimeout)clearTimeout(scanTimeout);
+      holdTransport=undefined;
+      releaseRead.resolve();
+    }
+    await server.idle();
+    assert.equal(quietInputs(parent).length,0,'the exact inherited child accounts for the passive wait');
+
+    // Let the real recipient compute the facts on its own clock. Advancing the sender
+    // after that read simulates time spent in transport without sleeping the fixture.
+    const watchTiming=db.query("SELECT last_observed_ms,deadline_ms FROM watches WHERE watch_id='peer-original'")
+      .get() as {last_observed_ms:number;deadline_ms:number};
+    const clockBoundary=async(offset:number,age:number,remaining:number,elapsed:number,interrupted=false)=>{
+      const startAt=clock;
+      macClockOffset=offset;
+      db.query("UPDATE watches SET last_observed_ms=?,deadline_ms=?,renew_ms=?,gaps_json=? WHERE watch_id='peer-original'")
+        .run(startAt+offset-age,startAt+offset+remaining,interrupted?HOUR:null,interrupted?'[{}]':'[]');
+      afterRead=()=>{clock=startAt+elapsed;};
+      try{
+        const proof=await peers.prepareWatchWait(row(parent))!();
+        return proof(clock);
+      }finally{
+        afterRead=undefined;
+        clock=startAt;
+        macClockOffset=0;
+        db.query("UPDATE watches SET last_observed_ms=?,deadline_ms=?,renew_ms=NULL,gaps_json='[]' WHERE watch_id='peer-original'")
+          .run(watchTiming.last_observed_ms,watchTiming.deadline_ms);
+      }
+    };
+    for(const offset of [100,-100,MINUTE,-MINUTE]){
+      for(const interrupted of [false,true]){
+        const fresh=await clockBoundary(offset,100,150,100,interrupted);
+        assert.equal(interrupted?fresh?.interruptedDeadlineMs:fresh?.confirmedDeadlineMs,clock+150,
+          'a current lease is expressed on the sender clock');
+        assert.equal(await clockBoundary(offset,100,50,100,interrupted),undefined,'a lease expired during the read cannot qualify');
+        assert.equal(await clockBoundary(offset,100,100,100,interrupted),undefined,'a lease expiring at the decision cannot qualify');
+      }
+      assert.equal((await clockBoundary(offset,WATCH_GAP_MS-100,1000,100))?.confirmedDeadlineMs,clock+1000,
+        'age at the freshness boundary qualifies');
+      assert.equal(await clockBoundary(offset,WATCH_GAP_MS-50,1000,100),undefined,'elapsed time can push coverage past the gap');
+    }
+    assert.equal(await clockBoundary(100,-1,1000,100),undefined,'future observations on the recipient clock do not qualify');
+    assert.equal(await clockBoundary(100,0,1000,-1),undefined,'negative elapsed time cannot qualify');
+    assert.equal(await clockBoundary(100,0,HOUR,WATCH_GAP_MS+1,true),undefined,'an interrupted wait still requires a fresh read');
+    console.log('peer watch clock offsets, transport delay, and lease boundaries passed');
+
+    const additionalSource=live(recipientFinal.holder,'name-additional-confirmed-watch');
+    addWatch('peer-short-confirmed',recipientFinal.holder,clock+50);
+    bind('peer-short-confirmed',additionalSource);
+    const timeWatch=(id:string,age:number,remaining:number)=>db.query('UPDATE watches SET last_observed_ms=?,deadline_ms=? WHERE watch_id=?')
+      .run(clock-age,clock+remaining,id);
+    const delayedProof=async(elapsed:number)=>{
+      const startAt=clock;
+      afterRead=()=>{clock=startAt+elapsed;};
+      try{
+        const proof=await peers.prepareWatchWait(row(parent))!();
+        return proof(clock);
+      }finally{
+        afterRead=undefined;
+        clock=startAt;
+      }
+    };
+    timeWatch('peer-short-confirmed',0,50);
+    timeWatch('peer-original',100,500);
+    assert.equal((await delayedProof(100))?.confirmedDeadlineMs,clock+500,'a short lease expiring in transit leaves the longer usable watch');
+    timeWatch('peer-short-confirmed',0,80);
+    timeWatch('peer-original',WATCH_GAP_MS-50,500);
+    const bestPair=macPeers.status(child,true).watchWait;
+    assert.equal(bestPair?.confirmedDeadlineMs,clock+80);
+    assert.equal(bestPair?.confirmedObservedAtMs,clock,'the reported deadline belongs to the reported observation');
+    assert.equal((await delayedProof(79))?.confirmedDeadlineMs,clock+80,'the fresher short lease outlasts the older long lease');
+    assert.equal(await delayedProof(80),undefined,'combining the freshest observation with the longest deadline would invent coverage');
+    db.query("UPDATE watches SET state='cancelled' WHERE watch_id='peer-short-confirmed'").run();
+    db.query("UPDATE watches SET last_observed_ms=?,deadline_ms=? WHERE watch_id='peer-original'")
+      .run(watchTiming.last_observed_ms,watchTiming.deadline_ms);
+    mode='old';
+    await inspect();
+    assert.equal(quietInputs(parent).length,1,'an older peer still gets ordinary reconciliation');
+    const quietWake=start(quietInputs(parent)[0].id);
+    assert.match(await (await postOutcome(quietWake,'old-peer')).text(),/no update.*sessions post/);
+    for(const unavailable of ['offline','stale'] as const){
+      mode=unavailable;
+      assert.match(await (await postOutcome(quietWake,unavailable)).text(),/no update.*sessions post/);
+    }
+    mode='current';
+    const sibling=live(holder.holder,'same-holder-unrelated');
+    assert.match(await (await postOutcome(quietWake,'active-work')).text(),/no update.*sessions post/);
+    endTurns(holder.holder);
+    start(quietWake.input_id);
+    db.query('UPDATE session_peer_requests SET source_turn_id=?,source_input_id=? WHERE request_id=?').run(sibling.turn,sibling.input_id,child);
+    const beforeSibling=reads;
+    assert.match(await (await postOutcome(quietWake,'sibling')).text(),/no update.*sessions post/);
+    assert.equal(reads,beforeSibling,'an unrelated child does not qualify for a peer read');
+    db.query('UPDATE session_peer_requests SET source_turn_id=?,source_input_id=? WHERE request_id=?').run(source.turn,source.input_id,child);
+    afterRead=()=>{db.query("UPDATE session_peer_requests SET outcome='answered',status='settled' WHERE request_id=?").run(child);};
+    assert.match(await (await postOutcome(quietWake,'settled-during-read')).text(),/no update.*sessions post/);
+    afterRead=undefined;
+    db.query("UPDATE session_peer_requests SET outcome=NULL,status='admitted' WHERE request_id=?").run(child);
+    for(const outcome of ['failed','canceled']){
+      db.query("UPDATE session_peer_requests SET outcome=?,status='settled' WHERE request_id=?").run(outcome,child);
+      assert.match(await (await postOutcome(quietWake,`delivery-${outcome}`)).text(),/no update.*sessions post/);
+    }
+    db.query("UPDATE session_peer_requests SET outcome=NULL,status='admitted' WHERE request_id=?").run(child);
+    const sentMove=db.query("SELECT handoff_id,from_session_id,to_session_id FROM session_handoff_items WHERE kind='sent' AND ref=?")
+      .get(child) as {handoff_id:string;from_session_id:number;to_session_id:number};
+    db.query("DELETE FROM session_handoff_items WHERE kind='sent' AND ref=?").run(child);
+    assert.match(await (await postOutcome(quietWake,'missing-sent-custody')).text(),/no update.*sessions post/);
+    db.query("INSERT INTO session_handoff_items(handoff_id,kind,ref,from_session_id,to_session_id) VALUES(?,'sent',?,?,?)")
+      .run(sentMove.handoff_id,child,sentMove.from_session_id,sentMove.to_session_id);
+    db.query("UPDATE watches SET state='cancelled' WHERE watch_id='peer-original'").run();
+    addWatch('peer-renewal',recipientFinal.holder,clock+8*HOUR);
+    db.query("UPDATE watches SET series_id='peer-original',renew_ms=? WHERE watch_id='peer-renewal'").run(8*HOUR);
+    const completed=await postOutcome(quietWake,'renewed');
+    assert.equal(completed.ok,true,await completed.clone().text());
+    endTurns(recipientFinal.holder);
+    mode='offline';
+    const beforeRetry=reads;
+    assert.equal((await (await postOutcome(quietWake,'renewed')).json()).duplicate,true);
+    assert.equal(reads,beforeRetry);
+    mode='current';
+    endTurns(holder.holder);
+    db.query("UPDATE watches SET gaps_json='[{}]' WHERE watch_id='peer-renewal'").run();
+    const extra=live(recipientFinal.holder,'name-second-peer-watch');
+    addWatch('peer-confirmed',recipientFinal.holder,clock+8*HOUR);
+    bind('peer-confirmed',extra);
+    endTurns(recipientFinal.holder);
+    await inspect();
+    clock+=HOLD_WAKE_MS+MINUTE;
+    observe('peer-confirmed');
+    await inspect();
+    assert.equal(holdInputs(parent).length,1,'a separate confirmation does not hide renewal recovery');
+    const holdWake=start(holdInputs(parent)[0].id);
+    assert.equal((await postOutcome(holdWake,'private-recovery-done')).ok,true);
+    endTurns(holder.holder);
+    const recoveryEpisode={since:row(parent).hold_since_ms,woken:row(parent).hold_woken_at_ms};
+    clock+=HOUR+MINUTE;
+    observe('peer-confirmed');
+    const shortRenewalSource=live(recipientFinal.holder,'name-short-interrupted-renewal');
+    addWatch('peer-short-interrupted',recipientFinal.holder,clock+50);
+    bind('peer-short-interrupted',shortRenewalSource);
+    db.query("UPDATE watches SET renew_ms=?,gaps_json='[{}]',condition_json=? WHERE watch_id='peer-short-interrupted'")
+      .run(HOUR,JSON.stringify({path:join(scratch,'short-interrupted-marker')}));
+    endTurns(recipientFinal.holder);
+    const longerDeadline=(db.query("SELECT deadline_ms FROM watches WHERE watch_id='peer-renewal'").get() as {deadline_ms:number}).deadline_ms;
+    assert.equal((await delayedProof(100))?.interruptedDeadlineMs,longerDeadline,'an interrupted renewal expiring in transit leaves the longer renewal');
+    afterRead=()=>{clock+=100;};
+    await inspect();
+    afterRead=undefined;
+    assert.deepEqual({since:row(parent).hold_since_ms,woken:row(parent).hold_woken_at_ms},recoveryEpisode,
+      'the expired short renewal does not reset the existing hold episode');
+    db.query("UPDATE watches SET state='cancelled' WHERE watch_id='peer-short-interrupted'").run();
+    assert.equal(holdInputs(parent).length,1,'a continuing hold wakes privately once');
+    assert.equal(quietInputs(parent).length,1);
+    db.query("UPDATE watches SET state='cancelled' WHERE watch_id='peer-confirmed'").run();
+    db.query("UPDATE watches SET renew_ms=NULL WHERE watch_id='peer-renewal'").run();
+    await inspect();
+    assert.equal(quietInputs(parent).length,2,'a gap without renewal brings back ordinary reminders');
+    console.log('multiple peer watches preserve the usable observation and recovery episode');
+    console.log('busy Mac watch and nonblocking quiet scan passed');
+    console.log('peer watch wait fixture passed');
+  }finally{listener.stop(true);}
   assert.deepEqual(errors,[]);
   console.log('thread post clock fixture passed');
 } finally {
