@@ -60,4 +60,10 @@ assert(await refusedBy('Plain words, no card.',kitRefuses)===null,'a message wit
 assert(await refusedBy(wrongKey,async()=>{throw new Error('connect ENOENT');})===null,'an unreachable check never blocks posting');
 assert(await refusedBy(wrongKey,async()=>({status:404,body:'{}'}))===null,'a check route that is not served never blocks posting');
 assert(await refusedBy('```ui\n{kind: choice\n```',async()=>{throw new Error('must not be called');}) instanceof BrokenMicroUiError,'broken JSON is refused without asking thnkr.ing');
+const quoted='The format looks like this:\n````markdown\n```ui\n{"kind":"...","id":"..."}\n```\n````\nThat is all.';
+assert(microUiBlocks(quoted).length===0,'a card quoted inside a longer fence is the fence\'s text, not a card');
+assert(microUiBlocks('```UI\n{"kind":"done","id":"a","did":"x"}\n```').length===1,'the ui language is read in any case');
+let calls=0;
+await refusedBy(`${wrongKey}\n${wrongKey}\n${wrongKey}`,async()=>{calls++;throw new Error('timeout');});
+assert(calls===1,'one unreachable answer ends the checking');
 console.log('micro UI question fixture: ok');

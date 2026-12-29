@@ -41,9 +41,23 @@ const DEFAULT_CLOSEST=['choice','yes-no','recommend','date-pick','short-answer']
 
 /** Every fenced block whose language is `ui`, body only. */
 export function microUiBlocks(text:string):string[]{
+  // Fences are read the way Markdown reads them, one line at a time: a ```ui block quoted inside a
+  // longer outer fence (an agent showing the format) is that fence's text, which thnkr.ing draws
+  // as code, never a card, so it is never judged as one.
   const blocks:string[]=[];
-  const fence=/^([ \t]{0,3})(`{3,}|~{3,})[ \t]*ui[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]{0,3}\2[`~]*[ \t]*$/gm;
-  for(const match of text.matchAll(fence))blocks.push(match[3]!);
+  let open:{marker:string;ui:boolean;lines:string[]}|null=null;
+  for(const line of text.split(/\r?\n/)){
+    const fence=/^[ \t]{0,3}(`{3,}|~{3,})[ \t]*([^`\s]*)[^`]*$/.exec(line);
+    if(!open){
+      if(fence)open={marker:fence[1]!,ui:fence[2]!.toLowerCase()==='ui',lines:[]};
+      continue;
+    }
+    const close=/^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+    if(close&&close[1]![0]===open.marker[0]&&close[1]!.length>=open.marker.length){
+      if(open.ui)blocks.push(open.lines.join('\n'));
+      open=null;
+    }else open.lines.push(line);
+  }
   return blocks;
 }
 
@@ -144,7 +158,7 @@ export class BrokenMicroUiError extends Error {
       +`Check a block before sending: curl -s --unix-socket ${SOCKET} -H 'content-type: application/json' --data @block.json http://x/micro-ui/check`);
   }
 }
-const MOST_REFUSAL_BLOCKS=12;
+const MOST_REFUSAL_BLOCKS=6;
 export async function refuseBrokenMicroUi(text:unknown,read:typeof thinkering=thinkering):Promise<void>{
   if(typeof text!=='string')return;
   const problems:{block:number;id:string|null;errors:string[]}[]=[];
@@ -154,8 +168,10 @@ export async function refuseBrokenMicroUi(text:unknown,read:typeof thinkering=th
     catch(error){problems.push({block:index+1,id:null,errors:[`not JSON: ${error instanceof Error?error.message:'unreadable'}`]});continue;}
     const id=parsed&&typeof parsed==='object'&&typeof (parsed as {id?:unknown}).id==='string'?(parsed as {id:string}).id:null;
     let answer:Answer;
+    // One unreachable answer ends the checking: waiting out every block's timeout would hold the
+    // agent's message for the very check that must never block it.
     try{answer=await read('/micro-ui/check','POST',block);}
-    catch(error){log('warn','micro_ui_check_unreachable',{reason:error instanceof Error?error.message:String(error)});continue;}
+    catch(error){log('warn','micro_ui_check_unreachable',{reason:error instanceof Error?error.message:String(error)});break;}
     if(answer.status===200)continue;
     if(answer.status===422||answer.status===400||answer.status===413){
       let found:unknown;try{found=(JSON.parse(answer.body) as {errors?:unknown;message?:unknown}).errors??(JSON.parse(answer.body) as {message?:unknown}).message;}catch{found=undefined;}
@@ -164,7 +180,7 @@ export async function refuseBrokenMicroUi(text:unknown,read:typeof thinkering=th
       const record=parsed as {kind?:unknown;type?:unknown}|null;
       if(record&&typeof record==='object'&&record.kind===undefined&&record.type!==undefined)errors.unshift('the kind goes in "kind", not "type"');
       problems.push({block:index+1,id,errors});
-    }else log('warn','micro_ui_check_unreachable',{status:answer.status});
+    }else{log('warn','micro_ui_check_unreachable',{status:answer.status});break;}
   }
   if(!problems.length)return;
   log('info','micro_ui_refused',{blocks:problems.length,errors:problems.flatMap(problem=>problem.errors).slice(0,6)});
