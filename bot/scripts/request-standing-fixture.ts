@@ -92,6 +92,9 @@ try {
   db.query("INSERT INTO session_communication_events(event_id,request_id,kind,action_key,payload_json,created_at_ms) VALUES(?,?,'progress',NULL,?,?)").run(randomUUID(),watchNamedId,JSON.stringify({text:'Waiting for the release.',waitingOnWatch:'watch-named'}),clock);
 
   assert.equal(standing(quietId).state,'quiet');
+  // Working holders are woken by the hourly clock too (2026-12-29); they are set aside here so their wakes do not use up the
+  // ten-minute allowance the waiting cases below are timed against, and rejoin before the working-holder assertions.
+  db.query('UPDATE session_communication_requests SET stalled_at_ms=? WHERE request_id IN (?,?)').run(clock,workingId,chainId);
 
   const progress=(requestId:string,text='Still waiting.')=>db.query("INSERT INTO session_communication_events(event_id,request_id,kind,action_key,payload_json,created_at_ms) VALUES(?,?,'progress',NULL,?,?)").run(randomUUID(),requestId,JSON.stringify({text}),clock);
   const stalledAt=(id:string)=>(db.query('SELECT stalled_at_ms FROM session_communication_requests WHERE request_id=?').get(id) as {stalled_at_ms:number|null}).stalled_at_ms;
@@ -121,12 +124,14 @@ try {
   assert.deepEqual(quietInputs(quietId),[`request-quiet:${quietId}:1`],'one wake after an hour');
   endTurns(h.id);
 
-  // Nothing wakes a holder whose chain is running, or whose next turn is held.
+  // A holder whose chain is running is woken like any other once an hour passes without a post; only its next turn being held differs.
+  db.query('UPDATE session_communication_requests SET stalled_at_ms=NULL,created_at_ms=?,quiet_reminded_at_ms=NULL WHERE request_id IN (?,?)').run(clock,workingId,chainId);
+  (communication as any).quietChecks.clear();
   assert.equal(standing(workingId).state,'working');assert.equal(standing(workingId).text,'Working now');
   const held=standing(heldId);assert.equal(held.state,'held');assert.match(held.text,/usage/);
   const chain=standing(chainId);assert.equal(chain.state,'working');assert.match(chain.text,/^Working through /,'g is queued to run');
   await tick(3*HOUR);
-  for(const id of [workingId,chainId])assert.deepEqual(quietInputs(id),[],`no wake for ${id}`);
+  for(const id of [workingId,chainId])assert.deepEqual(quietInputs(id),[`request-quiet:${id}:1`],`a running holder is woken once an hour passes without a post (${id})`);
   // A held request is no longer left alone (2026-12-23): its thread-post wake queues once behind the hold, not once per hour.
   assert.deepEqual(quietInputs(heldId),[`request-quiet:${heldId}:1`],'a held request is woken once and not piled up behind its hold');
 
@@ -153,9 +158,9 @@ try {
   assert.equal(streakOf().count,2);
   db.query("UPDATE turns SET status='running' WHERE id=(SELECT i.turn_id FROM session_inputs i JOIN session_communication_requests r ON r.target_input_id=i.id WHERE r.request_id=?)").run(resetId);
   await tick(61*60_000);
-  assert.equal(streakOf().count,0,'the holder was seen working on it: the count starts again');
+  assert.equal(streakOf().count,3,'seeing the holder work no longer starts the count again: only a post he can read does (changed 2026-12-29)');
   endTurns(j.id);await tick(61*60_000);
-  assert.equal(streakOf().count,1);assert.equal(stalledAt(resetId),null);
+  assert.ok(stalledAt(resetId)!==null,'a working holder that never posts is stalled after the third wake, like any other');
 
   // The confirmed request dependency earns silence. A different watch in the
   // same session does not exempt a request from the thread-post clock.

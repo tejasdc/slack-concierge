@@ -229,8 +229,11 @@ finding or blocker and does not require a thread post. A series with no active s
 a one-shot watch without coverage, returns to normal review. An already-delivered reminder
 checks the same wait when the holder declares its outcome, so an active named series
 does not require another post. Otherwise the wake applies
-when the standing is `waiting`, `quiet` or `held`; a turn running now (`working`) is left alone,
-and a web chat holder is never woken. The owner admits one service input to the holder under
+when the standing is `waiting`, `quiet`, `held` or `working`: a holder whose turn has run for an hour
+with no post he can read is woken too, through the ordinary admission path (it joins the running turn
+when the provider takes live input, otherwise it queues; a still-queued earlier wake blocks another)
+[failure record: [a running turn went three hours without a thread post](../incidents/2026-12-29-working-holder-never-woken.md)].
+A working holder has no hold wake and no hold episode. A web chat holder is never woken. The owner admits one service input to the holder under
 `request-quiet:<requestId>:<n>` through the carrier that follows handoffs, and records
 `quiet_reminded_at_ms`. Its text says the thread has had no update for N minutes and gives the exact
 `sessions post --thread <root> --keep-working` command (an update, not the answer, so it never rings
@@ -240,7 +243,7 @@ the refusal names the post command. A held request has at most one such wake que
 After the third wake with no visible post since the first, the request is stalled ("no thread post after
 three hourly reminders") so the Inbox router reassigns it; the count lives on the request row
 (`quiet_streak_since_ms`, `quiet_streak_count`) and starts again only when a visible post lands after it
-began, when a request the holder was waiting on settles, or when the holder is seen working. A wait on
+began or when a request the holder was waiting on settles; a holder seen working no longer starts it again. A wait on
 something itself stuck is woken at once and then every 15 minutes.
 
 A request held for 30 minutes, or whose holder waits 30 minutes on an unnamed watch or a named

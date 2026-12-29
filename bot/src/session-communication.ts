@@ -4771,17 +4771,14 @@ export class SessionCommunicationCoordinator {
             db.query('UPDATE session_communication_requests SET quiet_streak_since_ms=NULL,quiet_streak_count=0 WHERE request_id=?').run(request.request_id);
             request = { ...request, quiet_streak_since_ms: null, quiet_streak_count: 0 };
         };
-        // A turn running now is a continuation and starts the count again. The wake's own turn is not: otherwise every wake
-        // would reset the bound it is counted against.
+        // A running turn is not a post he can read: a holder that works for hours without posting is the case the clock exists for
+        // (b952e83b, 2026-12-29: 3 h 6 min in one turn). So a working holder follows the same thread-post clock and holds nothing.
+        const working = standing.state === 'working';
         const wait = requestWatchWait(db, request.target_session_id, request.request_id, now);
         const interrupted = wait?.interruptedDeadlineMs !== undefined;
-        if (standing.state === 'working') {
-            const reminderTurn = this.onlyQuietWakeLive(request);
-            if (request.quiet_streak_count > 0 && !reminderTurn) clearStreak();
-            if (!reminderTurn || !interrupted) this.endHold(request);
-            return recheck(now + STILL_WAITING_AFTER_MS);
-        }
-        if (wait?.confirmedDeadlineMs !== undefined) {
+        // The turn a recovery wake itself opened is the holder acting on the gap in its renewing watch: leave that episode alone.
+        if (working && interrupted && this.onlyQuietWakeLive(request)) return recheck(now + STILL_WAITING_AFTER_MS);
+        if (!working && wait?.confirmedDeadlineMs !== undefined) {
             // The accepted partial records what will wake this request. A watch elsewhere
             // in the same session alone cannot account for silence in this thread.
             if (request.quiet_streak_count > 0) clearStreak();
@@ -4790,7 +4787,7 @@ export class SessionCommunicationCoordinator {
                 return recheck(Math.min(wait.confirmedDeadlineMs, now + STILL_WAITING_AFTER_MS));
             }
         }
-        const holding = interrupted || standing.state === 'held' || liveWatchOf(db, request.target_session_id, request.request_id, now) !== null;
+        const holding = !working && (interrupted || standing.state === 'held' || liveWatchOf(db, request.target_session_id, request.request_id, now) !== null);
         request = holding ? this.beginHold(request, now) : this.endHold(request);
         const threadRoot = requestThreadRoots(db, request.request_id, request.thread_root_input_id!, request.source_session_id)[0]!;
         let holdDue = Infinity;
@@ -4806,7 +4803,7 @@ export class SessionCommunicationCoordinator {
         }
         // The series still owns its next wake. Its one recovery check can diagnose
         // the gap without asking the worker for another thread post each hour.
-        if (interrupted) return again(Math.min(wait.interruptedDeadlineMs, now + STILL_WAITING_AFTER_MS));
+        if (interrupted && !working) return again(Math.min(wait.interruptedDeadlineMs, now + STILL_WAITING_AFTER_MS));
         const lastPost = requestThreadPostMs(db, request);
         // A post he can read that came after the streak began is the only word that starts the count again, besides a dependency that settled.
         if (request.quiet_streak_since_ms !== null && request.quiet_streak_count > 0
@@ -4829,7 +4826,7 @@ export class SessionCommunicationCoordinator {
         const accepted = getAcceptedSessionInput(request.target_input_id!);
         if (!accepted?.turn_id) return again(now + STILL_WAITING_AFTER_MS);
         // A wake still queued behind the same hold would only pile up another one.
-        if (standing.state === 'held' && this.quietWakeQueued(request)) return again(now + STILL_WAITING_AFTER_MS);
+        if ((standing.state === 'held' || working) && this.quietWakeQueued(request)) return again(now + STILL_WAITING_AFTER_MS);
         const slot = this.quietWakeSlot(now);
         if (slot !== null) return again(slot);
         const turn = db.query('SELECT native_run_id FROM turns WHERE id=?').get(accepted.turn_id) as { native_run_id: string | null } | null;
@@ -4915,7 +4912,7 @@ export class SessionCommunicationCoordinator {
         if (this.quietWakeTimes.length < QUIET_WAKES_PER_WINDOW) return null;
         return this.quietWakeTimes[this.quietWakeTimes.length - QUIET_WAKES_PER_WINDOW]! + QUIET_WAKE_WINDOW_MS;
     }
-    /** True when everything the holder has running or queued is a quiet wake: the wake's own turn is not a continuation. */
+    /** True when everything the holder has running or queued is a quiet or hold wake: the wake's own turn is not a continuation. */
     private onlyQuietWakeLive(request: RequestRow): boolean {
         const live = db.query(`SELECT input.id FROM turns turn LEFT JOIN session_inputs input ON input.turn_id=turn.id
             WHERE turn.session_id=? AND turn.status IN ('running','delivering','queued')`).all(request.target_session_id) as { id: string | null }[];

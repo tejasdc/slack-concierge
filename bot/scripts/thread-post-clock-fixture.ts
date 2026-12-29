@@ -17,8 +17,8 @@ process.env.CONCIERGE_TEST_MODE='1';
 process.env.CONCIERGE_TEST_AUTHORIZATION=REQUEST_STANDING_TEST_AUTHORIZATION;
 
 const [{db,claimNextQueuedTurn,markTurnProviderAdmissionIntended,acknowledgeTurnProviderInput},
-  {SessionOwner},{SessionCommunicationCoordinator},{nativeRunId,updateSessionMetadata},{topicsCommand},{requestStanding,requestThreadPostMs,HOLD_WAKE_MS,QUIET_WAKE_MS}]=await Promise.all([
-  import('../src/state'),import('../src/session-owner'),import('../src/session-communication'),import('../src/session-inputs'),import('../src/session-topics'),import('../src/request-standing')]);
+  {SessionOwner},{SessionCommunicationCoordinator},{nativeRunId,updateSessionMetadata},{topicsCommand},{requestStanding,requestThreadPostMs,HOLD_WAKE_MS,QUIET_WAKE_MS},{STILL_WAITING_AFTER_MS}]=await Promise.all([
+  import('../src/state'),import('../src/session-owner'),import('../src/session-communication'),import('../src/session-inputs'),import('../src/session-topics'),import('../src/request-standing'),import('../src/request-liveness')]);
 
 const errors:unknown[]=[];
 let clock=Date.now();
@@ -64,13 +64,19 @@ try {
     await communication.idle();return sent.request_id as string;
   };
   const [held,watcher,quiet,expiring]=[await create(),await create(),await create(),await create()];
+  const [replay,posted,queuedWake]=[await create(),await create(),await create()];
   const heldId=await ask('held',held),watchId=await ask('watch',watcher),quietId=await ask('quiet',quiet),expiringId=await ask('expiring',expiring);
+  const replayId=await ask('replay',replay),postedId=await ask('posted',posted),queuedId=await ask('queued',queuedWake);
   await communication.stop();
+  // Holders that work in one running turn the whole time, from a few seconds after the request (the b952e83b shape).
+  db.query("UPDATE turns SET status='running' WHERE session_id IN (?,?,?)").run(replay.id,posted.id,queuedWake.id);
   const noticesBefore=phoneNotices();
   const addWatch=(id:string,session:number,deadlineMs:number)=>db.query(`INSERT INTO watches(watch_id,session_id,origin_input_id,origin_run_id,action_id,request_hash,kind,condition_json,baseline_json,baseline_mode,deadline_ms,state,created_at_ms)
     VALUES(?,?,'i','r',?,'h','file','{}','{}','none',?,'observing',?)`).run(id,session,id,deadlineMs,clock);
   // Phase 1: a held holder and a holder waiting on its own watch. The other two work meanwhile, so nothing is due for them.
   db.query("UPDATE turns SET status='running' WHERE session_id IN (?,?)").run(quiet.id,expiring.id);
+  // Phase 1 lasts over an hour, and a working holder is woken then (the change under test, covered in phase 4). These two are set aside until their own phases.
+  db.query('UPDATE session_communication_requests SET stalled_at_ms=? WHERE request_id IN (?,?,?,?,?)').run(clock,quietId,expiringId,replayId,postedId,queuedId);
   db.query("UPDATE turns SET dispatch_hold='usage' WHERE session_id=? AND status='queued'").run(held.id);
   endTurns(watcher.id);addWatch('watch-own',watcher.id,clock+100*HOUR);
   assert.equal(standing(heldId).state,'held');assert.equal(standing(watchId).state,'waiting');
@@ -103,7 +109,7 @@ try {
 
   // Phase 2: the hourly clock follows posts he can read. Everything below starts from a request created now.
   endTurns(quiet.id);
-  db.query("UPDATE session_communication_requests SET created_at_ms=?,quiet_reminded_at_ms=NULL,quiet_streak_since_ms=NULL,quiet_streak_count=0 WHERE request_id=?").run(clock,quietId);
+  db.query("UPDATE session_communication_requests SET stalled_at_ms=NULL,created_at_ms=?,quiet_reminded_at_ms=NULL,quiet_streak_since_ms=NULL,quiet_streak_count=0 WHERE request_id=?").run(clock,quietId);
   (communication as any).quietChecks.clear();
   assert.equal(standing(quietId).state,'quiet');
   await tick(0);await tick(59*MINUTE);
@@ -139,7 +145,7 @@ try {
 
   // Phase 3: a watch that expires leaves the request with no live watch; a thread silent for an hour wakes its holder.
   endTurns(expiring.id);
-  db.query("UPDATE session_communication_requests SET created_at_ms=?,quiet_reminded_at_ms=NULL,quiet_streak_since_ms=NULL,quiet_streak_count=0 WHERE request_id=?").run(clock,expiringId);
+  db.query("UPDATE session_communication_requests SET stalled_at_ms=NULL,created_at_ms=?,quiet_reminded_at_ms=NULL,quiet_streak_since_ms=NULL,quiet_streak_count=0 WHERE request_id=?").run(clock,expiringId);
   addWatch('watch-one-shot',expiring.id,clock+10*MINUTE);
   (communication as any).quietChecks.clear();
   assert.equal(standing(expiringId).state,'waiting');
@@ -262,6 +268,47 @@ try {
     await tick(16*MINUTE);
     assert.equal(quietInputs(expiringId).length,3,'without a successor room for ordinary recovery returns');
   } finally { stopWatchObservationWorker(); }
+
+  // Phase 4: replay of b952e83b (2026-12-29): the holder's one turn runs for hours and nothing reaches his thread.
+  const restart=(id:string)=>{db.query("UPDATE session_communication_requests SET stalled_at_ms=NULL,created_at_ms=?,quiet_reminded_at_ms=NULL,quiet_streak_since_ms=NULL,quiet_streak_count=0,hold_since_ms=NULL,hold_woken_at_ms=NULL WHERE request_id=?").run(clock,id);};
+  restart(replayId);
+  (communication as any).quietChecks.clear();
+  assert.equal(standing(replayId).state,'working');
+  await tick(0);
+  await tick(59*MINUTE);
+  assert.deepEqual(quietInputs(replayId),[],'a running turn gets no wake before the hour');
+  await tick(HOUR-59*MINUTE+STILL_WAITING_AFTER_MS);
+  assert.deepEqual(quietInputs(replayId).map(input=>({id:input.id,session:input.session_id})),[{id:`request-quiet:${replayId}:1`,session:replay.id}],'exactly one wake to the working holder within one recheck of the hour');
+  assert.deepEqual(holdInputs(replayId),[],'a working holder gets no hold wake');
+  await tick(MINUTE);
+  assert.equal(quietInputs(replayId).length,1,'another scan right after yields none');
+  assert.equal(row(replayId).quiet_streak_count,1);
+  // The wake joined the running turn (or waits for it): the holder is still working and the streak is not cleared by that.
+  await tick(HOUR+STILL_WAITING_AFTER_MS);
+  assert.equal(row(replayId).quiet_streak_count,1,'a still-queued wake is not piled on');
+  assert.equal(quietInputs(replayId).length,1);
+
+  // A post at T+40 min: no wake at T+61; the next is due an hour after the post.
+  // (postedId was restarted at the same clock as replayId, so rebase it for this case.)
+  restart(postedId);restart(queuedId);
+  (communication as any).quietChecks.clear();
+  await tick(0);await tick(40*MINUTE);
+  const postedAt=clock;
+  db.query("INSERT INTO session_owner_events(event_id,session_id,input_id,kind,payload_json,created_at) VALUES('post:posted-case',?,?,'post',?,datetime(?/1000,'unixepoch'))")
+    .run(router.sessionId,root,JSON.stringify({text:'Halfway: source list gathered.',replyKind:'partial',postedBy:'agent',postedBySession:`concierge:${posted.id}`,postSource:{runId:'posted-run'}}),postedAt);
+  await tick(21*MINUTE);
+  assert.deepEqual(quietInputs(postedId),[],'no wake at T+61 after a post at T+40');
+  await tick(HOUR-21*MINUTE+STILL_WAITING_AFTER_MS);
+  assert.equal(quietInputs(postedId).length,1,'the next wake comes an hour after the post');
+  // A working holder whose earlier wake is still queued gets no second wake.
+  db.query("UPDATE turns SET status='queued' WHERE id IN (SELECT turn_id FROM session_inputs WHERE id=?)").run(`request-quiet:${postedId}:1`);
+  await tick(3*HOUR);
+  assert.equal(quietInputs(postedId).length,1,'a wake still queued is not followed by another');
+  // Three wakes without a post still stall the request.
+  db.query("UPDATE turns SET status='running' WHERE id IN (SELECT turn_id FROM session_inputs WHERE id LIKE ?)").run(`request-quiet:${queuedId}:%`);
+  for(let i=0;i<4;i++){await tick(HOUR+STILL_WAITING_AFTER_MS);db.query("UPDATE turns SET status='done' WHERE status='queued' AND session_id=?").run(queuedWake.id);db.query("INSERT OR IGNORE INTO turns(id,session_id,status) SELECT 'x',?, 'running' WHERE 0").run(queuedWake.id);}
+  assert.equal(quietInputs(queuedId).length,3,'three wakes at most');
+  assert.ok(row(queuedId).stalled_at_ms!==null,'the third wake without a post stalls the request');
   assert.deepEqual(errors,[]);
   console.log('thread post clock fixture passed');
 } finally {
