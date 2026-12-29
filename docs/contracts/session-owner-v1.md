@@ -737,6 +737,8 @@ These explicit bind and server-resolved workspace context semantics implement th
 
 ### Standing agents and scheduled work view
 
+`GET /sessions/v1/standing-agents/<role>` is the cheap lookup of one role's current session: `{role, binding: bound|unbound, session: {id, address}|null}`, a few exact queries within the read budget; an unknown role answers 404 `STANDING_ROLE_UNKNOWN`. Use it instead of the view below when only the session is needed.
+
 `GET /sessions/v1/presentation/agents` is an authenticated, bounded owner read served by a read
 executor. It returns `{agents, unownedSchedules, hostTimers, coverage}`. Each `agents` entry has
 `role`, `job`, `folder`, `wake`, `binding` (`bound` or `unbound`), `session` (address, title,
