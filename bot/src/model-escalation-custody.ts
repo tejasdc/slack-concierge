@@ -1,4 +1,5 @@
 import {getAcceptedSessionInput,sessionInputProvenance} from './session-inputs';
+import {db} from './state';
 import {topModel} from './model-escalation';
 import {isThinkingModel} from './implementation-models';
 import {CHATGPT_THINKING_LEVELS,providerSpokenNames} from './aliases';
@@ -33,7 +34,10 @@ export function containsHumanChoice(words:string,directive:RegExp):boolean {
 // negates or sets the name aside, the statement is conditional or hedged, or he retracts it.
 // The lists are closed grammatical classes. Two independent reviews on 2026-11-17 showed that
 // a list of verbs that do or do not choose cannot be completed in either direction.
-const FILLER=/^(?:(?:ok(?:ay)?|so|and|but|then|just|hey|yes|yeah|alright|now|also|please|actually)\b[,\s]*)+/i;
+// Spoken discourse markers ("I mean", "like", "you know") open many voice-note sentences and
+// are not their subject; read without them, "I mean like ... in Fable and Astra" is the
+// instruction he spoke (2026-12-29, his ItemOS voice note).
+const FILLER=/^(?:(?:ok(?:ay)?|so|and|but|then|just|hey|yes|yeah|alright|now|also|please|actually|i\s+mean|like|you\s+know)\b[,\s]*)+/i;
 // A polite request or a stated want is his instruction, even phrased as a question.
 const REQUEST=/^(?:(?:can|could|would|will)\s+(?:you|we)|we\s+should|you\s+(?:can|should|must|need\s+to|have\s+to|will|'ll))\s+(?:please\s+)?/i;
 const WANT=/^(?:let(?:'s|\s+us)|(?:I|we)(?:'d|\s+would)?\s+(?:really\s+)?(?:want|need|like|prefer))\b/i;
@@ -94,18 +98,29 @@ function humanWords(sourceInputId:string|undefined):{words:string|null;provenanc
   const humanId=source.origin==='human'?source.id:provenance?.originatingHuman?.inputId;
   const human=humanId?getAcceptedSessionInput(humanId):null;
   if(!human||human.origin!=='human')return {words:null,provenance};
-  const words=JSON.parse(human.payload_json).text;
-  return {words:typeof words==='string'?words:'',provenance};
+  // His words are what he typed and what he said: a voice note's transcript (made by Concierge's
+  // own transcriber, never by an agent) is read with the text. On 2026-12-29 his Astra and Fable
+  // choice was only in the recording, so every relayed start was refused.
+  const payload=JSON.parse(human.payload_json);
+  const spoken=(Array.isArray(payload.attachments)?payload.attachments:[]).filter((id:unknown):id is string=>typeof id==='string')
+    .map((id:string)=>(db.query('SELECT transcript_text FROM session_attachments WHERE id=?').get(id) as {transcript_text:string|null}|null)?.transcript_text)
+    .filter((text:string|null|undefined):text is string=>!!text);
+  const words=[typeof payload.text==='string'?payload.text:'',...spoken].filter(Boolean).join('\n\n');
+  return {words,provenance};
 }
 
 // A versioned mention ("GPT-6.1 Sol", "Sol 6.1", "Opus 5.5") names only that version; a bare
-// name names any version. The model's own ID is a mention too.
-function modelMention(model:string):RegExp|null {
+// name names any version, and so does Astra's family name with only its major version ("GPT-6
+// Astra", which is what he calls it, and its spoken forms "GP 6", "GPD 6"). The model's own ID
+// is a mention too.
+export function modelMention(model:string):RegExp|null {
   const escape=(text:string)=>text.replace(/[.*+?^${}()|[\]\\-]/g,'\\$&');
-  const versioned=(name:string,version:string,prefix:string)=>new RegExp(
-    `\\b${escape(model)}\\b|(?:\\b${prefix}\\s+${name}|(?<![\\w.-]|\\d\\s)${name})(?:\\s+\\(?v?${escape(version)}\\)?(?![\\d.]))?(?![\\w(]|\\s+\\(?v?\\d|-\\d)`,'i');
+  const versioned=(name:string,version:string,prefix:string,family='(?!)')=>new RegExp(
+    `\\b${escape(model)}\\b|(?:\\b${prefix}\\s+${name}|\\b${family}\\s+${name}|(?<![\\w.-]|\\d\\s)${name})(?:\\s+\\(?v?${escape(version)}\\)?(?![\\d.]))?(?![\\w(]|\\s+\\(?v?\\d|-\\d)`,'i');
+  // Only Astra takes the family name: his own glossary defines "GPT-6 Astra" as the current top
+  // model, while "GPT-6 Sol" stays the retired 6.0 Sol as the earlier choice rules set.
   const astra=/^gpt-([\d.]+)-astra$/i.exec(model);
-  if(astra)return versioned('Astra',astra[1]!,`GPT-?\\s?${escape(astra[1]!)}`);
+  if(astra)return versioned('Astra',astra[1]!,`GPT-?\\s?${escape(astra[1]!)}`,`GP[TD]?-?\\s?${escape(astra[1]!.split('.')[0]!)}(?![.\\d])`);
   const claude=/^claude-(fable|opus)-(\d+)-(\d+)/i.exec(model);
   if(claude)return versioned(claude[1]![0]!.toUpperCase()+claude[1]!.slice(1),`${claude[2]}.${claude[3]}`,'Claude');
   const sol=/^gpt-([\d.]+)-sol$/i.exec(model);

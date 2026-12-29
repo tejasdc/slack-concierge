@@ -89,6 +89,21 @@ export function astraAllowedForTurn(input:{sessionId:number;turnId:number;accept
         ...(serviceContinuation?{serviceContinuation:true}:{})}});
     return {allowed:true,basis:serviceContinuation?'service-continuation':'human'};
   }
+  // A session an agent started for his work on his verified choice of this model (the owner
+  // checked his words at creation) keeps it for every turn, including the coordinating agent's
+  // follow-ups: it exists for that work, on the model he chose (2026-12-29, the ItemOS design
+  // sessions). A conversation he set to Astra himself keeps the older rule: an agent dropping in
+  // does not inherit his choice. A later model change replaces the choice.
+  const startedForHisChoice=metadata.explicitThinkingModelChoice===model&&!!db.query(`SELECT 1 FROM session_owner_events event
+    JOIN session_inputs creation ON creation.id=event.input_id AND creation.session_id=event.session_id
+    WHERE event.session_id=? AND event.kind='model_escalation' AND creation.kind='create' AND creation.origin='agent'
+      AND json_extract(event.payload_json,'$.reason')='explicit human model choice' AND json_extract(event.payload_json,'$.model')=? LIMIT 1`)
+    .get(input.sessionId,model);
+  if(accepted&&startedForHisChoice){
+    recordSessionEvent({eventId:`model-continuation:${input.turnId}:${dispatchAttempt}`,sessionId:input.sessionId,inputId:accepted.id,turnId:input.turnId,
+      kind:'model_escalation',payload:{model,reason:'retained explicit human model choice',sourceInputId:accepted.id,continuation:true,sessionChoice:true}});
+    return {allowed:true,basis:'human'};
+  }
   // A standing judgment agent runs every turn on the top model, whoever wakes it
   // [decision: standing-judgment-uses-top-model]: the session bound to the role (only the owner's
   // folder-checked binding writes that field) and any session working in the role's folder, which
