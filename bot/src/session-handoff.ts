@@ -358,6 +358,7 @@ type LocalProposal={actorSession:number;inputId:string;runId:string};
 type ProposalAuthority=LocalProposal|{peer:PeerHandoffProposal;verifyRequester:()=>Promise<void>};
 
 function assertPeerHandoffDelivery(source:SessionRow,proposal:PeerHandoffProposal):string {
+  if(source.status==='archived')throw new Error('The peer handoff predecessor is archived.');
   const delivery=db.query(`SELECT target_input_id FROM session_peer_deliveries
     WHERE request_id=? AND peer=? AND target_session_id=? AND requested_effect='work' AND closed_at_ms IS NULL
       AND origin_input_id=? AND origin_run_id=?
@@ -446,7 +447,6 @@ async function proposeHandoffWithAuthority(input:HandoffSelection&{predecessorId
     if(supersededBy(source.id))throw new Error('The predecessor was superseded while preparing handoff.');
     const current=getSessionById(source.id)!;
     if(peer){
-      if(current.status==='archived')throw new Error('The predecessor was archived while preparing handoff.');
       if(assertPeerHandoffDelivery(current,peer)!==peerInput)
         throw new Error('The exact peer delivery input changed while preparing handoff.');
       // This action is a transport receipt. It is never queued or treated as a native run.

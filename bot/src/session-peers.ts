@@ -911,6 +911,7 @@ export class SessionPeers {
     const predecessor=resolveSessionAddress(proposal.address);
     const result=await proposePeerHandoff(predecessor.id,proposal,async()=>{
       const answer=await requester.request<{confirmed:boolean}>('POST',`${PEER_HANDOFF_ROUTE}/confirm`,proposal,4_000,false);
+      if(this.stopped)throw new SessionOwnerError('The destination stopped accepting proposals while checking the requester.',409,'PEER_HANDOFF_DESTINATION');
       if(answer?.confirmed!==true)throw new SessionOwnerError('The requester owner did not attest this exact proposal.',409,'PEER_HANDOFF_NOT_ATTESTED');
     });
     this.wake();

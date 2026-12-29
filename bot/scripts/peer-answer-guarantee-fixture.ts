@@ -469,11 +469,19 @@ async function checkPeerHandoffProposal(){
  const owner=()=>new SessionOwner({wake(){},available(){return true;}} as any,process.cwd());
  const origin=owner(),receiver=owner();
  const address='127.0.0.1';
+ let dropProposalResponse=false;
  const post=(path:string,body:unknown,authenticated=false)=>new Request(`http://fixture${path}`,{method:'POST',
   headers:{'content-type':'application/json',...(authenticated?{'x-concierge-verified-peer':'1'}:{})},body:JSON.stringify(body)});
  const listener=(owner:InstanceType<typeof SessionOwner>)=>Bun.serve({hostname:address,port:0,async fetch(request){
   if(request.headers.get('authorization')!=='Bearer disposable-peer-token')return new Response(null,{status:401});
-  return (await owner.handle(post(new URL(request.url).pathname,await request.json(),true)))!;
+  const path=new URL(request.url).pathname;
+  const response=(await owner.handle(post(path,await request.json(),true)))!;
+  if(dropProposalResponse&&owner===receiver&&path==='/sessions/v1/peers/handoff-proposals'&&response.ok){
+   dropProposalResponse=false;
+   await response.body?.cancel();
+   return new Response(null,{status:503});
+  }
+  return response;
  }});
  const originHttp=listener(origin),receiverHttp=listener(receiver);
  const configure=(host:string,remote:string,port:number,owner:InstanceType<typeof SessionOwner>)=>{
@@ -535,8 +543,12 @@ async function checkPeerHandoffProposal(){
   await assert.rejects(sourceOwner.handoff({...proposal,action_id:'pinned'}),/Tejas chose/);
   updateSessionMetadata(target.id,{providerChosenBy:undefined});
   assert.deepEqual(delivery(),before);
+  dropProposalResponse=true;
+  await assert.rejects(sourceOwner.handoff(proposal),/proposal is unconfirmed/);
+  assert.deepEqual(delivery(),before,'a lost proposal receipt cannot move the request');
   const result=await sourceOwner.handoff(proposal) as {handoffId:string;address:string;state:string;duplicate:boolean;inventory?:unknown};
   assert.equal(result.state,'proposed');
+  assert.equal(result.duplicate,true,'the exact retry reads the proposal already committed on the peer');
   assert.equal(result.inventory,undefined,'the requester receives only the proposal receipt');
   assert.match(result.address,/^mac\/session:/);
   assert.deepEqual(delivery(),before,'the proposal cannot move the request');
