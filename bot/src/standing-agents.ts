@@ -217,6 +217,15 @@ export function unboundRepairAgentSession(workspaceRoot:string):SessionRow|null 
     ORDER BY id DESC LIMIT 1`).get(project.cwd,REPAIR_AGENT_TITLE) as SessionRow|null:null;
 }
 
+/** One role's current session by a few exact queries; the full agents view is too wide for the read budget. */
+export function standingAgentLookup(workspaceRoot:string,role:string) {
+  if(!standingAgent(role))return null;
+  const row=standingAgentSession(workspaceRoot,role)
+    ??(role==='journal-keeper'?unboundJournalKeeperSession(workspaceRoot):role==='concierge-repair'?unboundRepairAgentSession(workspaceRoot):null);
+  return {role,binding:row?'bound' as const:'unbound' as const,
+    session:row?{id:`concierge:${row.id}`,address:sessionAddress(row)}:null};
+}
+
 export function standingAgentRows(workspaceRoot:string) {
   return STANDING_AGENTS.map(agent=>{
     const row=standingAgentSession(workspaceRoot,agent.role);

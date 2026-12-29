@@ -55,7 +55,7 @@ const independentCanonical=new Set([
   '/lab/conversations/:id','/lab/conversations/:id/requests/:id','/lab/conversations/:id/memberships/:id','/lab/conversations/:id/participant-changes/:id','/lab/conversations/:id/responses/:id/:id',
   '/agent-test/sessions/:id/view','/agent-test/sessions/:id/capabilities','/agent-test/sessions/:id/receipts','/agent-test/sessions/:id/receipts/changes',
   '/agent-test/sessions/:id/events','/agent-test/sessions/:id/operations/:id','/agent-test/sessions/:id/runs/:id',
-  '/events','/releases','/models','/usage/breakdown','/usage/allowance','/projects','/saved-work/settings','/pause-all',
+  '/events','/releases','/models','/usage/breakdown','/usage/allowance','/projects','/standing-agents/:role','/saved-work/settings','/pause-all',
   '/operations/:id','/operations/:id/human-conversation','/runs/:id','/work-thread','/inbox','/inbox/obligations','/sessions','/sessions/:id',
   '/sessions/:id/view','/sessions/:id/capabilities','/reports/chain/:id','/reports/window','/agent-proposals',
 ]);
