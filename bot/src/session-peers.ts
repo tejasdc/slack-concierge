@@ -25,7 +25,7 @@ import {meaningIndex} from './meaning-index';
 import {isSignInRenewalAction} from './signin-hold-view';
 import {boundRenewalDiagnostic, preauthFailure, sanitizePreauthError, type RenewalDiagnostic} from './signin-renewal-diagnostic';
 import {movedRequestSources,peerDeliveryTransfers,proposePeerHandoff,supersededBy,withdrawClosedPeerHandoff} from './session-handoff';
-import {watchWaitEvidence,type WaitWatch,type WatchWait} from './request-standing';
+import {peerWatchWaitEvidence,type WaitWatch,type WatchWait} from './request-standing';
 import {WATCH_GAP_MS} from './watch-observation';
 import {PEER_HANDOFF_ROUTE,PEER_HANDOFF_SCOPE,peerHandoffSource,readPeerHandoffProposal,type HandoffSelection,type PeerHandoffProposal} from './peer-handoff-proposal';
 import {acceptedInputForTurn,carryingTurn,enqueueSessionInput,getAcceptedSessionInput,handedToARun, withdrawUnstartedServiceInput,humanAuthored,isInferredFinal,nativeRunId,recordSessionEvent,recoverUnsentSteeredInput,retainSessionInput,sessionInputProvenance,sessionMetadata,stablePayload,updateSessionMetadata} from './session-inputs';
@@ -2517,7 +2517,7 @@ export class SessionPeers {
               AND reply.status NOT IN ('refused','refused_unreturned')
               AND json_extract(reply.payload_json,'$.responding_session_id') IN (SELECT value FROM json_each(?)))
         ORDER BY watch.deadline_ms`).all(row.target_session_id,readAtMs,requestId,JSON.stringify(authors)) as WaitWatch[];
-      const evidence=watchWaitEvidence(watches,readAtMs);
+      const evidence=peerWatchWaitEvidence(watches,readAtMs);
       if(evidence.confirmedDeadlineMs!==undefined||evidence.interruptedDeadlineMs!==undefined)
         watchWait={version:1,readAtMs,...evidence};
     }

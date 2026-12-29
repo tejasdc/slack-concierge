@@ -479,6 +479,36 @@ try {
     assert.equal(await clockBoundary(100,0,1000,-1),undefined,'negative elapsed time cannot qualify');
     assert.equal(await clockBoundary(100,0,HOUR,WATCH_GAP_MS+1,true),undefined,'an interrupted wait still requires a fresh read');
     console.log('peer watch clock offsets, transport delay, and lease boundaries passed');
+
+    const additionalSource=live(recipientFinal.holder,'name-additional-confirmed-watch');
+    addWatch('peer-short-confirmed',recipientFinal.holder,clock+50);
+    bind('peer-short-confirmed',additionalSource);
+    const timeWatch=(id:string,age:number,remaining:number)=>db.query('UPDATE watches SET last_observed_ms=?,deadline_ms=? WHERE watch_id=?')
+      .run(clock-age,clock+remaining,id);
+    const delayedProof=async(elapsed:number)=>{
+      const startAt=clock;
+      afterRead=()=>{clock=startAt+elapsed;};
+      try{
+        const proof=await peers.prepareWatchWait(row(parent))!();
+        return proof(clock);
+      }finally{
+        afterRead=undefined;
+        clock=startAt;
+      }
+    };
+    timeWatch('peer-short-confirmed',0,50);
+    timeWatch('peer-original',100,500);
+    assert.equal((await delayedProof(100))?.confirmedDeadlineMs,clock+500,'a short lease expiring in transit leaves the longer usable watch');
+    timeWatch('peer-short-confirmed',0,80);
+    timeWatch('peer-original',WATCH_GAP_MS-50,500);
+    const bestPair=macPeers.status(child,true).watchWait;
+    assert.equal(bestPair?.confirmedDeadlineMs,clock+80);
+    assert.equal(bestPair?.confirmedObservedAtMs,clock,'the reported deadline belongs to the reported observation');
+    assert.equal((await delayedProof(79))?.confirmedDeadlineMs,clock+80,'the fresher short lease outlasts the older long lease');
+    assert.equal(await delayedProof(80),undefined,'combining the freshest observation with the longest deadline would invent coverage');
+    db.query("UPDATE watches SET state='cancelled' WHERE watch_id='peer-short-confirmed'").run();
+    db.query("UPDATE watches SET last_observed_ms=?,deadline_ms=? WHERE watch_id='peer-original'")
+      .run(watchTiming.last_observed_ms,watchTiming.deadline_ms);
     mode='old';
     await inspect();
     assert.equal(quietInputs(parent).length,1,'an older peer still gets ordinary reconciliation');
@@ -538,15 +568,30 @@ try {
     const holdWake=start(holdInputs(parent)[0].id);
     assert.equal((await postOutcome(holdWake,'private-recovery-done')).ok,true);
     endTurns(holder.holder);
+    const recoveryEpisode={since:row(parent).hold_since_ms,woken:row(parent).hold_woken_at_ms};
     clock+=HOUR+MINUTE;
     observe('peer-confirmed');
+    const shortRenewalSource=live(recipientFinal.holder,'name-short-interrupted-renewal');
+    addWatch('peer-short-interrupted',recipientFinal.holder,clock+50);
+    bind('peer-short-interrupted',shortRenewalSource);
+    db.query("UPDATE watches SET renew_ms=?,gaps_json='[{}]',condition_json=? WHERE watch_id='peer-short-interrupted'")
+      .run(HOUR,JSON.stringify({path:join(scratch,'short-interrupted-marker')}));
+    endTurns(recipientFinal.holder);
+    const longerDeadline=(db.query("SELECT deadline_ms FROM watches WHERE watch_id='peer-renewal'").get() as {deadline_ms:number}).deadline_ms;
+    assert.equal((await delayedProof(100))?.interruptedDeadlineMs,longerDeadline,'an interrupted renewal expiring in transit leaves the longer renewal');
+    afterRead=()=>{clock+=100;};
     await inspect();
+    afterRead=undefined;
+    assert.deepEqual({since:row(parent).hold_since_ms,woken:row(parent).hold_woken_at_ms},recoveryEpisode,
+      'the expired short renewal does not reset the existing hold episode');
+    db.query("UPDATE watches SET state='cancelled' WHERE watch_id='peer-short-interrupted'").run();
     assert.equal(holdInputs(parent).length,1,'a continuing hold wakes privately once');
     assert.equal(quietInputs(parent).length,1);
     db.query("UPDATE watches SET state='cancelled' WHERE watch_id='peer-confirmed'").run();
     db.query("UPDATE watches SET renew_ms=NULL WHERE watch_id='peer-renewal'").run();
     await inspect();
     assert.equal(quietInputs(parent).length,2,'a gap without renewal brings back ordinary reminders');
+    console.log('multiple peer watches preserve the usable observation and recovery episode');
     console.log('busy Mac watch and nonblocking quiet scan passed');
     console.log('peer watch wait fixture passed');
   }finally{listener.stop(true);}

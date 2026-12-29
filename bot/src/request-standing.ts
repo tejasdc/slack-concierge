@@ -144,7 +144,7 @@ export function requestWatchWait(source:Database,holder:number,requestId:string,
   return {confirmedDeadlineMs,interruptedDeadlineMs};
 }
 
-export function watchWaitEvidence(watches:WaitWatch[],nowMs:number):WatchWait&{confirmedObservedAtMs?:number} {
+function watchWaitEvidence(watches:WaitWatch[],nowMs:number):WatchWait&{confirmedObservedAtMs?:number} {
  let confirmedDeadlineMs:number|undefined;
  let confirmedObservedAtMs:number|undefined;
  let interruptedDeadlineMs:number|undefined;
@@ -160,6 +160,30 @@ export function watchWaitEvidence(watches:WaitWatch[],nowMs:number):WatchWait&{c
    interruptedDeadlineMs??=watch.deadline_ms;
  }
  return {confirmedDeadlineMs,confirmedObservedAtMs,interruptedDeadlineMs};
+}
+
+/** A peer can report one observation/deadline pair and one continuing renewal.
+ * Pick the rows that can survive the longest elapsed time on the sender. */
+export function peerWatchWaitEvidence(watches:WaitWatch[],readAtMs:number):WatchWait&{confirmedObservedAtMs?:number} {
+ let bestBudget=-1;
+ let confirmed:Pick<WatchWait,'confirmedDeadlineMs'>&{confirmedObservedAtMs:number}|undefined;
+ let interruptedDeadlineMs:number|undefined;
+ for(const watch of watches){
+  const remaining=watch.deadline_ms-readAtMs;
+  if(!Number.isSafeInteger(remaining)||remaining<=0)continue;
+  const observation=observationForWatch(watch);
+  const age=readAtMs-observation.lastObservedAt;
+  const budget=Math.min(remaining-1,WATCH_GAP_MS-age);
+  if(Number.isSafeInteger(age)&&age>=0&&budget>=0&&['[]',''].includes(observation.gapsJson)){
+   if(budget>bestBudget){
+    bestBudget=budget;
+    confirmed={confirmedDeadlineMs:watch.deadline_ms,confirmedObservedAtMs:observation.lastObservedAt};
+   }
+  }else if(watch.renew_ms!==null){
+   interruptedDeadlineMs=Math.max(interruptedDeadlineMs??watch.deadline_ms,watch.deadline_ms);
+  }
+ }
+ return {...confirmed,interruptedDeadlineMs};
 }
 
 /** The standing of one open local or peer communication request, or null when it is not open. */

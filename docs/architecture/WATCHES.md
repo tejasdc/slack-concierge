@@ -222,8 +222,10 @@ accepted handoffs, then checks the watch series under the current recipient. The
 can confirm an acknowledged delivery while it is handling or queuing its own watch events. The response
 carries only observation timing and the relevant deadlines. The sender measures age and
 lease lifetime on the recipient's clock, then deducts its full elapsed time since starting
-the read. Different clock settings cannot give an observation or lease extra time.
-Confirmation and an interrupted
+the read. Different clock settings cannot give an observation or lease extra time. When
+a delivery names several watches, the Mac reports the confirmed observation and deadline
+from the same watch with the most time left under both limits. It separately reports the
+longest interrupted renewal. Confirmation and an interrupted
 renewal can coexist. The parent stays quiet on confirmed coverage and gets one private
 recovery wake per hold episode when renewal continues across a gap. A gap without renewal
 leaves the ordinary reminders in effect. See [session ownership](SESSION-OWNER.md#requests-and-returns)
