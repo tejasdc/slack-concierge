@@ -481,14 +481,24 @@ function watchWaitFromStatus(row:PeerRequestRow,raw:unknown,startedAt:number,now
     if(!placement.custodyPlacement||!isDeepStrictEqual(prior,status.custodyPlacement.transfers.slice(0,prior.length)))return;
   }
   const facts=status.watchWait;
+  const elapsedMs=now-startedAt;
   if(!record(facts)||facts.version!==1||!Number.isSafeInteger(facts.readAtMs)||
-     now-startedAt>WATCH_GAP_MS||facts.readAtMs<now-WATCH_GAP_MS||facts.readAtMs>startedAt+WATCH_GAP_MS)return;
+     !Number.isSafeInteger(elapsedMs)||elapsedMs<0||elapsedMs>WATCH_GAP_MS)return;
   for(const key of ['confirmedDeadlineMs','confirmedObservedAtMs','interruptedDeadlineMs'])
     if(facts[key]!==undefined&&!Number.isSafeInteger(facts[key]))return;
   if((facts.confirmedDeadlineMs===undefined)!==(facts.confirmedObservedAtMs===undefined))return;
-  const confirmedDeadlineMs=facts.confirmedDeadlineMs>now&&facts.confirmedObservedAtMs<=facts.readAtMs&&
-    now-facts.confirmedObservedAtMs<=WATCH_GAP_MS?facts.confirmedDeadlineMs:undefined;
-  const interruptedDeadlineMs=facts.interruptedDeadlineMs>now?facts.interruptedDeadlineMs:undefined;
+  // The clocks belong to different machines. Deduct the full sender elapsed time
+  // from the age and lease budgets reported as of the recipient's read.
+  const deadlineOnSender=(recipientDeadline:number|undefined)=>{
+    if(recipientDeadline===undefined)return;
+    const remainingMs=recipientDeadline-facts.readAtMs;
+    const deadline=startedAt+remainingMs;
+    if(Number.isSafeInteger(remainingMs)&&remainingMs>elapsedMs&&Number.isSafeInteger(deadline))return deadline;
+  };
+  const ageMs=facts.readAtMs-facts.confirmedObservedAtMs;
+  const confirmedDeadlineMs=Number.isSafeInteger(ageMs)&&ageMs>=0&&ageMs<=WATCH_GAP_MS-elapsedMs
+    ?deadlineOnSender(facts.confirmedDeadlineMs):undefined;
+  const interruptedDeadlineMs=deadlineOnSender(facts.interruptedDeadlineMs);
   if(confirmedDeadlineMs!==undefined||interruptedDeadlineMs!==undefined)return {confirmedDeadlineMs,interruptedDeadlineMs};
 }
 const watchWaitDeliveryState=(turnStatus:string,inputState:string)=>

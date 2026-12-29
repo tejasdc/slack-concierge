@@ -317,7 +317,8 @@ try {
   const {getSessionById}=await import('../src/state');
   const {requestApiHandler}=await import('../src/routed-request-api');
   const mac=new SessionOwner({available:()=>true,wake:()=>{},stop:async()=>false,steer:()=>false},scratch);
-  const macPeers=new SessionPeers({self:'mac',clients:new Map(),owner:mac,now:()=>clock,onError:error=>errors.push(error),isOwnerAlive:()=>true});
+  let macClockOffset=0;
+  const macPeers=new SessionPeers({self:'mac',clients:new Map(),owner:mac,now:()=>clock+macClockOffset,onError:error=>errors.push(error),isOwnerAlive:()=>true});
   const macCommunication=new SessionCommunicationCoordinator({owner:mac,peers:macPeers,now:()=>clock,onError:error=>errors.push(error),isOwnerAlive:()=>true});
   mac.communication=macCommunication;
   for(const instance of [macPeers,macCommunication]){(instance as any).stopped=false;instance.wake=()=>{};}
@@ -440,6 +441,44 @@ try {
     }
     await server.idle();
     assert.equal(quietInputs(parent).length,0,'the exact inherited child accounts for the passive wait');
+
+    // Let the real recipient compute the facts on its own clock. Advancing the sender
+    // after that read simulates time spent in transport without sleeping the fixture.
+    const watchTiming=db.query("SELECT last_observed_ms,deadline_ms FROM watches WHERE watch_id='peer-original'")
+      .get() as {last_observed_ms:number;deadline_ms:number};
+    const clockBoundary=async(offset:number,age:number,remaining:number,elapsed:number,interrupted=false)=>{
+      const startAt=clock;
+      macClockOffset=offset;
+      db.query("UPDATE watches SET last_observed_ms=?,deadline_ms=?,renew_ms=?,gaps_json=? WHERE watch_id='peer-original'")
+        .run(startAt+offset-age,startAt+offset+remaining,interrupted?HOUR:null,interrupted?'[{}]':'[]');
+      afterRead=()=>{clock=startAt+elapsed;};
+      try{
+        const proof=await peers.prepareWatchWait(row(parent))!();
+        return proof(clock);
+      }finally{
+        afterRead=undefined;
+        clock=startAt;
+        macClockOffset=0;
+        db.query("UPDATE watches SET last_observed_ms=?,deadline_ms=?,renew_ms=NULL,gaps_json='[]' WHERE watch_id='peer-original'")
+          .run(watchTiming.last_observed_ms,watchTiming.deadline_ms);
+      }
+    };
+    for(const offset of [100,-100,MINUTE,-MINUTE]){
+      for(const interrupted of [false,true]){
+        const fresh=await clockBoundary(offset,100,150,100,interrupted);
+        assert.equal(interrupted?fresh?.interruptedDeadlineMs:fresh?.confirmedDeadlineMs,clock+150,
+          'a current lease is expressed on the sender clock');
+        assert.equal(await clockBoundary(offset,100,50,100,interrupted),undefined,'a lease expired during the read cannot qualify');
+        assert.equal(await clockBoundary(offset,100,100,100,interrupted),undefined,'a lease expiring at the decision cannot qualify');
+      }
+      assert.equal((await clockBoundary(offset,WATCH_GAP_MS-100,1000,100))?.confirmedDeadlineMs,clock+1000,
+        'age at the freshness boundary qualifies');
+      assert.equal(await clockBoundary(offset,WATCH_GAP_MS-50,1000,100),undefined,'elapsed time can push coverage past the gap');
+    }
+    assert.equal(await clockBoundary(100,-1,1000,100),undefined,'future observations on the recipient clock do not qualify');
+    assert.equal(await clockBoundary(100,0,1000,-1),undefined,'negative elapsed time cannot qualify');
+    assert.equal(await clockBoundary(100,0,HOUR,WATCH_GAP_MS+1,true),undefined,'an interrupted wait still requires a fresh read');
+    console.log('peer watch clock offsets, transport delay, and lease boundaries passed');
     mode='old';
     await inspect();
     assert.equal(quietInputs(parent).length,1,'an older peer still gets ordinary reconciliation');

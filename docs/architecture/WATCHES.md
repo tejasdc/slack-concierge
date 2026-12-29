@@ -220,7 +220,10 @@ The authenticated exact peer request status can include watch evidence for an op
 with a named progress reply. The recipient checks the reply's author against the exact
 accepted handoffs, then checks the watch series under the current recipient. The recipient
 can confirm an acknowledged delivery while it is handling or queuing its own watch events. The response
-carries only observation timing and the relevant deadlines. Confirmation and an interrupted
+carries only observation timing and the relevant deadlines. The sender measures age and
+lease lifetime on the recipient's clock, then deducts its full elapsed time since starting
+the read. Different clock settings cannot give an observation or lease extra time.
+Confirmation and an interrupted
 renewal can coexist. The parent stays quiet on confirmed coverage and gets one private
 recovery wake per hold episode when renewal continues across a gap. A gap without renewal
 leaves the ordinary reminders in effect. See [session ownership](SESSION-OWNER.md#requests-and-returns)
