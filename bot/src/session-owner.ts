@@ -100,7 +100,7 @@ import {SIGNIN_WORKER,retryMacLockBlockedClaudeRenewal,signInRenewalOf,signInWor
 import {kickSignInHold} from './signin-hold';
 import {signInHoldView} from './signin-hold-view';
 import {markRepairNoticesDelivered,pendingRepairNotices,repairNoticeText,REPAIR_AGENT_PROVIDER,REPAIR_AGENT_TITLE} from './repair-notices';
-import {standingAgent,standingAgentForCwd,standingJudgmentRole,STANDING_JUDGMENT_MODEL_REASON,standingAgentForSession,standingAgentSession,assertStandingAgentPlacement,bindStandingAgentSession,unboundJournalKeeperSession,unboundRepairAgentSession,canOwnStandingWork,STANDING_WORK_REFUSAL,type StandingAgentRole} from './standing-agents';
+import {standingAgent,standingAgentForCwd,standingJudgmentRole,STANDING_JUDGMENT_MODEL_REASON,standingAgentForSession,standingAgentSession,standingAgentLookup,assertStandingAgentPlacement,bindStandingAgentSession,unboundJournalKeeperSession,unboundRepairAgentSession,canOwnStandingWork,STANDING_WORK_REFUSAL,type StandingAgentRole} from './standing-agents';
 import {currentInboxHolder,holdsInbox,INBOX_PIN_REFUSAL} from './inbox-session-pin';
 import {resolveRunnerProjectLocation} from './runner-project-location';
 import {standingAgentView} from './standing-agent-view';
@@ -5840,6 +5840,10 @@ ${input.text}`;
       else if(request.method==='GET'&&parts[0]==='saved-work'&&parts.length===1) result=this.savedWorkList(url.searchParams.get('cursor'));
       else if(request.method==='GET'&&parts[0]==='presentation'&&parts[1]==='agents'&&parts.length===2)
         result=await this.standingAgents();
+      else if(request.method==='GET'&&parts[0]==='standing-agents'&&parts.length===2){
+        result=standingAgentLookup(this.defaultCwd,parts[1]!);
+        if(!result)throw new SessionOwnerError(`Standing role ${parts[1]} is unknown.`,404,'STANDING_ROLE_UNKNOWN');
+      }
       else if(request.method==='GET'&&parts[0]==='saved-work'&&parts[1]==='settings'&&parts.length===2) result={settings:savedWorkSettings()};
       else if(request.method==='GET'&&parts[0]==='usage'&&parts[1]==='breakdown'&&parts.length===2){
         const period=url.searchParams.get('period')??'today';
