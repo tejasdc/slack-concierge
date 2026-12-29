@@ -3,6 +3,7 @@ import {mkdtemp,rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {runFixtureChild} from './fixture-child';
+import {randomUUID} from 'node:crypto';
 
 const authorization='peer-answer-guarantee-2026-11-15';
 async function checkPeerReplyTransfer(PeerClient:typeof import('../src/session-peers').PeerClient){
@@ -48,6 +49,7 @@ async function child(){
   import(process.env.PEER_GUARANTEE_FIXTURE_PEER_MODULE??'../src/session-peers')]);
  const {SessionPeers,PeerClient}=peerImplementation as typeof import('../src/session-peers');
  await checkPeerReplyTransfer(PeerClient);
+ await checkPeerHandoffProposal();
  const source=createNativeSession('codex',{title:'Peer guarantee fixture source'});
  const target=createNativeSession('codex',{title:'Peer guarantee fixture target'});
  const sourceInput=retainSessionInput({sessionId:source.id,scope:'fixture',actionId:'peer-guarantee-source',kind:'input',origin:'human',payload:{text:'fixture'}}).input;
@@ -347,7 +349,7 @@ async function child(){
     'the same legacy final is accepted after a fresh exact upgraded ready status');
   await peers.stop();
   assert.equal(cancelPosts,1,'the exact explicit cancellation is also sent through the normal peer revoke path');
-  console.log(JSON.stringify({fixture:'peer-answer-guarantee',offlineDeliveryReconcilesQuietly:true,sustainedPeerRefusalAnnounced:true,
+  console.log(JSON.stringify({fixture:'peer-answer-guarantee',peerHandoffRequesterPlace:true,offlineDeliveryReconcilesQuietly:true,sustainedPeerRefusalAnnounced:true,
    progressingRetainedRepliesOutliveStatusDeadline:true,malformedStatusPreservedProof:true,nestedExecutionAndReplyValidation:true,
    emptyProgressRejectedBeforeWrite:true,malformedInputErrorRejectedBeforeWrite:true,
    replyDispositionContextValidated:true,validFinalWorkDispositionAccepted:true,
@@ -455,6 +457,203 @@ async function child(){
    globalThis.fetch=originalFetch;
    await instance.stop();
   }
+ }
+}
+async function checkPeerHandoffProposal(){
+ const [{db,getSessionById},{createNativeSession,retainSessionInput,enqueueSessionInput,nativeRunId,updateSessionMetadata},
+  {SessionOwner,sessionAddress},{SessionPeers,PeerClient},{SessionCommunicationCoordinator}]=await Promise.all([
+  import('../src/state'),import('../src/session-inputs'),import('../src/session-owner'),
+  import('../src/session-peers'),import('../src/session-communication')]);
+ const previousMachine=process.env.CONCIERGE_PEER_NAME;
+ process.env.CONCIERGE_PEER_NAME='mac'; // The Mac has no Lab key. Use neither a real Lab nor a provider.
+ const owner=()=>new SessionOwner({wake(){},steer(){return false;},available(){return true;}} as any,process.cwd());
+ const origin=owner(),receiver=owner();
+ const address='127.0.0.1';
+ let dropProposalResponse=false;
+ let beforeOpenProof:(()=>void)|undefined;
+ const post=(path:string,body:unknown,authenticated=false)=>new Request(`http://fixture${path}`,{method:'POST',
+  headers:{'content-type':'application/json',...(authenticated?{'x-concierge-verified-peer':'1'}:{})},body:JSON.stringify(body)});
+ const listener=(owner:InstanceType<typeof SessionOwner>)=>Bun.serve({hostname:address,port:0,async fetch(request){
+  if(request.headers.get('authorization')!=='Bearer disposable-peer-token')return new Response(null,{status:401});
+  const path=new URL(request.url).pathname;
+  const response=(await owner.handle(post(path,await request.json(),true)))!;
+  if(owner===origin&&path==='/sessions/v1/peers/handoff-proposals/state'){
+   beforeOpenProof?.();
+   beforeOpenProof=undefined;
+  }
+  if(dropProposalResponse&&owner===receiver&&path==='/sessions/v1/peers/handoff-proposals'&&response.ok){
+   dropProposalResponse=false;
+   await response.body?.cancel();
+   return new Response(null,{status:503});
+  }
+  return response;
+ }});
+ const originHttp=listener(origin),receiverHttp=listener(receiver);
+ const configure=(host:string,remote:string,port:number,owner:InstanceType<typeof SessionOwner>)=>{
+  const peers=new SessionPeers({self:host,clients:new Map([[remote,new PeerClient(remote,`http://${address}:${port}`,'disposable-peer-token')]]),
+   owner,onError:error=>{throw error;},isOwnerAlive:()=>true});
+  const fixture=peers as any;
+  fixture.stopped=false;
+  fixture.wake=()=>{};
+  const communication=new SessionCommunicationCoordinator({owner,peers,onError:error=>{throw error;},isOwnerAlive:()=>true});
+  (communication as any).stopped=false;
+  communication.wake=()=>{};
+  owner.communication=communication;
+  return communication;
+ };
+ const sourceOwner=configure('cloud','mac',receiverHttp.port,origin);
+ const targetOwner=configure('mac','cloud',originHttp.port,receiver);
+ const session=()=>createNativeSession('codex',{title:'Disposable peer handoff'});
+ const originalRequester=session(),requester=session(),helper=session(),originalTarget=session();
+ const live=(sessionId:number,id:string=randomUUID(),requestId?:string)=>{
+  const input=enqueueSessionInput(retainSessionInput({id,sessionId,scope:'peer-proposal-fixture',actionId:id,kind:'input',origin:'agent',
+   payload:{text:'Disposable peer handoff fixture.'},requestId}).input.id);
+  db.query("UPDATE turns SET status='running',provider_admission_intended_at=CURRENT_TIMESTAMP WHERE id=?").run(input.turn_id);
+  return {input_id:input.id,run_id:nativeRunId(input.turn_id!),turn:input.turn_id!};
+ };
+ const first=live(originalRequester.id),current=live(requester.id),unrelated=live(helper.id);
+ const transfer=(from:number,to:number)=>db.query(`INSERT INTO session_handoffs(id,predecessor_session_id,successor_session_id,state,
+  action_id,caller_session_id,reason,requesting_input_id,requesting_run_id,inventory_json,inventory_digest)
+  VALUES(?,?,?,'accepted','fixture',?,'Retained transfer',?,'fixture','{}','fixture')`).run(randomUUID(),from,to,from,randomUUID());
+ transfer(originalRequester.id,requester.id);
+ const retainRequest=(target:ReturnType<typeof session>,queued=false)=>{
+  const requestId=randomUUID(),input=retainSessionInput({id:`request:${requestId}`,sessionId:target.id,
+   scope:'peer-proposal-fixture',actionId:requestId,kind:'input',origin:'agent',payload:{text:'Disposable peer work.'},requestId}).input;
+  const turn=enqueueSessionInput(input.id).turn_id!;
+  if(!queued)db.query("UPDATE turns SET status='done',provider_input_acknowledged_at=CURRENT_TIMESTAMP WHERE id=?").run(turn);
+  db.query(`INSERT INTO session_peer_requests(request_id,peer,source_session_id,source_turn_id,source_input_id,action_id,payload_json,payload_hash,
+   remote_session_id,remote_address,remote_operation_id,status,due_at_ms,created_at_ms)
+   VALUES(?,'mac',?,?,?,?,'{"requestedEffect":"work"}','fixture',?,?,?,'recorded',?,?)`)
+   .run(requestId,originalRequester.id,first.turn,first.input_id,requestId,`concierge:${target.id}`,sessionAddress(target),input.id,Date.now()+60_000,Date.now());
+  retainSessionInput({sessionId:originalRequester.id,scope:'peer-handoff-origin-fixture',actionId:requestId,kind:'request',origin:'agent',
+   sourceInputId:first.input_id,sourceRunId:first.run_id,payload:{text:'Exact disposable peer work request.'},requestId});
+  db.query(`INSERT INTO session_peer_deliveries(request_id,peer,origin_session_id,origin_input_id,origin_run_id,target_session_id,target_input_id,
+   requested_effect,origin_provenance_json,created_at_ms) VALUES(?,'cloud',?,?,?,?,?,'work','{}',?)`)
+   .run(requestId,`concierge:${originalRequester.id}`,first.input_id,first.run_id,target.id,input.id,Date.now());
+  return requestId;
+ };
+ const briefFor=(id:string)=>db.query("SELECT turn_id,session_id FROM session_inputs WHERE id=?").get(`handoff:${id}`) as {turn_id:number;session_id:number};
+ const startBrief=(id:string)=>{
+  const brief=briefFor(id);
+  db.query("UPDATE turns SET status='running',provider_admission_intended_at=CURRENT_TIMESTAMP WHERE id=?").run(brief.turn_id);
+  return {input_id:`handoff:${id}`,run_id:nativeRunId(brief.turn_id)};
+ };
+ try {
+  const requestId=retainRequest(originalTarget);
+  const localSource=live(originalTarget.id);
+  const local=await targetOwner.handoff({verb:'propose',address:sessionAddress(originalTarget),source:localSource,
+   provider:'cx-luna',reason:'Disposable earlier local handoff',action_id:'first-local-proposal'}) as {handoffId:string;digest:string};
+  const continuation=startBrief(local.handoffId);
+  const acceptedLocal=await targetOwner.handoff({verb:'accept',source:continuation,handoff_id:local.handoffId,digest:local.digest,
+   action_id:'first-local-acceptance'}) as {accepted:boolean};
+  assert.equal(acceptedLocal.accepted,true);
+  const target=getSessionById(briefFor(local.handoffId).session_id)!;
+  db.query("UPDATE turns SET status='done',provider_input_acknowledged_at=CURRENT_TIMESTAMP WHERE id=?").run(briefFor(local.handoffId).turn_id);
+  const proposal={verb:'propose' as const,source:current,address:`mac/${sessionAddress(target)}`,
+   request_id:requestId,provider:'cx-luna',reason:'Disposable requester place check',action_id:'peer-handoff'};
+  const delivery=()=>db.query('SELECT target_session_id,target_input_id,closed_at_ms FROM session_peer_deliveries WHERE request_id=?').get(requestId);
+  const before=delivery();
+  const unverified=await receiver.handle(post('/sessions/v1/peers/handoff-proposals',{}));
+  assert.equal(unverified?.status,403,'only the verified peer entrance can send a proposal');
+  const peerAsCaller=await origin.handle(post('/sessions/v1/handoffs',{peerRequestId:requestId},true));
+  assert.equal(peerAsCaller?.status,403,'a peer connection cannot originate a proposal as a local run');
+  await assert.rejects(targetOwner.handoff({...proposal,address:sessionAddress(target),request_id:undefined,source:unrelated}),/holder of an open requester/);
+  await assert.rejects(sourceOwner.handoff({...proposal,source:unrelated}),/holder of this peer request/);
+  await assert.rejects(sourceOwner.handoff({...proposal,source:first}),/work was handed off/);
+  await assert.rejects(sourceOwner.handoff({...proposal,address:`mac/${sessionAddress(originalTarget)}`,action_id:'former-target'}),/unavailable or already superseded/);
+  db.query("UPDATE session_peer_requests SET status='queued_offline' WHERE request_id=?").run(requestId);
+  await assert.rejects(sourceOwner.handoff({...proposal,action_id:'unconfirmed-admission'}),/exact acceptance receipt/);
+  db.query("UPDATE session_peer_requests SET status='recorded' WHERE request_id=?").run(requestId);
+  db.query("DELETE FROM session_handoff_items WHERE handoff_id=? AND kind='owed' AND ref=?").run(local.handoffId,requestId);
+  await assert.rejects(sourceOwner.handoff({...proposal,action_id:'missing-transfer'}),/original peer admission does not match/);
+  db.query("INSERT INTO session_handoff_items(handoff_id,kind,ref,from_session_id,to_session_id) VALUES(?,'owed',?,?,?)")
+   .run(local.handoffId,requestId,originalTarget.id,target.id);
+  db.query('UPDATE session_peer_deliveries SET closed_at_ms=? WHERE request_id=?').run(Date.now(),requestId);
+  await assert.rejects(sourceOwner.handoff({...proposal,action_id:'closed-delivery'}),/not open work held/);
+  db.query('UPDATE session_peer_deliveries SET closed_at_ms=NULL WHERE request_id=?').run(requestId);
+  updateSessionMetadata(target.id,{suspended:true});
+  await assert.rejects(sourceOwner.handoff({...proposal,action_id:'paused'}),/predecessor is paused/);
+  updateSessionMetadata(target.id,{suspended:false});
+  updateSessionMetadata(target.id,{providerChosenBy:'tejas'});
+  await assert.rejects(sourceOwner.handoff({...proposal,action_id:'pinned'}),/Tejas chose/);
+  updateSessionMetadata(target.id,{providerChosenBy:undefined});
+  const pinnedDuty=retainRequest(target);
+  db.query('UPDATE session_peer_deliveries SET origin_provenance_json=? WHERE request_id=?').run(JSON.stringify({
+   originatingHuman:{inputId:'fixture-human-choice',sessionId:'cloud:1'},humanProviderChoices:['codex'],
+  }),pinnedDuty);
+  await assert.rejects(sourceOwner.handoff({...proposal,action_id:'sibling-provider-pin'}),/Tejas chose/);
+  db.query('UPDATE session_peer_deliveries SET closed_at_ms=? WHERE request_id=?').run(Date.now(),pinnedDuty);
+  assert.deepEqual(delivery(),before);
+  dropProposalResponse=true;
+  await assert.rejects(sourceOwner.handoff(proposal),/proposal is unconfirmed/);
+  assert.deepEqual(delivery(),before,'a lost proposal receipt cannot move the request');
+  const result=await sourceOwner.handoff(proposal) as {handoffId:string;address:string;state:string;duplicate:boolean;inventory?:unknown};
+  assert.equal(result.state,'proposed');
+  assert.equal(result.duplicate,true,'the exact retry reads the proposal already committed on the peer');
+  assert.equal(result.inventory,undefined,'the requester receives only the proposal receipt');
+  assert.match(result.address,/^mac\/session:/);
+  assert.deepEqual(delivery(),before,'the proposal cannot move the request');
+  assert.equal((await sourceOwner.handoff(proposal) as {handoffId:string;duplicate:boolean}).handoffId,result.handoffId);
+  await assert.rejects(sourceOwner.handoff({...proposal,reason:'Changed retry payload'}),/Idempotency conflict/);
+  const brief=briefFor(result.handoffId);
+  const acceptance={verb:'accept' as const,handoff_id:result.handoffId,digest:'stale',action_id:'accept'};
+  await assert.rejects(targetOwner.handoff({...acceptance,source:unrelated}),/Only the successor/);
+  const successorSource=startBrief(result.handoffId);
+  const ambiguous=enqueueSessionInput(retainSessionInput({sessionId:target.id,scope:'peer-proposal-fixture',actionId:'ambiguous',
+   kind:'input',origin:'agent',payload:{text:'An earlier message may have reached its provider.'}}).input.id);
+  db.query("UPDATE turns SET provider_admission_intended_at=CURRENT_TIMESTAMP,provider_turn_id='possible-submission' WHERE id=?").run(ambiguous.turn_id);
+  const changed=await targetOwner.handoff({...acceptance,source:successorSource}) as {accepted:boolean;digest:string};
+  assert.equal(changed.accepted,false,'the local successor still needs an exact digest');
+  const unsafe=await targetOwner.handoff({...acceptance,source:successorSource,digest:changed.digest}) as {accepted:boolean;reason:string};
+  assert.equal(unsafe.accepted,false,'even the current digest cannot move a possibly submitted input');
+  assert.match(unsafe.reason,/queued input may have reached/);
+  assert.deepEqual(delivery(),before);
+  db.query("UPDATE turns SET status='done',provider_input_acknowledged_at=CURRENT_TIMESTAMP WHERE id=?").run(ambiguous.turn_id);
+  const settled=await targetOwner.handoff({...acceptance,source:successorSource,digest:changed.digest}) as {accepted:boolean;digest:string};
+  assert.equal(settled.accepted,false,'settling the input still requires a new digest');
+  const accepted=await targetOwner.handoff({...acceptance,source:successorSource,digest:settled.digest}) as {accepted:boolean};
+  assert.equal(accepted.accepted,true);
+  assert.equal(delivery()?.target_session_id,brief.session_id);
+  assert.equal(delivery()?.closed_at_ms,null);
+  assert.equal(db.query('SELECT COUNT(*) AS n FROM session_inputs WHERE id=?').get(`request:${requestId}`)?.n,1);
+  const status=targetOwner.peersOrNull()!.status(requestId);
+  assert.equal(status.custodyPlacement?.transfers.length,2,'the actual recipient status reports both ordinary transfers');
+  db.query('UPDATE session_peer_requests SET remote_status_json=? WHERE request_id=?').run(JSON.stringify(status),requestId);
+  assert.equal(sourceOwner.peersOrNull()!.inspect(requestId).target_session_id,`mac:${brief.session_id}`,'the requester recognizes the full chain');
+  db.query('UPDATE sessions SET binding_generation=binding_generation+1 WHERE id=?').run(target.id);
+  assert.equal((await sourceOwner.handoff(proposal) as {state:string}).state,'accepted','a retry finds the proposal after custody moves');
+  await assert.rejects(sourceOwner.handoff({...proposal,action_id:'stale-binding'}),/exact session binding changed/);
+  db.query("UPDATE session_peer_requests SET outcome='answered',status='settled' WHERE request_id=?").run(requestId);
+  await assert.rejects(sourceOwner.handoff(proposal),/must still be open work/);
+  const cancelTarget=session(),cancelRequest=retainRequest(cancelTarget,true);
+  const pending=await sourceOwner.handoff({...proposal,request_id:cancelRequest,address:`mac/${sessionAddress(cancelTarget)}`,
+   action_id:'cancel-after-proposal'}) as {handoffId:string};
+  const cancelAsLocal=await receiver.handle(post(`/sessions/v1/peers/requests/${cancelRequest}/cancel`,{}));
+  assert.equal(cancelAsLocal?.status,403);
+  const canceled=await receiver.handle(post(`/sessions/v1/peers/requests/${cancelRequest}/cancel`,{},true));
+  assert.equal(canceled?.ok,true);
+  assert.equal(db.query("SELECT state FROM session_handoffs WHERE id=?").get(pending.handoffId)?.state,'withdrawn');
+  assert.equal(db.query("SELECT status FROM turns WHERE id=?").get(briefFor(pending.handoffId).turn_id)?.status,'cancelled');
+  assert.equal(db.query('SELECT target_session_id FROM session_peer_deliveries WHERE request_id=?').get(cancelRequest)?.target_session_id,cancelTarget.id);
+  const racedTarget=session(),racedRequest=retainRequest(racedTarget);
+  const raced=await sourceOwner.handoff({...proposal,request_id:racedRequest,address:`mac/${sessionAddress(racedTarget)}`,
+   action_id:'stop-during-acceptance'}) as {handoffId:string};
+  const racedSource=startBrief(raced.handoffId);
+  const racedAcceptance={...acceptance,handoff_id:raced.handoffId,source:racedSource};
+  const fresh=await targetOwner.handoff(racedAcceptance) as {digest:string};
+  beforeOpenProof=()=>db.query('UPDATE turns SET stop_requested_at=CURRENT_TIMESTAMP WHERE id=?').run(briefFor(raced.handoffId).turn_id);
+  await assert.rejects(targetOwner.handoff({...racedAcceptance,digest:fresh.digest}),/exact live run/);
+  assert.equal(db.query('SELECT target_session_id FROM session_peer_deliveries WHERE request_id=?').get(racedRequest)?.target_session_id,racedTarget.id);
+  // The next admitted successor turn sees a terminal origin before delivery notification arrives.
+  const next=live(briefFor(raced.handoffId).session_id);
+  db.query("UPDATE session_peer_requests SET outcome='answered',status='settled' WHERE request_id=?").run(racedRequest);
+  await assert.rejects(targetOwner.handoff({...racedAcceptance,source:next,digest:fresh.digest}),/original work is already closed/);
+  assert.equal(db.query("SELECT state FROM session_handoffs WHERE id=?").get(raced.handoffId)?.state,'withdrawn');
+  assert.equal(db.query('SELECT target_session_id FROM session_peer_deliveries WHERE request_id=?').get(racedRequest)?.target_session_id,racedTarget.id);
+ }finally{
+  await Promise.all([originHttp.stop(true),receiverHttp.stop(true)]);
+  if(previousMachine===undefined)delete process.env.CONCIERGE_PEER_NAME;
+  else process.env.CONCIERGE_PEER_NAME=previousMachine;
  }
 }
 if(import.meta.main){if(process.argv[2]==='--child')child().then(()=>process.exit(0),error=>{console.error(error);process.exit(1);});else console.log(JSON.stringify(await checkPeerAnswerGuarantee()));}

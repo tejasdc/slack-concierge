@@ -370,6 +370,28 @@ request from a retired router could not be withdrawn by anyone
 ([decision: agents-are-never-handcuffed]; `bot/src/requester-place.ts`). The request keeps
 its original requester; the cancellation notice names the session that withdrew it.
 
+For an addressed peer proposal, the requesting owner checks the live source,
+requester place, open work request and admitted peer receipt. The recipient checks
+the exact predecessor binding and the matching open peer delivery, including the
+original dispatch input and run. The authenticated peer calls the requesting
+owner back after inventory discovery to confirm the exact in-flight proposal
+and current authority. That last confirmation is the requester's authorization
+point for the immutable proposal, just as a local proposal checks its live
+source before reading inventory. It transfers no custody. The recipient checks
+that its delivery input and predecessor binding are still the same inside the
+proposal transaction. The recipient uses the same accepted delivery chain it reports
+back to the requester. The proposal's
+retained audit identifies the remote requester and action independently of any
+local session ID. A delegated helper cannot exercise someone else's requester place.
+Final or closed deliveries and explicit provider/model pins refuse the peer
+proposal. When the delivery definitively closes, the recipient withdraws a pending
+proposal that depended on it through ordinary local withdrawal. The successor
+gets the ordinary local inventory and acceptance fences. Before transferring
+custody, the recipient confirms the original request is still open on its
+requesting owner and rechecks the successor's exact live run in the transfer
+transaction. The confirmation does not require the proposing run to stay open.
+The peer requester gets a proposal receipt without inventory or acceptance authority.
+
 A queued input is safe to move when its accepted identity and provider receipt are valid, it has
 no unresolved dependency, steering, artifact, peer-delivery or continuation veto, and either no
 provider admission evidence or an owner-recorded replay-safe usage hold for that exact turn. The

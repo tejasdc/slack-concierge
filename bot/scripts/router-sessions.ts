@@ -96,14 +96,14 @@ router-actions.sh sessions reply <request-id> --reconcile-notification <accepted
 This repairs only the requested notification of an already accepted, posted, checked completion. It changes no answer, disposition or requirement judgement; inspect actual delivery before closing a notification requirement.
 router-actions.sh sessions get <request-id> <source-flags>
 router-actions.sh sessions cancel <request-id> <source-flags> --action-id A [--reason <reason>]
-router-actions.sh sessions handoff <predecessor-address> --provider <alias> [--model <model>] [--effort <level>] [--session-name <title>] --reason "<why>" <source-flags> --action-id A
+router-actions.sh sessions handoff <predecessor-address> [--request <open peer request ID>] --provider <alias> [--model <model>] [--effort <level>] [--session-name <title>] --reason "<why>" <source-flags> --action-id A
 router-actions.sh sessions handoff accept <handoff-id> --digest <sha256> <source-flags> --action-id A
 router-actions.sh sessions handoff withdraw <handoff-id> <source-flags> --action-id A
 router-actions.sh sessions obligations [<address>] <source-flags>
 router-actions.sh sessions mutation-admission --source-input <input-id> --source-run <run-id>
 router-actions.sh sessions agent-test-scope concierge:<id> --create-input request:<uuid> --source-input <input-id> --source-run <run-id>
 Returns the current actor plus handoff-fence decision and attributed identity only. Check immediately before a mutation; this is not a reusable grant. Ordinary obligations reads remain unchanged.
-Provider changes use handoff between sessions on the same machine. Choose a coding provider alias: ChatGPT cannot acknowledge a handoff. The successor reads the predecessor's context and acknowledges the exact inventory digest before the owner moves obligations. A proposed handoff can be withdrawn while the predecessor keeps working. cancel --reason provider-change is refused with the handoff command.
+Provider changes use handoff between sessions on the same machine. The holder of an open peer request can propose with the discovered peer address and --request <exact request ID>. The peer must answer live, and the successor still acknowledges the exact inventory on the predecessor's machine. Choose a coding provider alias: ChatGPT cannot acknowledge a handoff. A proposed handoff can be withdrawn while the predecessor keeps working. cancel --reason provider-change is refused with the handoff command.
 router-actions.sh sessions keep-working on|off [<session-address>] --reason "<what queue and why | why it may now rest>" <source-flags> --action-id A
 router-actions.sh sessions snooze --until <ISO time, at most 6 hours ahead> --reason "<why this can wait>" <source-flags> --action-id A
 router-actions.sh sessions drill claude-signin-outage --minutes <1-30> [--session <session-address> ...] <source-flags> --action-id A  (every Claude account looks signed out to the repair role and the named sessions only; no credential is touched; never the Inbox router)
@@ -250,7 +250,7 @@ export type SessionCommunicationRequest =
   | { operation: "get"; body: { source: Source; request_id: string } }
   | { operation: "request-requirements"; body: { source: Source; action_id: string; request_id: string; requirements: string[]; requirements_why?: string } }
   | { operation: "cancel"; body: { source: Source; action_id: string; request_id: string; reason?: string } }
-  | { operation: "handoff"; body: { source: Source; verb: 'propose'|'accept'|'withdraw'; address?: string; provider?: string; model?: string; effort?: string; reason?: string; session_name?: string; action_id: string; handoff_id?: string; digest?: string } }
+  | { operation: "handoff"; body: { source: Source; verb: 'propose'|'accept'|'withdraw'; address?: string; provider?: string; model?: string; effort?: string; reason?: string; session_name?: string; action_id: string; handoff_id?: string; digest?: string; request_id?: string } }
   | { operation: "obligations"; body: { source: Source; address?: string } }
   | { operation: "mutation-admission"; body: { source: Source } }
   | { operation: "agent-test-scope"; body: { source: Source; address: string; create_input_id: string } }
@@ -720,7 +720,7 @@ export function parseRouterSessionsArgs(argv: string[], environment: NodeJS.Proc
     if (first === 'handoff' && !identity) invalid(`handoff ${verb} requires ${verb === 'propose' ? 'the predecessor address' : 'the handoff ID'}.`);
     const flags = new Map<string, string>();
     const allowed = first === 'obligations' ? [] : verb === 'propose'
-      ? ['--action-id','--provider','--model','--effort','--reason','--session-name']
+      ? ['--action-id','--provider','--model','--effort','--reason','--session-name','--request']
       : verb === 'accept' ? ['--action-id','--digest'] : ['--action-id'];
     while (args.length) {
       const flag = args.shift()!;
@@ -744,6 +744,7 @@ export function parseRouterSessionsArgs(argv: string[], environment: NodeJS.Proc
       const sessionName = flags.get('--session-name');
       if (sessionName && sessionName.length > 120) invalid('--session-name must contain 1–120 characters.');
       return {operation:'handoff',body:{source,verb,address:identity!,provider,reason,action_id:actionId,
+        ...(flags.has('--request')?{request_id:flags.get('--request')}:{}),
         ...(flags.has('--model')?{model:flags.get('--model')}:{}),...(effort?{effort}:{}),
         ...(sessionName?{session_name:sessionName}:{})}};
     }
