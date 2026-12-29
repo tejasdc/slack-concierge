@@ -2393,7 +2393,16 @@ export class SessionCommunicationCoordinator {
         if(input.verb==='accept'){
             if(!input.digest)throw new Error('Acknowledge the exact inventory digest.');
             const accepted=await acceptHandoff({actorSession:actor.session,inputId:actor.inputId,runId:nativeRunId(actor.turn),
-                handoffId:input.handoff_id,digest:input.digest});
+                handoffId:input.handoff_id,digest:input.digest},{
+                validateLocal:()=>{
+                    if(this.stopped)throw new Error('Session communication stopped accepting handoffs.');
+                    this.fenced(this.actor(input.source));
+                    const successor=getSessionById(actor.session)!;
+                    if(successor.status==='archived'||sessionMetadata(successor).suspended)
+                        throw new Error('The handoff successor is paused or archived.');
+                },
+                verifyOpen:proposal=>this.peers().requireOpenHandoffRequest(proposal),
+            });
             if(accepted.accepted&&!('duplicate' in accepted)){this.dependencies.owner.notifySupersededSession(accepted.predecessor,accepted.successor,input.handoff_id);this.wake();}
             return accepted;
         }

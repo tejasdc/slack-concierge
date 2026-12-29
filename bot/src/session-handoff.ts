@@ -359,6 +359,7 @@ type ProposalAuthority=LocalProposal|{peer:PeerHandoffProposal;verifyRequester:(
 
 function assertPeerHandoffDelivery(source:SessionRow,proposal:PeerHandoffProposal):string {
   if(source.status==='archived')throw new Error('The peer handoff predecessor is archived.');
+  if(sessionMetadata(source).suspended)throw new Error('The peer handoff predecessor is paused.');
   const delivery=db.query(`SELECT target_input_id FROM session_peer_deliveries
     WHERE request_id=? AND peer=? AND target_session_id=? AND requested_effect='work' AND closed_at_ms IS NULL
       AND origin_input_id=? AND origin_run_id=?
@@ -368,7 +369,11 @@ function assertPeerHandoffDelivery(source:SessionRow,proposal:PeerHandoffProposa
   if(!delivery||getAcceptedSessionInput(delivery.target_input_id)?.session_id!==source.id)
     throw new Error('The peer request is not open work held by this exact predecessor.');
   const original=getAcceptedSessionInput(`request:${proposal.requestId}`);
-  if(!original||original.request_id!==proposal.requestId||canonical(original.session_id)!==proposal.requestSource.recipientSessionId)
+  const transfers=peerDeliveryTransfers(proposal.requestId,source.id,delivery.target_input_id);
+  const first=transfers?.[0];
+  if(!original||original.request_id!==proposal.requestId||!transfers
+    ||(first?.fromSessionId??canonical(source.id))!==proposal.requestSource.recipientSessionId
+    ||(first?.fromInputId??delivery.target_input_id)!==original.id)
     throw new Error('The original peer admission does not match the retained request input.');
   if(sessionAddress(source)!==proposal.address)throw new Error('The exact predecessor binding changed.');
   const meta=sessionMetadata(source);
@@ -387,13 +392,44 @@ function assertPeerHandoffDelivery(source:SessionRow,proposal:PeerHandoffProposa
   return delivery.target_input_id;
 }
 
+/** Walk the exact accepted moves of this delivery for both authority and peer status. */
+export function peerDeliveryTransfers(requestId:string,sessionId:number,inputId:string) {
+  const transfers:{requestId:string;handoffId:string;fromSessionId:string;fromInputId:string;toSessionId:string;toInputId:string}[]=[];
+  const seen=new Set<number>();
+  while(!seen.has(sessionId)){
+    seen.add(sessionId);
+    const handoff=db.query(`SELECT handoff.id,handoff.predecessor_session_id,handoff.inventory_json
+      FROM session_handoffs handoff JOIN session_handoff_items item ON item.handoff_id=handoff.id
+      WHERE handoff.successor_session_id=? AND handoff.state='accepted' AND item.kind='owed' AND item.ref=?
+        AND item.from_session_id=handoff.predecessor_session_id AND item.to_session_id=handoff.successor_session_id`)
+      .get(sessionId,requestId) as {id:string;predecessor_session_id:number;inventory_json:string}|null;
+    if(!handoff)return transfers;
+    const item=JSON.parse(handoff.inventory_json).items?.find((item:Item)=>item.kind==='owed'&&item.source==='peer'&&item.ref===requestId);
+    if(typeof item?.targetInputId!=='string')return null;
+    transfers.unshift({requestId,handoffId:handoff.id,fromSessionId:canonical(handoff.predecessor_session_id),
+      fromInputId:item.targetInputId,toSessionId:canonical(sessionId),toInputId:inputId});
+    sessionId=handoff.predecessor_session_id;inputId=item.targetInputId;
+  }
+  return null;
+}
+
 function proposedHandoff(inputId:string,actionId:string):HandoffRow|null {
   return db.query('SELECT * FROM session_handoffs WHERE requesting_input_id=? AND action_id=?').get(inputId,actionId) as HandoffRow|null;
 }
 
+function peerProposalReceipt(saved:HandoffRow,peer:PeerHandoffProposal) {
+  if(saved.handoff_kind!=='ordinary'||getAcceptedSessionInput(saved.requesting_input_id)?.payload_json!==stablePayload(peer))
+    throw new Error('Handoff action identity conflicts with another proposal.');
+  return {handoffId:saved.id,successor:canonical(saved.successor_session_id),state:saved.state,duplicate:true};
+}
+
 /** Transport gets only the proposal receipt. The full inventory stays on the owning machine. */
-export async function proposePeerHandoff(predecessorId:number,peer:PeerHandoffProposal,verifyRequester:()=>Promise<void>) {
-  const proposed=await proposeHandoffWithAuthority({...peer,predecessorId},{peer,verifyRequester});
+export async function proposePeerHandoff(peer:PeerHandoffProposal,verifyRequester:()=>Promise<void>,resolvePredecessor:()=>number) {
+  await verifyRequester();
+  const saved=proposedHandoff(peerHandoffSource(peer),peer.actionId);
+  // Receipt recovery is bound to the committed command even after the old address changes.
+  const proposed=saved?peerProposalReceipt(saved,peer):
+    await proposeHandoffWithAuthority({...peer,predecessorId:resolvePredecessor()},{peer,verifyRequester});
   const successor=getSessionById(Number(proposed.successor.slice('concierge:'.length)))!;
   return {handoffId:proposed.handoffId,successor:proposed.successor,address:sessionAddress(successor),
     state:proposed.state,duplicate:proposed.duplicate===true};
@@ -417,11 +453,6 @@ async function proposeHandoffWithAuthority(input:HandoffSelection&{predecessorId
       throw new Error('Handoff action identity conflicts with another proposal.');
     return {handoffId:saved.id,successor:canonical(saved.successor_session_id),inventory:JSON.parse(saved.inventory_json),digest:saved.inventory_digest,state:saved.state,duplicate:true};
   };
-  // An exact retry can read its prior result after acceptance has moved the worker.
-  if('peer' in authority){
-    await authority.verifyRequester();
-    const duplicate=prior();if(duplicate)return duplicate;
-  }
   if(!source||source.status==='archived'||supersededBy(source.id))throw new Error('The predecessor is unavailable or already superseded.');
   const selector=parseProviderSelector(input.provider);
   if(!selector)throw new Error('Choose a supported coding provider alias for a handoff.');
@@ -560,12 +591,15 @@ function inventoryLocalWithExternal(sessionId:number,snapshot:Inventory):Invento
     ...(snapshot.dispositions?.length?{dispositions:snapshot.dispositions}:{})};
 }
 
-export async function acceptHandoff(input:{actorSession:number;inputId:string;runId:string;handoffId:string;digest:string}) {
-  return acceptHandoffInternal(input,null);
+type PeerAcceptance={validateLocal:()=>void;verifyOpen:(proposal:PeerHandoffProposal)=>Promise<void>};
+
+export async function acceptHandoff(input:{actorSession:number;inputId:string;runId:string;handoffId:string;digest:string},authority?:PeerAcceptance) {
+  return acceptHandoffInternal(input,null,authority);
 }
 
 async function acceptHandoffInternal(input:{actorSession:number;inputId:string;runId:string;handoffId:string;digest:string},
-  recovery:{placementInputId:string;placementTurnId:number;authority:symbol;preservedSourcePath:string;validateAuthority:()=>void}|null) {
+  recovery:{placementInputId:string;placementTurnId:number;authority:symbol;preservedSourcePath:string;validateAuthority:()=>void}|null,
+  authority?:PeerAcceptance) {
   const proposed=row(input.handoffId);if(!proposed)throw new Error('Unknown handoff.');
   if(recovery?.authority!==RECOVERY_HANDOFF_AUTHORITY&&proposed.successor_session_id!==input.actorSession)
     throw new Error('Only the successor’s live run may accept this handoff.');
@@ -592,10 +626,17 @@ async function acceptHandoffInternal(input:{actorSession:number;inputId:string;r
     return {accepted:false,handoffId:input.handoffId,inventory:current,digest:currentDigest,reason:'A ChatGPT answer has not reached its asking session yet. Let the exact return receipt settle before handing off its duty.'};
   if(current.items.some(item=>item.kind==='queued'&&!item.movable&&!item.obsolete))
     return {accepted:false,handoffId:input.handoffId,inventory:current,digest:currentDigest,reason:'A queued input may have reached its provider or has dependencies. Let its exact outcome settle before accepting ownership.'};
+  if(peer){
+    if(!authority)throw new Error('Peer handoff acceptance needs the local owner and an open requester receipt.');
+    await authority.verifyOpen(peer);
+  }
   const result=db.transaction(()=>{
     recovery?.validateAuthority();
     const state=row(input.handoffId);if(!state||state.state!=='proposed')throw new Error('This handoff changed while it was being accepted.');
-    if(peer)assertPeerHandoffDelivery(getSessionById(state.predecessor_session_id)!,peer);
+    if(peer){
+      authority!.validateLocal();
+      assertPeerHandoffDelivery(getSessionById(state.predecessor_session_id)!,peer);
+    }
     const verified=inventoryLocalWithExternal(state.predecessor_session_id,current),verifiedDigest=digest(verified);
     if(verifiedDigest!==input.digest)return {accepted:false,handoffId:input.handoffId,inventory:verified,digest:verifiedDigest,reason:'Ledger obligations changed; acknowledge this exact digest.'};
     const from=state.predecessor_session_id,to=state.successor_session_id;
@@ -808,8 +849,26 @@ export function withdrawHandoff(input:{actorSession:number;handoffId:string}) {
     if(current.handoff_kind==='codex-custody-successor'
       &&db.query('SELECT 1 FROM codex_custody_successors WHERE handoff_id=?').get(current.id))
       throw new Error('This canonical recovery owns a retained native cutoff. Pause or Stop its work; ordinary handoff withdrawal cannot release that custody reservation.');
-    db.query("UPDATE session_handoffs SET state='withdrawn',withdrawn_at=CURRENT_TIMESTAMP WHERE id=? AND state='proposed'").run(current.id);
-    settleWithdrawnSuccessor(current);
-    executionChanged();return {withdrawn:true,handoffId:current.id,predecessor:canonical(current.predecessor_session_id)};
+    return withdrawProposal(current);
   }).immediate();
+}
+
+function withdrawProposal(current:HandoffRow) {
+  db.query("UPDATE session_handoffs SET state='withdrawn',withdrawn_at=CURRENT_TIMESTAMP WHERE id=? AND state='proposed'").run(current.id);
+  settleWithdrawnSuccessor(current);
+  executionChanged();
+  return {withdrawn:true,handoffId:current.id,predecessor:canonical(current.predecessor_session_id)};
+}
+
+/** Call inside the recipient's delivery close. This only retires a proposal that used that
+ * exact delivery as its authority, and uses the ordinary evidence-preserving withdrawal. */
+export function withdrawClosedPeerHandoff(requestId:string):void {
+  const proposed=db.query(`SELECT handoff.* FROM session_peer_deliveries delivery
+    JOIN session_handoffs handoff ON handoff.predecessor_session_id=delivery.target_session_id AND handoff.state='proposed'
+    JOIN session_inputs proposal ON proposal.id=handoff.requesting_input_id AND proposal.scope=?
+    WHERE delivery.request_id=? AND delivery.closed_at_ms IS NOT NULL
+      AND json_extract(proposal.payload_json,'$.requestId')=delivery.request_id
+      AND json_extract(proposal.payload_json,'$.origin.peer')=delivery.peer`)
+    .get(PEER_HANDOFF_SCOPE,requestId) as HandoffRow|null;
+  if(proposed)withdrawProposal(proposed);
 }

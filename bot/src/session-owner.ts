@@ -6182,10 +6182,11 @@ ${input.text}`;
           catch(error){throw new SessionOwnerError(error instanceof Error?error.message:String(error));}
         }
         else if(request.method==='POST'&&parts[1]==='project-notices'&&parts.length===2&&this.projectSetup)result=this.projectSetup.acceptNotice(body);
-        else if(request.method==='POST'&&parts[1]==='handoff-proposals'&&(parts.length===2||parts.length===3&&parts[2]==='confirm')){
+        else if(request.method==='POST'&&parts[1]==='handoff-proposals'&&(parts.length===2||parts.length===3&&['confirm','state'].includes(parts[2]!))){
           if(request.headers.get('x-concierge-verified-peer')!=='1')
             throw new SessionOwnerError('Peer handoff proposals require an authenticated peer.',403,'PEER_UNAUTHORIZED');
-          result=parts.length===2?await peers.receiveHandoffProposal(body):peers.confirmHandoffRequester(body);
+          result=parts.length===2?await peers.receiveHandoffProposal(body):
+            parts[2]==='confirm'?peers.confirmHandoffRequester(body):peers.handoffRequestState(body);
         }
         else if(request.method==='POST'&&parts[1]==='links'&&parts.length===2&&this.peerLinks)result=await this.peerLinks.receive(body);
         else if(request.method==='POST'&&parts[1]==='lab'&&parts.length===2&&this.selfMachine==='cloud')result=await peerLabRequest(body);
@@ -6210,7 +6211,11 @@ ${input.text}`;
         else if(request.method==='GET'&&parts[1]==='requests'&&parts.length===3)result=peers.status(parts[2]!);
         else if(request.method==='POST'&&parts[1]==='requests'&&parts[3]==='replies'&&parts.length===4)result=peers.receiveReply(parts[2]!,body);
         else if(request.method==='POST'&&parts[1]==='requests'&&parts[3]==='notify'&&parts.length===4)result=await peers.notified(parts[2]!);
-        else if(request.method==='POST'&&parts[1]==='requests'&&parts[3]==='cancel'&&parts.length===4)result=peers.canceledByOrigin(parts[2]!);
+        else if(request.method==='POST'&&parts[1]==='requests'&&parts[3]==='cancel'&&parts.length===4){
+          if(request.headers.get('x-concierge-verified-peer')!=='1')
+            throw new SessionOwnerError('Peer request cancellation requires an authenticated peer.',403,'PEER_UNAUTHORIZED');
+          result=peers.canceledByOrigin(parts[2]!);
+        }
         else if(request.method==='POST'&&parts[1]==='requests'&&parts[3]==='prompt-answer'&&parts.length===4){
           if(request.headers.get('x-concierge-verified-peer')!=='1')throw new SessionOwnerError('Answer clock updates require an authenticated peer.',403,'PEER_UNAUTHORIZED');
           result=peers.requirePromptAnswer(parts[2]!,body);

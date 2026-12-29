@@ -379,11 +379,17 @@ and current authority. That last confirmation is the requester's authorization
 point for the immutable proposal, just as a local proposal checks its live
 source before reading inventory. It transfers no custody. The recipient checks
 that its delivery input and predecessor binding are still the same inside the
-proposal transaction. The proposal's
+proposal transaction. The recipient uses the same accepted delivery chain it reports
+back to the requester. The proposal's
 retained audit identifies the remote requester and action independently of any
 local session ID. A delegated helper cannot exercise someone else's requester place.
 Final or closed deliveries and explicit provider/model pins refuse the peer
-proposal. The successor gets the ordinary local inventory and acceptance fences.
+proposal. When the delivery definitively closes, the recipient withdraws a pending
+proposal that depended on it through ordinary local withdrawal. The successor
+gets the ordinary local inventory and acceptance fences. Before transferring
+custody, the recipient confirms the original request is still open on its
+requesting owner and rechecks the successor's exact live run in the transfer
+transaction. The confirmation does not require the proposing run to stay open.
 The peer requester gets a proposal receipt without inventory or acceptance authority.
 
 A queued input is safe to move when its accepted identity and provider receipt are valid, it has

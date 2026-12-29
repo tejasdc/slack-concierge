@@ -24,7 +24,7 @@ import {TURN_STATE} from './session-receipt-state';
 import {meaningIndex} from './meaning-index';
 import {isSignInRenewalAction} from './signin-hold-view';
 import {boundRenewalDiagnostic, preauthFailure, sanitizePreauthError, type RenewalDiagnostic} from './signin-renewal-diagnostic';
-import {proposePeerHandoff,supersededBy} from './session-handoff';
+import {peerDeliveryTransfers,proposePeerHandoff,supersededBy,withdrawClosedPeerHandoff} from './session-handoff';
 import {PEER_HANDOFF_ROUTE,PEER_HANDOFF_SCOPE,peerHandoffSource,readPeerHandoffProposal,type HandoffSelection,type PeerHandoffProposal} from './peer-handoff-proposal';
 import {acceptedInputForTurn,carryingTurn,enqueueSessionInput,getAcceptedSessionInput,handedToARun, withdrawUnstartedServiceInput,humanAuthored,isInferredFinal,nativeRunId,recordSessionEvent,recoverUnsentSteeredInput,retainSessionInput,sessionInputProvenance,sessionMetadata,stablePayload,updateSessionMetadata} from './session-inputs';
 import {heldRequestNotice,inputHold,readInputExecution,resolveSessionAddress,sessionAddress,SessionOwnerError,type SessionOwner} from './session-owner';
@@ -844,19 +844,24 @@ export class SessionPeers {
   }
   owns(requestId:string){return !!db.query('SELECT 1 FROM session_peer_requests WHERE request_id=?').get(requestId);}
   hasDelivery(requestId:string){return !!db.query('SELECT 1 FROM session_peer_deliveries WHERE request_id=?').get(requestId);}
-  private handoffRequest(actor:PeerActor,requestId:string,peer:string):PeerHandoffProposal['requestSource'] {
-    const request=this.row(requestId);
-    if(request.peer!==peer||!holdsRequesterPlace(actor.session,request.source_session_id))
-      throw new SessionOwnerError('Only the holder of this peer request’s requester place can propose its handoff.',409,'PEER_HANDOFF_REQUESTER');
+  private handoffRequestSource(request:PeerRequestRow):PeerHandoffProposal['requestSource'] {
+    const requestId=request.request_id;
     const operation=db.query(`SELECT id FROM session_inputs
       WHERE request_id=? AND kind='request' AND source_input_id=? AND action_id=? ORDER BY rowid LIMIT 1`)
       .get(requestId,request.source_input_id,request.action_id) as {id:string}|null;
-    if(request.outcome||!['recorded','admitted'].includes(request.status)||request.delivery_json!==null
-      ||!request.remote_session_id||!request.remote_address||request.remote_operation_id!==`request:${requestId}`
+    if(!request.remote_session_id||!request.remote_address||request.remote_operation_id!==`request:${requestId}`
       ||!request.source_turn_id||!operation||JSON.parse(request.payload_json).requestedEffect!=='work')
       throw new SessionOwnerError('The peer request must still be open work with an exact acceptance receipt.',409,'PEER_HANDOFF_REQUEST_STATE');
     return {inputId:request.source_input_id,runId:nativeRunId(request.source_turn_id),
       operationId:operation.id,recipientSessionId:request.remote_session_id};
+  }
+  private handoffRequest(actor:PeerActor,requestId:string,peer:string):PeerHandoffProposal['requestSource'] {
+    const request=this.row(requestId);
+    if(request.peer!==peer||!holdsRequesterPlace(actor.session,request.source_session_id))
+      throw new SessionOwnerError('Only the holder of this peer request’s requester place can propose its handoff.',409,'PEER_HANDOFF_REQUESTER');
+    if(request.outcome||!['recorded','admitted'].includes(request.status)||request.delivery_json!==null)
+      throw new SessionOwnerError('The peer request must still be open work with an exact acceptance receipt.',409,'PEER_HANDOFF_REQUEST_STATE');
+    return this.handoffRequestSource(request);
   }
   async forwardHandoff(actor:PeerActor,input:HandoffSelection&{peer:string;address:string;requestId:string},validateActor:()=>void) {
     const client=this.client(input.peer);
@@ -903,17 +908,43 @@ export class SessionPeers {
     pending.validate();
     return {confirmed:true};
   }
+  handoffRequestState(body:unknown) {
+    const proposal=readPeerHandoffProposal(body);
+    const request=this.row(proposal.requestId);
+    const sent=getAcceptedSessionInput(`${peerHandoffSource(proposal)}:sent`);
+    if(proposal.origin.peer!==this.self||proposal.destination!==request.peer
+      ||sent?.payload_json!==stablePayload(proposal)
+      ||!isDeepStrictEqual(proposal.requestSource,this.handoffRequestSource(request)))
+      throw new SessionOwnerError('The peer proposal does not identify this original request.',409,'PEER_HANDOFF_REQUEST_STATE');
+    if(request.outcome)return {verdict:'closed' as const,outcome:request.outcome};
+    if(!['recorded','admitted'].includes(request.status)||request.delivery_json!==null)
+      throw new SessionOwnerError('The requester’s peer admission is unconfirmed.',409,'PEER_HANDOFF_REQUEST_STATE');
+    return {verdict:'open' as const};
+  }
+  async requireOpenHandoffRequest(proposal:PeerHandoffProposal) {
+    const result=await this.client(proposal.origin.peer).request<ReturnType<SessionPeers['handoffRequestState']>>(
+      'POST',`${PEER_HANDOFF_ROUTE}/state`,proposal,4_000,false);
+    if(this.stopped)throw new Error('The destination stopped accepting handoffs while checking the requester.');
+    if(result?.verdict==='closed'&&typeof result.outcome==='string'&&result.outcome){
+      if(result.outcome==='canceled')this.canceledByOrigin(proposal.requestId);
+      else db.transaction(()=>{
+        db.query('UPDATE session_peer_deliveries SET closed_at_ms=coalesce(closed_at_ms,?) WHERE request_id=?').run(this.now(),proposal.requestId);
+        withdrawClosedPeerHandoff(proposal.requestId);
+      }).immediate();
+      throw new Error(`The requester’s original work is already closed (${result.outcome}). The peer proposal was withdrawn.`);
+    }
+    if(result?.verdict!=='open')throw new Error('The original requester’s current state could not be confirmed.');
+  }
   async receiveHandoffProposal(body:unknown) {
     const proposal=readPeerHandoffProposal(body);
     if(this.stopped||proposal.destination!==this.self)
       throw new SessionOwnerError('This peer is not accepting the addressed handoff proposal.',409,'PEER_HANDOFF_DESTINATION');
     const requester=this.client(proposal.origin.peer);
-    const predecessor=resolveSessionAddress(proposal.address);
-    const result=await proposePeerHandoff(predecessor.id,proposal,async()=>{
+    const result=await proposePeerHandoff(proposal,async()=>{
       const answer=await requester.request<{confirmed:boolean}>('POST',`${PEER_HANDOFF_ROUTE}/confirm`,proposal,4_000,false);
       if(this.stopped)throw new SessionOwnerError('The destination stopped accepting proposals while checking the requester.',409,'PEER_HANDOFF_DESTINATION');
       if(answer?.confirmed!==true)throw new SessionOwnerError('The requester owner did not attest this exact proposal.',409,'PEER_HANDOFF_NOT_ATTESTED');
-    });
+    },()=>resolveSessionAddress(proposal.address).id);
     this.wake();
     return result;
   }
@@ -2341,29 +2372,11 @@ export class SessionPeers {
       WHERE custody.placement_turn_id=? AND custody.placement_input_id=? AND custody.successor_session_id=?
         AND handoff.state='accepted' AND handoff.handoff_kind='codex-custody-successor'`)
       .get(row.request_id,turn.id,input.id,row.target_session_id) as {canonical_input_id:string;predecessor_session_id:number;placement_input_id:string;placement_turn_id:number}|null:null;
-    const transfers:{requestId:string;handoffId:string;fromSessionId:string;fromInputId:string;toSessionId:string;toInputId:string}[]=[];
     // Every accepted handoff that moved this owed request is reported, not only custody
     // successors: after an ordinary provider-change handoff on the Mac (2026-11-16, request
     // ed4dd1b9) the origin refused each status read as session_id_mismatch and held every reply
     // from the new session as pending, because nothing told it the request had moved.
-    if(turn){
-      let sessionId=row.target_session_id,inputId=row.target_input_id;
-      const seen=new Set<number>();
-      while(!seen.has(sessionId)){
-        seen.add(sessionId);
-        const handoff=db.query(`SELECT handoff.id,handoff.predecessor_session_id,handoff.inventory_json
-          FROM session_handoffs handoff JOIN session_handoff_items item ON item.handoff_id=handoff.id
-          WHERE handoff.successor_session_id=? AND handoff.state='accepted' AND item.kind='owed' AND item.ref=?
-            AND item.from_session_id=handoff.predecessor_session_id AND item.to_session_id=handoff.successor_session_id`)
-          .get(sessionId,row.request_id) as {id:string;predecessor_session_id:number;inventory_json:string}|null;
-        if(!handoff)break;
-        const item=JSON.parse(handoff.inventory_json).items?.find((item:any)=>item.kind==='owed'&&item.source==='peer'&&item.ref===row.request_id);
-        if(typeof item?.targetInputId!=='string'){transfers.length=0;break;}
-        transfers.unshift({requestId:row.request_id,handoffId:handoff.id,fromSessionId:`concierge:${handoff.predecessor_session_id}`,
-          fromInputId:item.targetInputId,toSessionId:`concierge:${sessionId}`,toInputId:inputId});
-        sessionId=handoff.predecessor_session_id;inputId=item.targetInputId;
-      }
-    }
+    const transfers=turn?peerDeliveryTransfers(row.request_id,row.target_session_id,row.target_input_id)??[]:[];
     const steeringCount=turn?(db.query("SELECT count(*) AS count FROM turn_steering_messages WHERE turn_id=? AND status<>'failed'").get(turn.id) as any).count:0;
     const shared=turn?(db.query(`SELECT count(*) AS count FROM session_inputs WHERE turn_id=? AND (id IN (SELECT target_input_id FROM session_peer_deliveries) OR id IN (SELECT target_input_id FROM session_communication_requests WHERE target_input_id IS NOT NULL))`).get(turn.id) as any).count:0;
     const dedicated=!!turn&&turn.accepted_input_id===input.id&&!!turn.provider_input_acknowledged_at&&!input.steering_id&&shared===1&&steeringCount===0;
@@ -2500,6 +2513,7 @@ export class SessionPeers {
     const noticeAlreadyRetained=!!db.query('SELECT 1 FROM session_inputs WHERE id=?').get(`canceled:${requestId}`);
     const stopped=db.transaction(()=>{
       db.query('UPDATE session_peer_deliveries SET closed_at_ms=coalesce(closed_at_ms,?) WHERE request_id=?').run(this.now(),requestId);
+      withdrawClosedPeerHandoff(requestId);
       withdrawUnstartedServiceInput(`question-reminder:${requestId}`,'The origin canceled the question before this reminder was delivered.');
       const stopped=cancelQueuedWithdrawnRequest(row.target_input_id);
       if(stopped)withdrawUnstartedServiceInput(`canceled:${requestId}`,'The request was withdrawn before its worker began.');
@@ -2755,7 +2769,10 @@ export class SessionPeers {
       });
       if(answer===PEER_DELIVERY_DEFERRED)return;
       this.unreachable.delete(row.peer);
-      db.query('UPDATE session_peer_deliveries SET notified_fingerprint=?,closed_at_ms=CASE WHEN ? THEN ? ELSE closed_at_ms END WHERE request_id=?').run(fingerprint,answer?.outcome?1:0,this.now(),row.request_id);
+      db.transaction(()=>{
+        db.query('UPDATE session_peer_deliveries SET notified_fingerprint=?,closed_at_ms=CASE WHEN ? THEN ? ELSE closed_at_ms END WHERE request_id=?').run(fingerprint,answer?.outcome?1:0,this.now(),row.request_id);
+        if(answer?.outcome)withdrawClosedPeerHandoff(row.request_id);
+      }).immediate();
       if(answer?.outcome==='canceled'&&!db.query("SELECT 1 FROM session_peer_replies WHERE request_id=? AND kind='final' AND status NOT IN ('refused','refused_unreturned')").get(row.request_id))
         this.canceledByOrigin(row.request_id);
     } catch(error) {
@@ -2763,7 +2780,10 @@ export class SessionPeers {
       // The origin commits its request only after this instance accepted it, so a 404 within
       // the first minutes is a race, not an orphan; an old delivery the origin never learned of is.
       const orphan=error instanceof PeerError&&error.kind==='refused'&&error.status===404&&this.now()-row.created_at_ms>PEER_REQUEST_ORPHAN_GRACE_MS;
-      if(orphan)db.query('UPDATE session_peer_deliveries SET closed_at_ms=? WHERE request_id=?').run(this.now(),row.request_id);
+      if(orphan)db.transaction(()=>{
+        db.query('UPDATE session_peer_deliveries SET closed_at_ms=? WHERE request_id=?').run(this.now(),row.request_id);
+        withdrawClosedPeerHandoff(row.request_id);
+      }).immediate();
       else {
         // This exact status projection is exhausted. A later state change has a new fingerprint;
         // the origin can also pull the retained request without a push notification.
