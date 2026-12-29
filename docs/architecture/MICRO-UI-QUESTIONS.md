@@ -16,6 +16,25 @@ The outcome rules every native run carries (the per-run session context and `ses
 say: decide what you can and send a `done` card instead of asking; when he must answer, the
 question itself carries a micro UI, never a sentence for him to type; read the catalogue first.
 
+## A broken card is refused
+
+Tejas, 2026-12-28 (capture f1f4066a…), after the phone OS agent's question card arrived as raw
+code because it wrote `"type"` where the format needs `"kind"` and never checked the block.
+
+Every `sessions post`, `sessions reply` and declared `sessions outcome` whose text carries a
+` ```ui ` block is checked before anything is recorded: each block (up to twelve) is parsed and
+sent to thnkr.ing's `POST /micro-ui/check`. When a block is broken JSON or the check answers
+400, 413 or 422, the command is refused with each block's number, id and the check's errors
+(plus "use kind, not type" for that mistake), the catalogue command and the check command;
+nothing is posted, so the agent fixes it and sends again. A message without a block is never
+judged. thnkr.ing unreachable, or its route answering anything else, lets the message through
+(journal `micro_ui_check_unreachable`): a check that cannot run must not cut an agent off from
+him, and thnkr.ing draws a broken card as a plain notice rather than code. Each refusal writes
+journal `micro_ui_refused`.
+
+A turn's closing text is not checked: it is shown after the turn ends, when there is no command
+left to refuse, and nothing yet carries a warning back to that agent.
+
 ## What the owner checks
 
 When a turn declares `sessions outcome needs_you`, or a final reply carries

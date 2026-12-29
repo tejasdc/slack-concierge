@@ -4,7 +4,7 @@
  * or missing card warns with the closest kinds, thnkr.ing being unreachable never warns, and an
  * ordinary informational reply is never judged.
  */
-import {checkMicroUiQuestion,microUiBlocks,microUiQuestionWarning,withMicroUiQuestionCheck} from '../src/micro-ui-questions';
+import {BrokenMicroUiError,checkMicroUiQuestion,microUiBlocks,microUiQuestionWarning,refuseBrokenMicroUi,withMicroUiQuestionCheck} from '../src/micro-ui-questions';
 
 function assert(condition:unknown,message:string):asserts condition{if(!condition)throw new Error(message);}
 
@@ -48,4 +48,16 @@ const warned=await withMicroUiQuestionCheck({applied:true,warning:'link'},{outco
 assert(warned.applied&&warned.warning.startsWith('link\n')&&warned.warning.includes('confirm'),'a needs_you prose question is accepted with the approval kinds appended to earlier warnings');
 const decision=await withMicroUiQuestionCheck({applied:true},{final:true,workDisposition:'needs_decision',text:question},async text=>checkMicroUiQuestion(text,reader({choice:ok('choice')})));
 assert(!('warning' in decision),'a needs_decision reply with a valid card has no warning');
+
+// A broken card is refused before anything is recorded; a valid one, prose, and an unreachable check pass.
+const refusedBy=async(text:string,read:Parameters<typeof refuseBrokenMicroUi>[1])=>{try{await refuseBrokenMicroUi(text,read);return null;}catch(error){return error;}};
+const wrongKey='Did you switch it on?\n```ui\n{"type":"choice","id":"oem","options":[{"id":"on","label":"On"}]}\n```';
+const kitRefuses=async()=>({status:422,body:JSON.stringify({ok:false,errors:['kind: missing; use one of the catalogue kinds']})});
+const refusal=await refusedBy(wrongKey,kitRefuses);
+assert(refusal instanceof BrokenMicroUiError&&refusal.message.includes('kind: missing')&&refusal.message.includes('id oem')&&refusal.message.includes('/micro-ui/catalogue'),'an invalid card is refused with the check\'s errors, its id and the catalogue');
+assert(await refusedBy(question,reader({choice:ok('choice')}))===null,'a valid card passes unchanged');
+assert(await refusedBy('Plain words, no card.',kitRefuses)===null,'a message without a card is never judged');
+assert(await refusedBy(wrongKey,async()=>{throw new Error('connect ENOENT');})===null,'an unreachable check never blocks posting');
+assert(await refusedBy(wrongKey,async()=>({status:404,body:'{}'}))===null,'a check route that is not served never blocks posting');
+assert(await refusedBy('```ui\n{kind: choice\n```',async()=>{throw new Error('must not be called');}) instanceof BrokenMicroUiError,'broken JSON is refused without asking thnkr.ing');
 console.log('micro UI question fixture: ok');

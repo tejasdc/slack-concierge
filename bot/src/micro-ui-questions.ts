@@ -125,6 +125,52 @@ export async function checkMicroUiQuestion(text:string,read:typeof thinkering=th
   return {state:kinds.length?'tell-only':'invalid',kinds,errors};
 }
 
+/**
+ * A broken card never reaches him. Tejas, 2026-12-28 (capture f1f4066a…), after the phone OS
+ * agent's question arrived as raw code because it wrote "type" for "kind" and never checked it.
+ * Every post, reply and declared outcome carrying a ```ui block is read by thnkr.ing's own check
+ * before anything is recorded; a block it rejects refuses the command with its problems, so the
+ * agent that wrote it fixes it and sends again. Only a definite verdict refuses: broken JSON, or
+ * the check's own 400/413/422. thnkr.ing being unreachable lets the message through, because a
+ * check that cannot run must not stop an agent from reaching him (thnkr.ing also draws a broken
+ * card as a plain notice rather than code, so the fallback is never raw JSON).
+ */
+export class BrokenMicroUiError extends Error {
+  readonly code='MICRO_UI_INVALID';
+  constructor(readonly problems:{block:number;id:string|null;errors:string[]}[]){
+    super(`Not sent: ${problems.length===1?'a ```ui block in this message is':'these ```ui blocks are'} not a valid micro UI, so Tejas would not get a working card. `
+      +problems.map(problem=>`Block ${problem.block}${problem.id?` (id ${problem.id})`:''}: ${problem.errors.slice(0,5).join('; ')}.`).join(' ')
+      +` Fix ${problems.length===1?'it':'them'} and send again; nothing was recorded. Every kind's fields: ${MICRO_UI_CATALOGUE_COMMAND}. `
+      +`Check a block before sending: curl -s --unix-socket ${SOCKET} -H 'content-type: application/json' --data @block.json http://x/micro-ui/check`);
+  }
+}
+const MOST_REFUSAL_BLOCKS=12;
+export async function refuseBrokenMicroUi(text:unknown,read:typeof thinkering=thinkering):Promise<void>{
+  if(typeof text!=='string')return;
+  const problems:{block:number;id:string|null;errors:string[]}[]=[];
+  for(const [index,block] of microUiBlocks(text).slice(0,MOST_REFUSAL_BLOCKS).entries()){
+    let parsed:unknown;
+    try{parsed=JSON.parse(block);}
+    catch(error){problems.push({block:index+1,id:null,errors:[`not JSON: ${error instanceof Error?error.message:'unreadable'}`]});continue;}
+    const id=parsed&&typeof parsed==='object'&&typeof (parsed as {id?:unknown}).id==='string'?(parsed as {id:string}).id:null;
+    let answer:Answer;
+    try{answer=await read('/micro-ui/check','POST',block);}
+    catch(error){log('warn','micro_ui_check_unreachable',{reason:error instanceof Error?error.message:String(error)});continue;}
+    if(answer.status===200)continue;
+    if(answer.status===422||answer.status===400||answer.status===413){
+      let found:unknown;try{found=(JSON.parse(answer.body) as {errors?:unknown;message?:unknown}).errors??(JSON.parse(answer.body) as {message?:unknown}).message;}catch{found=undefined;}
+      const errors=Array.isArray(found)?found.map(String):[typeof found==='string'?found:`thnkr.ing's check refused it (status ${answer.status})`];
+      // The Dec 28 card's mistake, named plainly: the check alone says only "unknown kind undefined".
+      const record=parsed as {kind?:unknown;type?:unknown}|null;
+      if(record&&typeof record==='object'&&record.kind===undefined&&record.type!==undefined)errors.unshift('the kind goes in "kind", not "type"');
+      problems.push({block:index+1,id,errors});
+    }else log('warn','micro_ui_check_unreachable',{status:answer.status});
+  }
+  if(!problems.length)return;
+  log('info','micro_ui_refused',{blocks:problems.length,errors:problems.flatMap(problem=>problem.errors).slice(0,6)});
+  throw new BrokenMicroUiError(problems);
+}
+
 export function microUiQuestionWarning(check:MicroUiQuestionCheck,onlyHeCan?:string):string|null{
   if(check.state==='asks'||check.state==='unchecked')return null;
   const closest=(onlyHeCan&&CLOSEST[onlyHeCan])||DEFAULT_CLOSEST;

@@ -12,7 +12,7 @@ import { lookupExecutions, readRoutedRequest, RETIRED_SLACK_ROUTING, type Routed
 import type { SessionCommunicationCoordinator } from './session-communication';
 import type {SessionOwner} from './session-owner';
 import {unopenableLinksWithReader} from './workspace-files';
-import {withMicroUiQuestionCheck} from './micro-ui-questions';
+import {refuseBrokenMicroUi,withMicroUiQuestionCheck} from './micro-ui-questions';
 import {usageBreakdown} from './usage-breakdown';
 import {startPresentationWorker} from './presentation-worker-supervisor';
 import {log,logSinkCounters} from './log';
@@ -201,6 +201,8 @@ export function requestApiHandler(_coordinator: RoutedRequestCoordinator | null,
         if (operation === 'title') return Response.json(sessions.title(input));
         if (operation === 'move') return Response.json(await sessions.move(input));
         if (operation === 'repair-home') return Response.json(await sessions.repairHome(input));
+        // A broken micro UI card is refused before anything is recorded (micro-ui-questions.ts).
+        if (operation === 'post'||operation === 'outcome'||operation === 'reply') await refuseBrokenMicroUi(input?.text);
         if (operation === 'post') return Response.json(await withLinkCheck(sessions.post(input),input,owner));
         if (operation === 'outcome') {await sessions.prepareHeldResolutionCompletion(input);return Response.json(await withMicroUiQuestionCheck(sessions.outcome(await withTodoState(input)),input));}
         if (operation === 'answer') return Response.json(sessions.handleChatGptAnswer(input));
