@@ -223,6 +223,13 @@ try{
     const turn=enqueueSessionInput(input.id).turn_id!;
     return dispatchModelForTurn({sessionId:boundSession.id,turnId:turn,inputId:input.id,model:ASTRA,providerSessionId:'',dispatchAttempt:1});
   };
+  // A session an agent starts from his verified words keeps Astra for that agent's follow-ups.
+  const said=retainSessionInput({id:'his-astra-words',sessionId:session.id,scope:'fixture',actionId:'his-astra-words',kind:'input',origin:'human',payload:{text:'Design it on GPT-6 Astra.'}}).input;
+  const chosen=owner.createRequestTarget({requestId:'his-astra',sourceInputId:said.id,provider:'cx-astra',project:'design-project',projectLocation:folder('design-project'),
+    title:'his-astra',firstInput:{text:'Design the screens.'}});
+  const followUp=retainSessionInput({id:'coordinator-follow-up',sessionId:chosen.session_id,scope:'fixture',actionId:'coordinator-follow-up',kind:'input',origin:'agent',payload:{text:'Next screen.'}}).input;
+  assert.equal(dispatchModelForTurn({sessionId:chosen.session_id,turnId:enqueueSessionInput(followUp.id).turn_id!,inputId:followUp.id,model:ASTRA,providerSessionId:'',dispatchAttempt:1}),ASTRA,
+    'the coordinator’s follow-up stays on the Astra he chose');
   assert.equal(bound('engineering-process-steward'),ASTRA,'an agent’s question to the bound steward stays on Astra');
   assert.equal(bound('todo'),SOL,'a standing role that is not a judgment role stays gated');
   console.log('Astra dispatch: ordinary fallback remains available, and Lab authorization stays with its selected participant and group');

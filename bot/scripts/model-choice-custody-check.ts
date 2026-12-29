@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 
 let text='';
 let retained:string[]=[];
+let spoken:string|null=null;
+mock.module('../src/state',()=>({db:{query:()=>({get:(id:string)=>id==='voice'?{transcript_text:spoken}:null})}}));
 mock.module('../src/session-inputs',()=>({
-  getAcceptedSessionInput:(id:string)=>id==='human'?{id,origin:'human',payload_json:JSON.stringify({text})}
+  getAcceptedSessionInput:(id:string)=>id==='human'?{id,origin:'human',payload_json:JSON.stringify({text,...(spoken===null?{}:{attachments:['voice']})})}
     :id==='peer'?{id,origin:'agent'}:null,
   sessionInputProvenance:()=>({originatingHuman:{inputId:'remote-human'},humanModelChoices:retained}),
 }));
@@ -123,8 +125,24 @@ for(const phrase of ['Use GPT-6.2 Astra','Use Astra 6.2','Use gpt-6.2-astra']){
   text=phrase;assert.equal(humanChoseTopModel('human',CURRENT_ASTRA_MODEL),false,phrase);
   assert.equal(humanChoseTopModel('human','gpt-6.2-astra'),true,phrase);
 }
-for(const phrase of ['Use GPT-6 Astra','Use gpt-6-astra']){
-  text=phrase;assert.equal(humanChoseTopModel('human',CURRENT_ASTRA_MODEL),false,phrase);
+// "GPT-6 Astra" is his name for the Astra family, so it chooses the current one; the retired
+// 6.0 id still names only itself.
+for(const phrase of ['Use GPT-6 Astra','Use GP 6 Astra','Build it on GPT 6 Astra']){
+  text=phrase;assert.equal(humanChoseTopModel('human',CURRENT_ASTRA_MODEL),true,phrase);
   assert.equal(humanChoseTopModel('human','gpt-6-astra'),true,phrase);
 }
+text='Use gpt-6-astra';assert.equal(humanChoseTopModel('human',CURRENT_ASTRA_MODEL),false);
+text='Use GPT-7 Astra';assert.equal(humanChoseTopModel('human',CURRENT_ASTRA_MODEL),false);
+text='Do not use GPT-6 Astra';assert.equal(humanChoseTopModel('human',CURRENT_ASTRA_MODEL),false);
+
+// His choice spoken in a voice note counts: the typed text is about something else and the
+// transcript names both models (2026-12-29, the ItemOS design sessions).
+text="Okay, looks like I got it now. It says locked now. So what do I do next? It's still in uh fast boat mode.";
+assert.equal(humanChoseTopModel('human',CURRENT_ASTRA_MODEL),false,'the typed words alone choose nothing');
+spoken="including the highest your intelligence available for mankind here, GP 6 Astra, do not go to ChatGPT Pro. Do not go to ChatGPT Pro. I mean like in- highest your intelligence in our system here in CICLI in fable and Astra to build beautiful shit here. I do not want any more ugly ass fucking buttons.";
+assert.equal(humanChoseTopModel('human',CURRENT_ASTRA_MODEL),true,'Astra from the voice note');
+assert.equal(humanChoseTopModel('human','claude-fable-5-2'),true,'Fable from the voice note');
+spoken='I mean, never use Astra for this.';
+assert.equal(humanChoseTopModel('human',CURRENT_ASTRA_MODEL),false,'a spoken refusal still refuses');
+spoken=null;
 console.log('human model, provider and effort choices reject questions and conditions');

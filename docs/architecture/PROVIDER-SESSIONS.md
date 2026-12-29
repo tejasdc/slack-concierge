@@ -840,6 +840,11 @@ this exact accepted turn. Tejas's own input into a session already bound to
 Astra is recorded as his choice to continue there. An agent or automatic input
 does not inherit a prior human choice: it needs a qualifying escalation reason
 on its request, including an addressed `sessions ask --escalation-reason`.
+The one exception is a session an agent started for his work on his verified
+choice of that model: it keeps the model for that work's later turns. His
+words are what he typed plus the transcript of any voice recording on the same
+message (Concierge's own transcription), and "GPT-6 Astra", his name for the
+family, chooses the current Astra.
 Two kinds of work carry their authority forward instead. A standing judgment
 agent (a role marked `judgment` in the standing-agent registry: the
 engineering-process steward, Thinkering's nightly review and the AI provider
