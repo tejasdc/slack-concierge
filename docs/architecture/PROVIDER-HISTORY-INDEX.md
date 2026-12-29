@@ -46,7 +46,10 @@ with source-identity metadata. A Codex conversation holding saved notes opens fr
 window too: the notes are read from the ledger on each open and placed among the served
 window messages by the merged listing's rule, and the answer's cursor continues that merged
 listing from the next provider page (before 2026-12-22 such conversations relisted their
-newest 100 provider items on every open). A runner copy of the same source grows in place: new
+newest 100 provider items on every open). A kept window is saved even when the runner could
+not date its items; each later runner read asks again for every kept item without a provider
+time (before 2026-12-29 an undated window was never saved, so every read of a live conversation
+listed 25 pages and rebuilt). A runner copy of the same source grows in place: new
 bytes are written once at their own offsets (one write for updates up to 8 MB), since a
 source's bytes never change, and the full copy is rebuilt through a temporary file only
 when the source identity changes or the copy is shorter than its record. The runner's
