@@ -85,8 +85,9 @@ Linux only) changes where the disk is waited for, not what is written or when it
 - A **checkpoint thread** (role `checkpoint`, its own `synchronous=FULL` connection) runs
   `PRAGMA wal_checkpoint(PASSIVE)`, which never takes the writer lock. It reads how much log is
   uncopied through `PRAGMA wal_checkpoint(NOOP)` (frames written minus frames copied) and
-  `PRAGMA page_size`, and copies once 64 MB is waiting while `/proc/pressure/io` "some avg10" is at most 10%,
-  or at 256 MB regardless. It copies a small log only to finish a partly copied one (see
+  `PRAGMA page_size`, and copies once 4 MB is waiting while `/proc/pressure/io` "some avg10" is at most 10%,
+  or at 16 MB regardless (64 MB and 256 MB until 2026-12-30, see
+  [copy size](#copy-size)). It copies a smaller log only to finish a partly copied one (see
   [log recycling](#log-recycling)). It is the ledger's only checkpointer on
   Linux: every ledger writer wrapped by `ledgerWriteResults`, including deployment controls,
   sets `wal_autocheckpoint=0` before preparing statements; the owner's connection also sets it
@@ -98,6 +99,23 @@ Linux only) changes where the disk is waited for, not what is written or when it
   not which process held the writer lock. SQLite invokes the auto-checkpoint hook
   [after releasing the write lock](https://www.sqlite.org/c3ref/wal_hook.html), and its
   [PASSIVE mode does not wait for writers](https://www.sqlite.org/c3ref/wal_checkpoint_v2.html).
+
+### Copy size
+
+A checkpoint never takes SQLite's writer lock, but its disk work still competes with the
+owner's reads and log syncs on the ledger's loop device. On 2026-12-29 (24 hours of the owner
+journal), 124 copies of about 64 MB ran 4.5 s at the median (8.1 s at most) and together
+occupied 0.55% of the day, yet 52% of them overlapped an owner loop stall of at least 300 ms,
+against 2.8% for a randomly placed window of the same length. They overlapped 35% of all stall
+time and 41% of slow-sync time. Copies of 4–16 MB ran 74 ms at the median. The thnkr.ing read
+confirmations that missed their 1.5 s budget (action 48adb90b at 18:50 UTC, 1,949 ms ledger
+wait) sat inside a 5.4 s, 67 MB copy. The copy now starts at 4 MB on a quiet disk and at
+16 MB regardless of pressure, so each burst of log reads and database writes is about a
+sixteenth as long and the log frames it reads are still in the page cache. Total copying is no
+larger than the log written (about 8 GB a day). More copies complete, so the log rewinds more
+often; each rewind adds one log-header sync on the owner's thread, which the same day's journal
+showed raised stalls only slightly in the three seconds after a copy (8% of copies). The live
+check is the same join: owner stalls overlapping checkpoints, and the read-confirmation report.
 
 ### Log recycling
 
@@ -111,7 +129,7 @@ overlap no commit: on 2026-11-15 it ran from 04:56 to 20:41 UTC without rewindin
 concierge:9747 from 16,215 shared-memory header samples).
 
 The thread now finishes a generation already partly copied (`checkpointed > 0` with fewer than
-64 MB still uncopied) on its next tick, under the same pressure gate, still with PASSIVE on its
+4 MB still uncopied) on its next tick, under the same pressure gate, still with PASSIVE on its
 `synchronous=FULL` connection. It never takes the writer lock, so the owner's commits never
 wait for a checkpoint. A tail copy can lose the race to a commit made while it runs; the next
 tick tries again. Recycling is therefore likely under the live write rate, not guaranteed:
@@ -131,7 +149,7 @@ but never passed as a whole.
 
 Each tail attempt that copies something is logged in `ledger_checkpoint` with `tail: true`; one
 that copies nothing (an older reader holds it) is not logged. The live check is that series:
-`log` must fall back to a small value within minutes of each 64 MB copy. If it stops doing so,
+`log` must fall back to a small value within minutes of each full copy. If it stops doing so,
 the race is being lost under the current write rate and the fixed-tail design is the next step.
 Rewinding reuses the log file; it does not shrink a file that already grew.
 
