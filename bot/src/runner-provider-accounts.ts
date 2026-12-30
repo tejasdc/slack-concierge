@@ -1105,6 +1105,14 @@ export async function serveRunnerAccountCall(method: string, params: Record<stri
     return publicSignIn(signinOperations.get(id));
   }
   if (method === "accounts.codex.activate") return activateCodex(params);
+  if(method==="accounts.codex.activationStatus"){
+    const id=params.operationId,account=params.account;
+    if(typeof id!=='string'||typeof account!=='string')throw new Error('An exact Codex activation operation and account are required.');
+    const operation=activationOperations.get(id);
+    if(!operation)return {status:'unknown'};
+    if(operation.account!==account||operation.runtimeMaintenance)throw new Error('The retained operation does not match this Codex account switch.');
+    return {status:operation.status,detail:operation.detail};
+  }
   if (method === "accounts.codex.repairUnmanaged") return runnerSocketRepair(context.activeTurns);
   if (method === "accounts.codex.resetCredit") {
     const account = params.account, operationId = params.operationId;

@@ -158,9 +158,9 @@ export class SessionOwnerError extends Error {
   constructor(message:string,public status=400,public code=/idempotency conflict/i.test(message)?'IDEMPOTENCY_CONFLICT':'INVALID_INPUT'){super(message);}
 }
 function automaticProvider(canStart: (provider: AutomaticProvider) => boolean, choiceKey:string,
-  delegatedFrom: 'claude-code' | 'codex' | null = null, smallTask = false): AutomaticProvider {
+  delegatedFrom: 'claude-code' | 'codex' | null = null, smallTask = false, openingAccountPolicy=false): AutomaticProvider {
   try {
-    const chosen = chooseProviderForNewWork(canStart, choiceKey, Date.now(), delegatedFrom, smallTask);
+    const chosen = chooseProviderForNewWork(canStart, choiceKey, Date.now(), delegatedFrom, smallTask, openingAccountPolicy);
     // What each provider looked like when this choice was made. On 2026-11-11 06:15 UTC an
     // automatic ask started concierge:9368 on Codex while every Codex account read 100% used,
     // and nothing recorded why; a fresh probe minutes later chose Claude.
@@ -1821,9 +1821,9 @@ export class SessionOwner {
     const source=input.sourceInputId?getAcceptedSessionInput(input.sourceInputId):null;
     const sourceProvider=source&&getSessionById(source.session_id)?.provider_id;
     const delegatedFrom=sourceProvider==='claude-code'||sourceProvider==='codex'?sourceProvider:null;
-    const selected=this.requestTarget({...input,choiceKey:input.requestId},delegatedFrom);
-    const accountPolicy=(selected.provider==='codex'||selected.provider==='claude-code')
-      &&!input.outside&&!input.saved&&!input.standingRole&&input.codexNativeTestFaultDeadlineMs===undefined;
+    const openingAccountPolicy=!input.outside&&!input.saved&&!input.standingRole&&input.codexNativeTestFaultDeadlineMs===undefined;
+    const selected=this.requestTarget({...input,choiceKey:input.requestId,openingAccountPolicy},delegatedFrom);
+    const accountPolicy=openingAccountPolicy&&(selected.provider==='codex'||selected.provider==='claude-code'&&!selected.claudeRoute);
     if(input.account!==undefined&&(!accountPolicy||input.provider==='auto'||typeof input.account!=='string'
       ||!input.account.trim()||input.account!==input.account.trim()||input.account.length>254))
       throw new SessionOwnerError('Name an exact account on an ordinary new Claude or Codex request with a provider.',400,'REQUEST_ACCOUNT_INVALID');
@@ -1853,7 +1853,6 @@ export class SessionOwner {
     const humanProviderChoice=input.provider!=='auto'&&input.provider!=='chatgpt'&&humanChoseProvider(input.sourceInputId,selected.provider);
     const {provider,...metadata}={...selected,...(humanThinkingChoice&&selected.model?{explicitThinkingModelChoice:selected.model}:{}),
       ...(humanThinkingChoice||humanProviderChoice?{providerChosenBy:'tejas' as const}:{}),...(input.outside?{outside:true}:{}),...(input.onRunner?{onRunner:true}:{}),
-      ...(accountPolicy?{openingAccount:input.account??null}:{}),
       ...(input.implementation?{implementationFor:{requestId:input.requestId,sourceInputId:input.sourceInputId}}:{})};
     if(input.standingRole){
       assertStandingAgentPlacement(this.defaultCwd,input.standingRole,metadata as NativeSessionMetadata);
@@ -1866,6 +1865,7 @@ export class SessionOwner {
     this.validateAttachments(session,input.firstInput.attachments);
     const operation=retainSessionInput({id:`request:${input.requestId}`,sessionId:session.id,scope:input.scope??`session:${input.sourceInputId}`,actionId:`request:${input.requestId}`,kind:'create',origin:'agent',
       payload:{...selected,...(title===undefined?{}:{title}),delivery:'queue',firstInput:input.firstInput,
+        ...(accountPolicy?{openingAccount:input.account??null}:{}),
         ...(input.codexNativeTestFaultDeadlineMs===undefined?{}:{codexNativeTestFaultDeadlineMs:input.codexNativeTestFaultDeadlineMs})},sourceInputId:input.sourceInputId,sourceRunId:input.sourceRunId,requestId:input.requestId}).input;
     this.recordCreation(session,operation,true);
     if(topModel(selected.model))recordSessionEvent({eventId:`model-escalation:${input.requestId}`,sessionId:session.id,inputId:operation.id,
@@ -3073,7 +3073,7 @@ export class SessionOwner {
       throw error;
     }
   }
-  private requestTarget(input:{provider:string;effort?:string;project?:string;projectLocation?:{name:string;path:string;cwd:string;runner:string|null};choiceKey?:string;smallTask?:boolean},delegatedFrom: 'claude-code' | 'codex' | null = null) {
+  private requestTarget(input:{provider:string;effort?:string;project?:string;projectLocation?:{name:string;path:string;cwd:string;runner:string|null};choiceKey?:string;smallTask?:boolean;openingAccountPolicy?:boolean},delegatedFrom: 'claude-code' | 'codex' | null = null) {
     if(input.provider==='gemini-web') {
       if(input.project!==undefined||input.effort!==undefined)throw new SessionOwnerError('Gemini creation does not accept a development project or an effort; the Gemini app chooses its model.');
       return {provider:'gemini-web' as ProviderId,model:GEMINI_WEB_MODEL,purpose:'chat',cwd:this.defaultCwd};
@@ -3088,7 +3088,7 @@ export class SessionOwner {
       return {provider:'chatgpt' as ProviderId,model:thinking,purpose:'chat',cwd:this.defaultCwd};
     }
     if(input.smallTask&&(input.provider!=='auto'||!input.choiceKey))throw new SessionOwnerError('Small task selection belongs to a new Automatic session.');
-    const selectedProvider=input.provider==='auto'?automaticProvider(provider=>this.runtime.available(provider),input.choiceKey??'',delegatedFrom,!!input.smallTask):null;
+    const selectedProvider=input.provider==='auto'?automaticProvider(provider=>this.runtime.available(provider),input.choiceKey??'',delegatedFrom,!!input.smallTask,!!input.openingAccountPolicy):null;
     const selector=parseProviderSelector(selectedProvider?AUTOMATIC_PROVIDER_ALIASES[selectedProvider]:input.provider);
     if(!selector)throw new SessionOwnerError('Select a supported provider alias.');
     if(input.effort!==undefined) {
@@ -6209,14 +6209,22 @@ ${input.text}`;
           else throw new SessionOwnerError('Unknown peer operation route.',404);
         }
         else if(request.method==='POST'&&parts[1]==='requests'
-          &&(parts.length===2||parts[2]==='corrected-attachment'&&parts.length===3)){
+          &&(parts.length===2||parts[2]==='corrected-attachment'&&parts.length===3||parts[2]==='account-pinned'&&parts.length===3)){
           if(request.headers.get('x-concierge-verified-peer')!=='1')
             throw new SessionOwnerError('Peer request intake requires an authenticated peer.',403,'PEER_UNAUTHORIZED');
-          result=await peers.accept(body,parts.length===3);
+          if(parts[2]==='account-pinned') {
+            const named=object(body).account;
+            if(typeof named!=='string'||!named.trim())throw new SessionOwnerError('A named-account peer request requires its account.',400,'PEER_ACCOUNT_REQUIRED');
+          }
+          result=await peers.accept(body,parts[2]==='corrected-attachment',parts[2]==='account-pinned');
         }
         else if(request.method==='GET'&&parts[1]==='requests'&&parts.length===3)
           result=peers.status(parts[2]!,url.searchParams.get('watchWait')==='1'&&request.headers.get('x-concierge-verified-peer')==='1');
-        else if(request.method==='POST'&&parts[1]==='requests'&&parts[3]==='replies'&&parts.length===4)result=peers.receiveReply(parts[2]!,body);
+        else if(request.method==='POST'&&parts[1]==='requests'&&parts[3]==='replies'&&parts.length===4){
+          if(body?.launchProof!==undefined&&request.headers.get('x-concierge-verified-peer')!=='1')
+            throw new SessionOwnerError('Peer launch proof requires an authenticated peer.',403,'PEER_UNAUTHORIZED');
+          result=peers.receiveReply(parts[2]!,body);
+        }
         else if(request.method==='POST'&&parts[1]==='requests'&&parts[3]==='notify'&&parts.length===4)result=await peers.notified(parts[2]!);
         else if(request.method==='POST'&&parts[1]==='requests'&&parts[3]==='cancel'&&parts.length===4){
           if(request.headers.get('x-concierge-verified-peer')!=='1')

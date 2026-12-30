@@ -17,7 +17,7 @@ import {thesaurusTurnContext} from './thesaurus-context';
 import {mkdtemp,writeFile,rm} from 'node:fs/promises';
 import {basename,join} from 'node:path';
 import {tmpdir,homedir} from 'node:os';
-import {db,holdCodexAdmission,getClaudePreferredModel,getSessionById,getChannel,markTurnSteeringMessageSending,markTurnSteeringMessageSent,markTurnSteeringMessageFailed,markTurnSteeringMessageAmbiguous,finalizeTurnSteeringMessageAmbiguity,updateTurnSteeringReplayText,markTurnProviderAdmissionIntended,failRunningTurnAndReleaseSession,interruptOrphanedTurn,cancelRunningTurnAndReleaseSession,claimNativeResultReconciliation,claimOrphanedDelivery,recordTurnProviderTurnId,markTurnResponseDelivered,finishDeliveredTurn,finishTurn,settleTurnDependencies,relinquishTurnDelivery,requeueProvenUnsentNativeChatGptTurn,requeueOrphanedPreAdmissionTurn,reserveCodexUnacknowledgedRecovery,codexUnacknowledgedRecovery,parseAdditionalPaths,type QueuedTurnClaimRow,type SessionRow} from './state';
+import {db,holdCodexAdmission,turnStopWasRequested,releaseUsageContinuationHolds,getClaudePreferredModel,getSessionById,getChannel,markTurnSteeringMessageSending,markTurnSteeringMessageSent,markTurnSteeringMessageFailed,markTurnSteeringMessageAmbiguous,finalizeTurnSteeringMessageAmbiguity,updateTurnSteeringReplayText,markTurnProviderAdmissionIntended,failRunningTurnAndReleaseSession,interruptOrphanedTurn,cancelRunningTurnAndReleaseSession,claimNativeResultReconciliation,claimOrphanedDelivery,recordTurnProviderTurnId,markTurnResponseDelivered,finishDeliveredTurn,finishTurn,settleTurnDependencies,relinquishTurnDelivery,requeueProvenUnsentNativeChatGptTurn,requeueOrphanedPreAdmissionTurn,reserveCodexUnacknowledgedRecovery,codexUnacknowledgedRecovery,parseAdditionalPaths,type QueuedTurnClaimRow,type SessionRow} from './state';
 import {acceptedExecutionPayload,acceptedInputForTurn,adoptProviderConversationTitle,attachSessionSteering,bindSessionProvider,enqueueSessionInput,getAcceptedSessionInput,humanAuthored,interestRequestText,nativeRunId,providerRunnerForSession,recordRecoveredResultAttention,recordSessionEvent,recordSessionInputAttention,recoverUnsentAntigravityInputs,recoverUnsentSteeredInput,releaseEarlierWaitingInputs,releaseWaitingInputs,sessionMetadata,steeringAttemptEventId,steeringMayHaveReachedProvider,stablePayload,updateSessionMetadata,type AcceptedSessionInput} from './session-inputs';
 import {lastLaunchedConversationHome,nativeConversationHome} from './session-runner-home';
 import {assertClaudeConversationRetryStillOwned,executeAgentTurn,type NativeTurnResult} from './turn-execution';
@@ -198,7 +198,7 @@ import {useCodexResetCredit} from './codex-reset-credit';
 import {storedUsage,withResetAdvice,accountAvailability} from './provider-usage-forecast';
 import {budgetBriefWithProviderRoom} from './provider-start-choice';
 import type {ProviderAuthEphemera} from './provider-auth-ephemera';
-import {MANAGED_CODEX,activateCredentials,claudeAccountWorks,claudeCredentialsAnswer,runningCodexTurns,externallyRunningCodexTurns,type ActivationReport} from './provider-activation';
+import {MANAGED_CODEX,activateCredentials,claudeAccountWorks,claudeCredentialsAnswer,runningCodexTurns,externallyRunningCodexTurns,withLocalCodexAccountSwitch,releaseAuthHold,type ActivationReport} from './provider-activation';
 import {resumeBlockedParkedHeadTurns,releaseAuthHeldWork,observeExecutionChanges,executionChanged} from './state';
 import {activateRunnerCodexAccount} from './runner-provider-account-owner';
 import {noticeTime,publishProviderFreeNotice} from './provider-free-notice';
@@ -1013,9 +1013,11 @@ export class SessionExecutionHost {
    * and restarts Codex onto the one it had, so a refused switch leaves his machine unchanged.
    */
   private async putCodexAccountInUse(source:string,opening?:{turnId:number;operationId:string}):Promise<ProviderAuthRefreshResult>{
+    const deferred=(detail:string):ProviderAuthRefreshResult=>({status:'failed',detail,activation:{status:'deferred',detail}});
     const runner=this.runnerAuthTarget('codex');
     if(runner){
-      if(this.codexSwitching)return {status:'failed',detail:'Another Codex switch is still finishing on the runner. Nothing was changed.'};
+      if(this.codexSwitching)return deferred('Another Codex switch is still finishing on the runner.');
+
       this.codexSwitching=true;
       try{
         const activation=await activateRunnerCodexAccount(runner,source,opening?.operationId??`switch:${randomUUID()}`,opening?.turnId) as any;
@@ -1040,31 +1042,38 @@ export class SessionExecutionHost {
           resumedTurnIds:this.resumeParkedWorkAfterAuthRefresh('codex')};
       }finally{this.codexSwitching=false;}
     }
-    if(this.codexSwitching)return {status:'failed',detail:'Another Codex switch is still finishing on this machine. Nothing was changed.'};
-    if(runningCodexTurns(opening?.turnId)!==0||(opening&&externallyRunningCodexTurns()!==0))return {status:'failed',detail:'Codex is working on this machine right now, so nothing was changed. Switch once that work finishes.'};
+    if(this.codexSwitching)return deferred('Another Codex switch is still finishing on this machine.');
+    const busy=()=>runningCodexTurns(opening?.turnId)!==0||(opening&&externallyRunningCodexTurns()!==0);
+    if(busy())return deferred('Codex is working on this machine. The switch can run after that work finishes.');
     const releaseSavedLogin=beginCodexAccountSwitch();
-    if(!releaseSavedLogin)return {status:'failed',detail:'A saved Codex login is being renewed right now. Nothing was changed; try again when its usage reading finishes.'};
+    if(!releaseSavedLogin)return deferred('A saved Codex login is being renewed. The switch can run after that reading finishes.');
     this.codexSwitching=true;
     const holder='codex:local-account-switch-proof';
     try {
       holdCodexAdmission(holder,true);
-      return await this.moveCodexAndProve(source,opening?.turnId);
+      return await withLocalCodexAccountSwitch(prove=>{
+        if(busy()||(opening&&(this.draining||turnStopWasRequested(opening.turnId))))
+          return Promise.resolve(deferred('Codex cannot switch while another turn is active or this worker has been stopped.'));
+        return this.moveCodexAndProve(source,prove,opening?.turnId);
+      });
     } finally {
       holdCodexAdmission(holder,false);
       this.codexSwitching=false;
       releaseSavedLogin();
     }
   }
-  private async moveCodexAndProve(source:string,excludeTurnId?:number):Promise<ProviderAuthRefreshResult>{
+  private async moveCodexAndProve(source:string,prove:(account:string,excludeTurnId?:number)=>Promise<ActivationReport>,excludeTurnId?:number):Promise<ProviderAuthRefreshResult>{
     const move=moveCodexAccountIntoUse(source);
     let activation:ActivationReport;
-    try { activation=await activateCredentials('codex','owner_signin',excludeTurnId); }
+    try { activation=await prove(move.incoming.label,excludeTurnId); }
     catch(error){ log('warn','auth_activation_failed',{provider:'codex',...errorFields(error)}); activation={status:'failed',detail:''}; }
     if(activation.status==='applied'){
       // See putCodexAccountInUse's runner branch for the full rationale. The actor
       // owns the authoritative identity write; `move.incoming` is the Codex account
       // whose credential was just moved into use on this machine.
       await accountStateActor.operatorSwitched('codex',{id:move.incoming.id,label:move.incoming.label});
+      releaseUsageContinuationHolds('codex');
+      releaseAuthHold('codex','owner_signin');
       releaseUsageHeldWork('codex','owner_switch');
       void scheduleProviderAccountUsageRefresh().catch(()=>{});
       return {status:'completed',activation:{status:'applied',detail:`Codex on this machine now runs on ${move.incoming.label}.`},
@@ -1074,7 +1083,7 @@ export class SessionExecutionHost {
     if(activation.status==='deferred')return {status:'failed',detail:activation.detail,activation};
     // Codex never restarted, so the account was never tried: say what failed, not "could not sign in".
     if(activation.restartFailed)return {status:'failed',detail:activation.detail};
-    const back=move.outgoing?await activateCredentials('codex','owner_signin',excludeTurnId):null;
+    const back=move.outgoing?await prove(move.outgoing.label,excludeTurnId):null;
     log('warn','provider_profile_switch_refused',{provider:'codex',reason:'account_did_not_authenticate',previous_answered:back?back.status==='applied':null});
     const still=move.outgoing?(back?.status==='applied'?` Still on ${move.outgoing.label}.`:` Codex is back on ${move.outgoing.label}, which did not answer either.`):'';
     return {status:'failed',needsSignIn:true,detail:`${move.incoming.label} could not sign in from this machine.${still}`};
@@ -1758,7 +1767,11 @@ export class SessionExecutionHost {
       turnId:row.turn_id,kind:'delivery',payload:{state:outcome==='acknowledged'?'sent':'ambiguous'}});
   }
   private async prepareOpeningCodexAccount(claim:QueuedTurnClaimRow, named:string|null, model:string|null,
-    runner:string|null):Promise<{account:string;home:null}|null|'queued'> {
+    runner:string|null):Promise<{account:string;home:null}|null|'queued'|'stopped'> {
+    const turnId=claim.turn_id;
+    const stop=()=>turnStopWasRequested(turnId)
+      &&cancelRunningTurnAndReleaseSession(turnId,this.options.instanceId,'Stopped before provider admission.');
+    if(stop())return 'stopped';
     const target=codexOpeningAccount(named,model,runner);
     if(!target){
       if(named!==null)throw new Error(`Concierge could not verify sign-in and available allowance for Codex account ${named}.`);
@@ -1766,20 +1779,22 @@ export class SessionExecutionHost {
     }
     const binding={account:target.label,home:null};
     if(target.active)return binding;
-    const turnId=claim.turn_id;
     const defer=()=>{
       if(requeueOrphanedPreAdmissionTurn(turnId,this.options.instanceId,Date.now()+providerRetryDelayMs(claim.dispatch_attempt)))return 'queued' as const;
-      const stopped=db.query('SELECT stop_requested_at FROM turns WHERE id=?').get(turnId) as {stop_requested_at:string|null}|null;
-      if(stopped?.stop_requested_at&&cancelRunningTurnAndReleaseSession(turnId,this.options.instanceId,'Stopped before selecting a Codex account.'))return 'queued' as const;
+      if(stop())return 'stopped' as const;
       throw new Error('The queued Codex turn could not be safely returned before admission.');
     };
     if(this.codexSwitching||runningCodexTurns(turnId)!==0||externallyRunningCodexTurns()!==0)return defer();
-    const stopped=db.query('SELECT stop_requested_at FROM turns WHERE id=?').get(turnId) as {stop_requested_at:string|null}|null;
-    if(stopped?.stop_requested_at)return defer();
-    const switched=await this.putCodexAccountInUse(target.source,{turnId,operationId:`opening:${turnId}:${claim.dispatch_attempt}`});
-    if(switched.status==='completed')return binding;
-    if(switched.activation?.status==='deferred')return defer();
-    throw new Error(switched.detail??`Codex could not confirm the switch to ${target.label}.`);
+    try {
+      const switched=await this.putCodexAccountInUse(target.source,{turnId,operationId:`opening:${turnId}:${claim.dispatch_attempt}`});
+      if(stop())return 'stopped';
+      if(switched.status==='completed')return binding;
+      if(switched.activation?.status==='deferred')return defer();
+      throw new Error(switched.detail??`Codex could not confirm the switch to ${target.label}.`);
+    } catch (error) {
+      if(stop())return 'stopped';
+      throw error;
+    }
   }
 
   private async runModel(claim:QueuedTurnClaimRow,input:AcceptedSessionInput,session:SessionRow,steeringController:TurnSteeringController,closeSteering:(reason?:Error)=>void,cancellationController:TurnCancellationController,adoption?:Adoption) {
@@ -1792,9 +1807,11 @@ export class SessionExecutionHost {
     if(successor)assertCustodyRunnerBinding(metadata.providerRunner,protectedEndpoint);
     const runnerTarget=successor?protectedEndpoint?.relayRunner??null:chooseTurnRunner(session,metadata);
     let boundAccount:{account:string;home:string|null}|null=adoption?.processor.account??null;
-    const opening=!adoption&&input.kind==='create'&&session.agent_session_uuid===null?metadata.openingAccount:undefined;
+    const body=JSON.parse(input.payload_json),payload=input.kind==='create'?body.firstInput:body;
+    const opening:string|null|undefined=!adoption&&input.kind==='create'?body.openingAccount:undefined;
     if(opening!==undefined&&session.provider_id==='codex'){
       const choice=await this.prepareOpeningCodexAccount(claim,opening,claim.provider_model??metadata.model??null,runnerTarget);
+      if(choice==='stopped'){cancellationController.register(async()=>{});closeSteering();return;}
       if(choice==='queued'){closeSteering();return;}
       boundAccount=choice;
     }
@@ -1849,7 +1866,6 @@ export class SessionExecutionHost {
         :await runnerMachineCall<{cwd:string}>(runnerTarget!,'projects.default',{});
       cwd=resolved.cwd;
     }
-    const body=JSON.parse(input.payload_json),payload=input.kind==='create'?body.firstInput:body;
     const canvasSpeech=!!canvasSpeechContext(input);
     const passiveAttachments=canvasSpeech?this.owner.attachments(passiveContextAttachments(input)):[];
     const attachments=this.owner.attachments([...new Set([...(payload.attachments??[]),...(canvasSpeech?[]:passiveContextAttachments(input))])]);
@@ -2055,6 +2071,7 @@ export class SessionExecutionHost {
         // A runner's agents can reach this owner only over its network entrance, with this run's token.
         ...(onRunner?agentRunEnvironment({turnId:claim.turn_id,sessionId:session.id},process.env,{network:true}):{})},
       ...(boundAccount?{boundAccount}:{}),
+      ...(opening===undefined?{}:{openingAccount:opening}),
       // Admission was recorded when this run first started; taking it back is not a new admission.
       ...(adoption?{adopted:true,beforeProviderAdmission:()=>{}}
         :onRunner

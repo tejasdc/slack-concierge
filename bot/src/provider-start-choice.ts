@@ -161,13 +161,13 @@ export function budgetBriefWithProviderRoom(provider: 'claude-code' | 'codex', n
 /** A stable request ID spreads starts in proportion to verified remaining allowance.
  * The 90% warning is already the reserve boundary: use accounts below it first. */
 export function chooseProviderForNewWork(canStart: (provider: AutomaticProvider) => boolean,
-  choiceKey: string, now = Date.now(), delegatedFrom: 'claude-code' | 'codex' | null = null, smallTask = false): AutomaticProvider {
+  choiceKey: string, now = Date.now(), delegatedFrom: 'claude-code' | 'codex' | null = null, smallTask = false, openingAccountPolicy=false): AutomaticProvider {
   if (!choiceKey) throw new Error('Automatic provider choice needs the accepted action identity.');
   const eligible = (smallTask ? ['claude-code','codex','antigravity'] : ['claude-code','codex']) as AutomaticProvider[];
   const rooms = candidatesForNewWork(now);
   const candidates = eligible.flatMap(provider => {
     if(!canStart(provider))return [];
-    if(provider==='codex'){
+    if(openingAccountPolicy&&provider==='codex'){
       const model=resolveProviderAlias(AUTOMATIC_PROVIDER_ALIASES.codex).model;
       const opening=model&&modelCapacityRefused(provider,model,now)?null:codexOpeningAccount(null,model??null,providerRunnerTarget('codex'),now);
       if(opening)return [{provider,account:opening.label,used:opening.horizon.used,paidCredits:false,

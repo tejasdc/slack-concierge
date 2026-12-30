@@ -67,8 +67,6 @@ export type NativeSessionMetadata = {
   codexLifecycle?:import('./codex-session-lifecycle').CodexSessionLifecycle;
   title?:string; summary?:string; purpose?:string; cwd?:string; additionalDirs?:string[];
   claudeAccount?:string;
-  /** Dispatch policy for the opening request. Null requests automatic account selection. */
-  openingAccount?:string|null;
   /** The account the latest Codex turn ran on (Codex moves its one shared login between accounts). */
   codexAccount?:string;
   /** Fixed before the first provider conversation: this Claude session runs on the Console API credit (claude-api-route.ts). */

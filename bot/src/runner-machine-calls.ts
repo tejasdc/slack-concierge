@@ -76,7 +76,7 @@ function channel(runner: string): Channel {
  * runner's own supervisor wait, so a slow start is answered rather than abandoned.
  */
 export async function runnerMachineCall<T = any>(runner: string, method: string, params: Record<string, unknown>, timeoutMs = CALL_TIMEOUT_MS,
-  observeAnswer?: (identity:RunnerMachineAnswerIdentity|null)=>void): Promise<T> {
+  observeAnswer?: (identity:RunnerMachineAnswerIdentity|null)=>void, beforeSend?:()=>void): Promise<T> {
   const current = channel(runner);
   const id = ++nextId;
   // The answer comes from another process, so the time is awaited, never owner slowness: a project
@@ -92,6 +92,12 @@ export async function runnerMachineCall<T = any>(runner: string, method: string,
     }, timeoutMs);
     current.open.then(() => {
       if (expired) return; // never sent: a late send after the caller gave up would act unseen
+      try { beforeSend?.(); }
+      catch (error) {
+        clearTimeout(timer);
+        reject(new RunnerCallNotSentError(error instanceof Error?error.message:String(error)));
+        return;
+      }
       current.pending.set(id, { method, observeAnswer, resolve, reject, timer });
       try { current.socket.send(JSON.stringify({ id, method, params })); sent=true; }
       catch (error) { current.pending.delete(id); clearTimeout(timer); reject(new RunnerUnreachableError(String(error))); }

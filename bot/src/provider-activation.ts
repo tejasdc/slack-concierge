@@ -105,7 +105,6 @@ function run(command: string, args: string[], timeoutMs: number, environment:Nod
 const LOCAL_CODEX_ACTIVATION_HOLD='codex:local-account-activation';
 function oneCodexRestartAtATime<T>(work: () => Promise<T>): Promise<T> { return withCodexRestartLock(work); }
 
-function activateCodex(excludeTurnId?:number): Promise<ActivationReport> { return oneCodexRestartAtATime(()=>activateCodexNow(excludeTurnId)); }
 async function activateCodexNow(excludeTurnId?:number): Promise<ActivationReport> {
   // New Codex work is held for the few seconds of the restart, and only then is running work
   // counted: counting first left a window in which a turn could be claimed onto a server about to
@@ -449,7 +448,7 @@ async function codexCredentialsAnswer(expectedAccount:string|null):Promise<boole
  * is waiting is in a good state; nothing may take it out of that state on the strength of a
  * file copy.
  */
-async function performActivation(provider: ProviderKey, releasedBy: ReleaseSource, excludeTurnId?:number): Promise<ActivationReport> {
+async function performActivation(provider: ProviderKey, releasedBy: ReleaseSource): Promise<ActivationReport> {
   if (provider === "claude-code") {
     // Every `claude` run reads the credential file at launch, so there is no loaded copy to
     // invalidate — but the file being readable says nothing about it being usable.
@@ -470,24 +469,34 @@ async function performActivation(provider: ProviderKey, releasedBy: ReleaseSourc
     releaseAuthHold(provider, releasedBy);
     return { status: "applied", detail: "Done. This machine is using the new account now." };
   }
-  const report = await activateCodex(excludeTurnId);
-  if(excludeTurnId===undefined)pendingCodexActivation = report.status === "deferred";
-  // Codex only actually changes account when its App Server comes back on the new token, and
-  // a restart that came back healthy says nothing about whether that token renews.
-  if (report.status === "applied") {
-    if(!await codexCredentialsAnswer(currentAccount('codex')?.label??null))return {status:'failed',
-      detail:'Codex restarted, but that account could not sign in from this machine.'};
-    releaseUsageContinuationHolds(provider);
-    releaseUsageHeldWork(provider);
-    if(authHeldInputCount(provider)>0)releaseAuthHold(provider, releasedBy);
-  }
+  return oneCodexRestartAtATime(async()=>{
+    const report=await restartAndProveCodex(currentAccount('codex')?.label??null);
+    pendingCodexActivation=report.status==='deferred';
+    if(report.status==='applied'){
+      releaseUsageContinuationHolds(provider);
+      releaseUsageHeldWork(provider);
+      if(authHeldInputCount(provider)>0)releaseAuthHold(provider,releasedBy);
+    }
+    return report;
+  });
+}
+
+/** The local switch holds the restart lock across credential movement, proof and rollback. */
+export function withLocalCodexAccountSwitch<T>(work:(prove:typeof restartAndProveCodex)=>Promise<T>):Promise<T> {
+  return oneCodexRestartAtATime(()=>work(restartAndProveCodex));
+}
+
+async function restartAndProveCodex(expectedAccount:string|null,excludeTurnId?:number):Promise<ActivationReport> {
+  const report=await activateCodexNow(excludeTurnId);
+  if(report.status==='applied'&&!await codexCredentialsAnswer(expectedAccount))
+    return {status:'failed',detail:'Codex restarted, but that account could not sign in from this machine.'};
   return report;
 }
 
-export function activateCredentials(provider: ProviderKey, releasedBy: ReleaseSource = "owner_signin", excludeTurnId?:number): Promise<ActivationReport> {
+export function activateCredentials(provider: ProviderKey, releasedBy: ReleaseSource = "owner_signin"): Promise<ActivationReport> {
   const existing = activationFlights.get(provider);
   if (existing) return existing;
-  const flight = performActivation(provider, releasedBy, excludeTurnId).finally(() => activationFlights.delete(provider));
+  const flight = performActivation(provider, releasedBy).finally(() => activationFlights.delete(provider));
   activationFlights.set(provider, flight);
   return flight;
 }

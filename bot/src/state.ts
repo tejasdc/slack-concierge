@@ -4251,6 +4251,7 @@ export function retryRunningTurnAfterProviderFailure(input: {
     const turn = db.query(`
       SELECT session_id FROM turns
       WHERE id=? AND status='running' AND owner_instance_id=? AND dispatch_attempt=?
+        AND stop_requested_at IS NULL
         AND NOT EXISTS (SELECT 1 FROM turn_artifact_deliveries WHERE turn_id=turns.id)
         AND NOT EXISTS (
           SELECT 1 FROM turn_artifact_batches
@@ -4279,6 +4280,7 @@ export function retryRunningTurnAfterProviderFailure(input: {
           status_projection_error=NULL, status_projection_next_attempt_ms=0,
           status_projection_parked_at=NULL
       WHERE id=? AND status='running' AND owner_instance_id=? AND dispatch_attempt=?
+        AND stop_requested_at IS NULL
     `).run(
       input.error,
       input.authWait ? 'auth_wait' : input.usageResetUnknown ? 'usage_wait' : 'backoff',
@@ -4576,6 +4578,7 @@ export function parkRunningTurnAfterProviderFailure(input: {
   failureClass: "parked_access" | "parked_terminal" | "parked_ambiguous";
   error: string;
   statusText?: string;
+  cancelOnStop?: boolean;
 }): boolean {
   return db.transaction(() => {
     const boundary = getRunningTurnDispatchBoundary(
@@ -4589,12 +4592,13 @@ export function parkRunningTurnAfterProviderFailure(input: {
     const turn = db.query(`
       SELECT session_id FROM turns
       WHERE id=? AND status='running' AND owner_instance_id=? AND dispatch_attempt=?
+        AND (?=0 OR stop_requested_at IS NULL)
         AND NOT EXISTS (SELECT 1 FROM turn_artifact_deliveries WHERE turn_id=turns.id)
         AND NOT EXISTS (
           SELECT 1 FROM turn_artifact_batches
           WHERE turn_id=turns.id AND status<>'collecting'
         )
-    `).get(input.turnId, input.ownerInstanceId, input.dispatchAttempt) as { session_id: number } | null;
+    `).get(input.turnId, input.ownerInstanceId, input.dispatchAttempt, input.cancelOnStop ? 1 : 0) as { session_id: number } | null;
     if (!turn) return false;
     const changed = db.query(`
       UPDATE turns
@@ -4605,6 +4609,7 @@ export function parkRunningTurnAfterProviderFailure(input: {
           status_projection_error=NULL, status_projection_next_attempt_ms=0,
           status_projection_parked_at=NULL
       WHERE id=? AND status='running' AND owner_instance_id=? AND dispatch_attempt=?
+        AND (?=0 OR stop_requested_at IS NULL)
     `).run(
       input.error,
       input.failureClass,
@@ -4612,6 +4617,7 @@ export function parkRunningTurnAfterProviderFailure(input: {
       input.turnId,
       input.ownerInstanceId,
       input.dispatchAttempt,
+      input.cancelOnStop ? 1 : 0,
     );
     if (changed.changes !== 1) return false;
     queueTurnReactionCleanup(input.turnId);

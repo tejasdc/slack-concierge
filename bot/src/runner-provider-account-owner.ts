@@ -2,7 +2,7 @@
 import { codexAdmissionHeld, codexAdmissionHoldSince, codexAdmissionRecoveryHolds, holdCodexAdmission, openCodexAdmissionKeepingIntent, codexRuntimeMaintenanceReceipt, recordCodexRuntimeMaintenanceProgress } from "./state";
 import { isSharedRuntimeMaintenance, RUNTIME_MAINTENANCE_DRAIN_BOUND_MS } from "./codex-admission-holds";
 import { runningCodexTurns } from "./provider-activation";
-import { runnerMachineCall } from "./runner-machine-calls";
+import { runnerMachineCall, RunnerCallNotSentError } from "./runner-machine-calls";
 import {withCodexRestartLock} from './codex-restart-lock';
 import {externallyRunningCodexTurns} from './provider-activation';
 import {db} from './state';
@@ -24,7 +24,7 @@ async function reconcileActivation(runner:string,account:string,operationId:stri
       // An expired hold (CODEX_RUNNER_HOLD_BOUND_MS) ends this reconciliation; the switch is not retried.
       if(!codexAdmissionRecoveryHolds().some(({recovery})=>recovery.kind==='runner-activation'&&recovery.operationId===operationId))return;
       try{
-        const result=await withCodexRestartLock(()=>runnerMachineCall<any>(runner,"accounts.codex.activate",{account,operationId},130_000));
+        const result=await runnerMachineCall<any>(runner,"accounts.codex.activationStatus",{account,operationId});
         if(terminalActivation(result)){if(activeActivationOperationId===operationId)activeActivationOperationId=null;holdCodexAdmission(`codex:runner-activation:${runner}:${operationId}`,false);return;}
         if(result?.status==='uncertain')return;
       }catch{}
@@ -46,20 +46,32 @@ export async function activateRunnerCodexAccount(runner: string, account: string
   holdCodexAdmission(admissionHolder,true,{kind:'runner-activation',runner,account,operationId});
   try {
     let result:any;
-    try{result=await withCodexRestartLock(async()=>{
-        // Recheck after queueing: an App Server re-home may have held this operation behind it,
-        // and a Mac Codex client can start independently of the owner's turn queue.
+    try {
+      result=await withCodexRestartLock(()=>runnerMachineCall<any>(runner,"accounts.codex.activate",{account,operationId},130_000,undefined,()=>{
+        // The channel may have taken time to open. Check the exact turn and idle
+        // boundary in the same synchronous step that sends the mutating request.
+        if(excludeTurnId!==undefined&&!db.query("SELECT 1 FROM turns WHERE id=? AND status='running' AND stop_requested_at IS NULL").get(excludeTurnId))
+          throw new Error('The opening turn no longer permits the Codex account switch.');
         const running=runningCodexTurns(excludeTurnId),external=externallyRunningCodexTurns();
-        if(running!==0||external!==0)return {status:'deferred',detail:running<0||external<0
+        if(running!==0||external!==0)throw new Error(running<0||external<0
           ?'Codex activity could not be checked, so the runner was left alone.'
-          :'A Codex turn is active on the owner or another Codex client, so the runner was left alone.'};
-        return runnerMachineCall<any>(runner,"accounts.codex.activate",{account,operationId},130_000);
-      });}
+          :'A Codex turn is active on the owner or another Codex client, so the runner was left alone.');
+      }));
+    }
     catch(error){
+      if(error instanceof RunnerCallNotSentError){
+        activeActivationOperationId=null;
+        holdCodexAdmission(admissionHolder,false);
+        return {status:'deferred',detail:error.message};
+      }
       void reconcileActivation(runner,account,operationId);
       return {status:'uncertain',detail:`The runner did not confirm the Codex account switch; new Codex turns remain held while Concierge checks this same operation again. ${error instanceof Error?error.message:String(error)}`};
     }
-    if(result?.status==='deferred'){activeActivationOperationId=null;holdCodexAdmission(admissionHolder,false);return result;}
+    if(result?.status==='deferred'||result?.status==='busy'){
+      activeActivationOperationId=null;
+      holdCodexAdmission(admissionHolder,false);
+      return {...result,status:'deferred'};
+    }
     if(terminalActivation(result)){activeActivationOperationId=null;holdCodexAdmission(admissionHolder,false);return result;}
     // The runner can have restarted its App Server even when the relay answer was lost.
     // Keep admission closed and reconcile this same durable operation id until the runner
