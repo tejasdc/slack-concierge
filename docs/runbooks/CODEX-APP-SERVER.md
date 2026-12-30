@@ -514,3 +514,21 @@ After installation, exercise a marked outside request through `sessions ask
 --outside` and inspect its actual return separately; never start a deployment
 incident just to test repair. Neither this change nor its preflight updates Codex
 or restarts the shared App Server.
+
+## Thread names and the Agents section (ChatGPT app list)
+
+The daemon is enrolled in ChatGPT remote control (Codex Remote), so Tejas's ChatGPT app lists every
+interactive Codex thread it holds, titled by the thread's first message unless the thread has a name.
+Concierge's first message is a machine header, so `bot/src/codex-thread-naming.ts` gives each thread
+Concierge creates a name and files it in the user-visible "Agents" section (found by name through
+`threadSection/list`, created when missing, id cached).
+
+- The name is the session's title, else its one-line summary; never the header. It is set when the
+  thread is bound to its session and again whenever the session's title changes.
+- Best-effort: a failure is logged as `codex_thread_naming_failed` with the thread id and never fails,
+  delays or retries a turn. Only threads of Concierge's own native sessions are touched; Codex Desktop
+  and terminal threads, helper (subAgent) threads, and imported conversations are not. Nothing is
+  archived or deleted.
+- One-time sweep: after startup the owner renames existing titled Concierge Codex threads to their
+  session titles, one at a time, then writes `codex-thread-names-swept` in the state directory. Delete
+  that file to run it again.

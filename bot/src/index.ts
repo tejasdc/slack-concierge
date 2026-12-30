@@ -360,6 +360,7 @@ import {refreshClaudeAccount} from './provider-accounts';
 import {installSessionProjection} from './session-projection';
 import {expireUnreadableReadingItems,fileServiceNotices,settleReadInboxAttention,keepThreadsCurrent,migrateInboxAttention,migrateInboxTopics,reconcileCarriedClosures,reconcileForwardedFinalAnswers,rejoinThreadsSplitAtHandoff,retireTimedRequestPosts,wakeDeferredQuestions,closeQuestionsAnsweredByTodos,warmEntryIndex} from './session-topics';
 import {resolveRetryNotices} from './retry-breaker-notice';
+import {scheduleCodexThreadNameSweep} from './codex-thread-naming';
 import {ownerEventMaxSequence,runStartupCatchUp,runStartupSweep,scheduleSessionPurposeRepair,startDeferredStartupRepairs} from './startup-repairs';
 import {bindCodexProviderSession,CodexSessionObserver} from './codex-session-observer';
 import {ensureSpeechWorker} from './speech-job-supervisor';
@@ -566,6 +567,8 @@ catch(error) {log('error','held_input_receipt_event_backfill_failed',errorFields
 try {log('info','session_purposes_filled',runStartupStep('session_purposes',()=>
   scheduleSessionPurposeRepair(process.env.CONCIERGE_STATE_DIR!)));}
 catch(error) {log('error','session_purposes_fill_failed',errorFields(error));}
+try {scheduleCodexThreadNameSweep(process.env.CONCIERGE_STATE_DIR!);}
+catch(error) {log('warn','codex_thread_name_sweep_not_started',errorFields(error));}
 // Production starts through this path, so the one-time topics migration runs here too; it is
 // guarded by its own event and does nothing once it has run.
 try {runStartupStep('inbox_topics_migration',()=>migrateInboxTopics());} catch(error) {log('error','inbox_topics_migration_failed',errorFields(error));}
