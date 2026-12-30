@@ -198,7 +198,7 @@ import {useCodexResetCredit} from './codex-reset-credit';
 import {storedUsage,withResetAdvice,accountAvailability} from './provider-usage-forecast';
 import {budgetBriefWithProviderRoom} from './provider-start-choice';
 import type {ProviderAuthEphemera} from './provider-auth-ephemera';
-import {MANAGED_CODEX,activateCredentials,claudeAccountWorks,claudeCredentialsAnswer,runningCodexTurns,externallyRunningCodexTurns,withLocalCodexAccountSwitch,releaseAuthHold,retainLocalCodexRollback,LOCAL_CODEX_SWITCH_HOLD,type ActivationReport} from './provider-activation';
+import {MANAGED_CODEX,activateCredentials,claudeAccountWorks,claudeCredentialsAnswer,runningCodexTurns,externallyRunningCodexTurns,withLocalCodexAccountSwitch,releaseAuthHold,retainLocalCodexRollback,retainedLocalCodexRollback,LOCAL_CODEX_ROLLBACK_HOLD,type ActivationReport} from './provider-activation';
 import {resumeBlockedParkedHeadTurns,releaseAuthHeldWork,observeExecutionChanges,executionChanged} from './state';
 import {activateRunnerCodexAccount} from './runner-provider-account-owner';
 import {noticeTime,publishProviderFreeNotice} from './provider-free-notice';
@@ -1043,14 +1043,14 @@ export class SessionExecutionHost {
       }finally{this.codexSwitching=false;}
     }
     if(this.codexSwitching)return deferred('Another Codex switch is still finishing on this machine.');
-    if(opening&&codexAdmissionHoldSince(LOCAL_CODEX_SWITCH_HOLD)!==null)
+    if(opening&&codexAdmissionHoldSince(LOCAL_CODEX_ROLLBACK_HOLD)!==null)
       return deferred('Codex is still confirming the previous account switch.');
     const busy=()=>runningCodexTurns(opening?.turnId)!==0||externallyRunningCodexTurns()!==0;
     if(busy())return deferred('Codex is working on this machine. The switch can run after that work finishes.');
     const releaseSavedLogin=beginCodexAccountSwitch();
     if(!releaseSavedLogin)return deferred('A saved Codex login is being renewed. The switch can run after that reading finishes.');
     this.codexSwitching=true;
-    const holder=LOCAL_CODEX_SWITCH_HOLD;
+    const holder='codex:local-account-switch-in-progress';
     try {
       holdCodexAdmission(holder,true);
       return await withLocalCodexAccountSwitch(prove=>{
@@ -1059,22 +1059,37 @@ export class SessionExecutionHost {
         return this.moveCodexAndProve(source,prove,opening?.turnId);
       });
     } finally {
-      if(codexAdmissionHoldSince(holder)===null)holdCodexAdmission(holder,false);
+      holdCodexAdmission(holder,false);
       this.codexSwitching=false;
       releaseSavedLogin();
     }
   }
   private async moveCodexAndProve(source:string,prove:(account:string,excludeTurnId?:number,restoring?:boolean)=>Promise<ActivationReport>,excludeTurnId?:number):Promise<ProviderAuthRefreshResult>{
-    const move=moveCodexAccountIntoUse(source);
+    const original=localCodexAccount()?.label??null;
+    let move:ReturnType<typeof moveCodexAccountIntoUse>;
+    try { move=moveCodexAccountIntoUse(source); }
+    catch(error){
+      if((localCodexAccount()?.label??null)!==original)retainLocalCodexRollback(original);
+      throw error;
+    }
     let activation:ActivationReport;
     try { activation=await prove(move.incoming.label,excludeTurnId); }
     catch(error){ log('warn','auth_activation_failed',{provider:'codex',...errorFields(error)}); activation={status:'failed',detail:''}; }
+    if(localCodexAccount()?.label!==move.incoming.label){
+      retainLocalCodexRollback(move.outgoing?.label??null);
+      return {status:'failed',detail:'The Codex login on disk changed during the switch. New Codex work remains held while Concierge checks it.'};
+    }
     if(activation.status==='applied'){
       // See putCodexAccountInUse's runner branch for the full rationale. The actor
       // owns the authoritative identity write; `move.incoming` is the Codex account
       // whose credential was just moved into use on this machine.
-      await accountStateActor.operatorSwitched('codex',{id:move.incoming.id,label:move.incoming.label});
-      if(codexAdmissionHoldSince(LOCAL_CODEX_SWITCH_HOLD)!==null)holdCodexAdmission(LOCAL_CODEX_SWITCH_HOLD,false);
+      try { await accountStateActor.operatorSwitched('codex',{id:move.incoming.id,label:move.incoming.label}); }
+      catch(error){
+        retainLocalCodexRollback(move.outgoing?.label??null);
+        move.undo();
+        throw error;
+      }
+      if(retainedLocalCodexRollback())holdCodexAdmission(LOCAL_CODEX_ROLLBACK_HOLD,false);
       releaseUsageContinuationHolds('codex');
       releaseAuthHold('codex','owner_signin');
       releaseUsageHeldWork('codex','owner_switch');
@@ -1090,9 +1105,11 @@ export class SessionExecutionHost {
     const diskRestored=(localCodexAccount()?.label??null)===previous;
     if(activation.status==='deferred'&&diskRestored)return {status:'failed',detail:activation.detail,activation};
     if(!diskRestored)retainLocalCodexRollback(previous);
-    const back=previous&&diskRestored?await prove(previous,excludeTurnId,true).catch(()=>null):null;
-    if(back?.status==='applied'){
-      holdCodexAdmission(LOCAL_CODEX_SWITCH_HOLD,false);
+    const required=retainedLocalCodexRollback()?.account;
+    const back=previous&&diskRestored&&previous===required?await prove(previous,excludeTurnId,true).catch(()=>null):null;
+    if(back?.status==='applied'&&localCodexAccount()?.label===previous
+      &&retainedLocalCodexRollback()?.account===previous){
+      holdCodexAdmission(LOCAL_CODEX_ROLLBACK_HOLD,false);
       return {status:'failed',needsSignIn:true,detail:`Codex could not confirm ${move.incoming.label}. It is back on ${previous}.`};
     }
     log('warn','codex_account_rollback_unconfirmed',{disk_restored:diskRestored,previous_answered:false});
@@ -1197,7 +1214,7 @@ export class SessionExecutionHost {
    */
   // A signed-out account in use moves the same way (2026-12-20).
   private async moveCodexOffSpentAccount():Promise<void>{
-    if(this.codexSwitching||codexAdmissionHoldSince(LOCAL_CODEX_SWITCH_HOLD)!==null||runningCodexTurns()!==0)return;
+    if(this.codexSwitching||codexAdmissionHoldSince(LOCAL_CODEX_ROLLBACK_HOLD)!==null||runningCodexTurns()!==0)return;
     const target=codexAccountWithRoomWhileInUseIsSpent();
     if(!target||codexMoveRecentlyRefused(target.label))return;
     log('info','codex_account_move_started',{reason:target.inUseSignedOut?'in_use_account_cannot_work':'in_use_account_spent'});

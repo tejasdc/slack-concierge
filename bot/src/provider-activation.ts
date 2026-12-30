@@ -8,7 +8,7 @@ import { basename, dirname, join } from "node:path";
 import { forgetAccountFiles } from "./account-files-memo";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, watch, type FSWatcher } from "node:fs";
 import { authHeldInputCount, codexAdmissionHeld, codexAdmissionRecoveryHolds, db, expireCodexRunnerHolds, holdCodexAdmission, observeExecutionChanges, releaseAuthHeldWork, turnStopWasRequested } from "./state";
-import { log } from "./log";
+import { log, errorFields } from "./log";
 import { SMALLEST_CLAUDE_MODEL } from "./aliases";
 import { releaseUsageHeldWork } from "./provider-usage";
 import { releaseUsageContinuationHolds } from "./state";
@@ -104,16 +104,17 @@ function run(command: string, args: string[], timeoutMs: number, environment:Nod
 // One Codex restart at a time: a switch that arrives during a replacement waits for it and then
 // restarts onto its own account, rather than sharing a result that loaded the old one.
 const LOCAL_CODEX_ACTIVATION_HOLD='codex:local-account-activation';
-export const LOCAL_CODEX_SWITCH_HOLD='codex:local-account-switch-proof';
+export const LOCAL_CODEX_ROLLBACK_HOLD='codex:local-account-switch-proof';
 
-function retainedLocalCodexRollback() {
-  if(!codexAdmissionHeld(LOCAL_CODEX_SWITCH_HOLD))return null;
-  const recovery=codexAdmissionRecoveryHolds().find(row=>row.holder===LOCAL_CODEX_SWITCH_HOLD)?.recovery;
+export function retainedLocalCodexRollback() {
+  if(!codexAdmissionHeld(LOCAL_CODEX_ROLLBACK_HOLD))return null;
+  const recovery=codexAdmissionRecoveryHolds().find(row=>row.holder===LOCAL_CODEX_ROLLBACK_HOLD)?.recovery;
   return recovery?.kind==='local-account-rollback'?recovery:null;
 }
 
 export function retainLocalCodexRollback(account:string|null):void {
-  holdCodexAdmission(LOCAL_CODEX_SWITCH_HOLD,true,{kind:'local-account-rollback',account});
+  if(!retainedLocalCodexRollback())
+    holdCodexAdmission(LOCAL_CODEX_ROLLBACK_HOLD,true,{kind:'local-account-rollback',account});
 }
 
 function codexRestartDeferral(excludeTurnId?:number,restoring=false):ActivationReport|null {
@@ -492,12 +493,12 @@ async function performActivation(provider: ProviderKey, releasedBy: ReleaseSourc
     const explicitSignIn=releasedBy==='owner_signin'&&!!local;
     if(rollback&&!explicitSignIn&&(!rollback.account||rollback.account!==local?.label))
       return {status:'failed',detail:'The previous Codex login is not confirmed on disk; admission remains held.'};
-    const report=rollback?.account&&local?.label===rollback.account&&await codexCredentialsAnswer(rollback.account,false)
-      ?{status:'applied' as const,detail:'The App Server confirmed the previous Codex account.'}
-      :await restartAndProveCodex(local?.label??null);
+    const report=await restartAndProveCodex(local?.label??null);
     pendingCodexActivation=report.status==='deferred';
     if(report.status==='applied'){
-      if(rollback)holdCodexAdmission(LOCAL_CODEX_SWITCH_HOLD,false);
+      if(localCodexAccount()?.label!==local?.label)
+        return {status:'failed',detail:'The Codex login on disk changed while the App Server was being confirmed.'};
+      if(rollback)holdCodexAdmission(LOCAL_CODEX_ROLLBACK_HOLD,false);
       releaseUsageContinuationHolds(provider);
       releaseUsageHeldWork(provider);
       if(authHeldInputCount(provider)>0)releaseAuthHold(provider,releasedBy);
@@ -516,6 +517,19 @@ async function restartAndProveCodex(expectedAccount:string|null,excludeTurnId?:n
   if(report.status==='applied'&&!await codexCredentialsAnswer(expectedAccount))
     return {status:'failed',detail:'Codex restarted, but that account could not sign in from this machine.'};
   return report;
+}
+
+/** Recovery of an admission fence does not attest renewal or release a usage hold. */
+function reconcileLocalCodexRollback():Promise<void> {
+  return oneCodexRestartAtATime(async()=>{
+    const expected=retainedLocalCodexRollback()?.account;
+    if(!expected||localCodexAccount()?.label!==expected)return;
+    const matches=await codexCredentialsAnswer(expected,false);
+    if(localCodexAccount()?.label!==expected)return;
+    if(!matches&&(await restartAndProveCodex(expected)).status!=='applied')return;
+    if(localCodexAccount()?.label===expected&&retainedLocalCodexRollback()?.account===expected)
+      holdCodexAdmission(LOCAL_CODEX_ROLLBACK_HOLD,false);
+  });
 }
 
 export function activateCredentials(provider: ProviderKey, releasedBy: ReleaseSource = "owner_signin"): Promise<ActivationReport> {
@@ -540,8 +554,7 @@ export function watchAuthHeldCredentials(): () => void {
     if(!interval){interval=setInterval(()=>{for(const provider of providers)check(provider,"interval");},180_000);interval.unref?.();}
   };
   const check=(provider:ProviderKey,source:ReleaseSource)=>{
-    if(stopped||checking.has(provider)||(!authHeldInputCount(provider)
-      &&!(provider==='codex'&&(pendingCodexActivation||retainedLocalCodexRollback()))))return;
+    if(stopped||checking.has(provider)||(!authHeldInputCount(provider)&&!(provider==='codex'&&pendingCodexActivation)))return;
     checking.add(provider);
     const runner=providerRunnerTarget(provider);
     const work=runner?checkRunnerAuthHeld(provider,runner,source):activateCredentials(provider,source);
@@ -605,7 +618,15 @@ export function watchAuthHeldCredentials(): () => void {
     }).catch(error=>log('error','codex_admission_hold_expiry_failed',{error:String(error)}));
   };
   expireRunnerHolds();
-  const holdExpiry=setInterval(()=>{expireRunnerHolds();if(retainedLocalCodexRollback())check('codex','interval');},30_000);
+  let confirmingLocalRollback=false;
+  const confirmLocalRollback=()=>{
+    if(stopped||confirmingLocalRollback||!retainedLocalCodexRollback())return;
+    confirmingLocalRollback=true;
+    void reconcileLocalCodexRollback().catch(error=>log('error','codex_local_rollback_recovery_failed',errorFields(error)))
+      .finally(()=>{confirmingLocalRollback=false;});
+  };
+  confirmLocalRollback();
+  const holdExpiry=setInterval(()=>{expireRunnerHolds();confirmLocalRollback();},30_000);
   const durableCodexHolds=codexAdmissionRecoveryHolds();
   if(durableCodexHolds.some(({recovery})=>recovery.kind==='runner-rehome'))pendingCodexRepair=true;
   void import('./runner-provider-account-owner').then(module=>module.resumeRunnerCodexAdmissionHolds())
@@ -615,7 +636,8 @@ export function watchAuthHeldCredentials(): () => void {
     void import('./runner-provider-account-owner').then(module=>module.resumeRunnerCodexRuntimeMaintenance())
       .catch(error=>log('error','codex_runtime_maintenance_recovery_failed',{error:String(error)}));
     updateInterval();
-    if((pendingCodexActivation||retainedLocalCodexRollback())&&runningCodexTurns()===0)check('codex','turn_finished');
+    if(pendingCodexActivation&&runningCodexTurns()===0)check('codex','turn_finished');
+    confirmLocalRollback();
     if(pendingCodexRepair && runningCodexTurns()===0)repair();
   });
   for(const provider of providers)check(provider,'startup');
