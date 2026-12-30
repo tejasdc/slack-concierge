@@ -53,10 +53,22 @@ export function authorCorrection(inputId:string):AuthorCorrection|null {
 }
 /** Tejas's own words: recorded as human and not corrected to the agent that posted them. */
 export const humanAuthored=(input:Pick<AcceptedSessionInput,'id'|'origin'>)=>input.origin==='human'&&!authorCorrection(input.id);
+/** Read the launch fact for this exact input, including older events without an input ID. */
+export function requestLaunchAccount(input: AcceptedSessionInput|null): string|null {
+  if(!input||input.turn_id===null)return null;
+  const row=db.query(`SELECT payload_json FROM session_owner_events INDEXED BY session_owner_events_turn_kind
+    WHERE turn_id=? AND kind='account' AND session_id=? AND (input_id=? OR input_id IS NULL)
+    ORDER BY sequence DESC LIMIT 1`).get(input.turn_id,input.session_id,input.id) as {payload_json:string}|null;
+  const account=row?JSON.parse(row.payload_json).account:null;
+  return typeof account==='string'?account:null;
+}
+
 export type NativeSessionMetadata = {
   codexLifecycle?:import('./codex-session-lifecycle').CodexSessionLifecycle;
   title?:string; summary?:string; purpose?:string; cwd?:string; additionalDirs?:string[];
   claudeAccount?:string;
+  /** Dispatch policy for the opening request. Null requests automatic account selection. */
+  openingAccount?:string|null;
   /** The account the latest Codex turn ran on (Codex moves its one shared login between accounts). */
   codexAccount?:string;
   /** Fixed before the first provider conversation: this Claude session runs on the Console API credit (claude-api-route.ts). */

@@ -755,6 +755,25 @@ For Claude, the account is decided **fresh at every dispatch**:
    anyway. `provider-account-choice.ts` carries this rule.
 6. Nothing is ever swapped underneath a running process. The choice happens at dispatch.
 
+### New request account choice
+
+For a new Claude or Codex session started by an ordinary agent request, a
+verified login and fresh room in every applicable allowance window qualify the
+account for selection. Among eligible accounts, Concierge favors the latest
+projected interruption. A weekly window that replenishes before its projected
+exhaustion creates no predicted interruption. When forecasts do not distinguish
+accounts, measured weekly room and the next reset break ties. Claude launches
+from the chosen account's own home on the execution host. Codex uses the shared
+App Server and moves that login through the existing guarded switch at an idle
+boundary. The request remains queued if another Codex turn is still active.
+
+A caller can name the first account explicitly. Its opening turn must use that
+account, and an unavailable account produces a refusal instead of substituting
+another. Subsequent turns use ordinary dispatch. Selection doesn't spend reset
+credits. The worker's request receipt reads the account recorded for that exact
+turn at launch, so a later conversation turn or account change cannot rewrite
+the receipt.
+
 For Codex, every turn uses the shared App Server. A banked turn can select only its currently
 signed-in account; other Codex accounts still have usage readings and can be selected through
 Accounts, which moves the login after running turns finish. There is no per-turn Codex home.

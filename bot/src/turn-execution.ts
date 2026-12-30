@@ -16,7 +16,7 @@ import {warmClaudeAccount} from './prompt-cache-lifetime';
 import {yieldBankedTurn} from './saved-work';
 import {recordSessionEvent,sessionMetadata,updateSessionMetadata} from './session-inputs';
 import {dispatchModelForTurn} from './astra-turn-gate';
-import {codexRelayRunner} from './codex-app-server-client';
+import {codexRelayRunner,sharedCodexAppServerClient} from './codex-app-server-client';
 import {runnerMachineCall} from './runner-machine-calls';
 import {claudeAccountSelection} from './provider-account-selection';
 import {holdsInbox} from './inbox-session-pin';
@@ -754,7 +754,8 @@ export async function executeAgentTurn(input: TurnExecutionInput): Promise<TurnE
           selectionRevision:sessionMetadata(input.session).claudeSelectionRevision??0}:null)
       :input.boundAccount?{...input.boundAccount,because:'spending-this-window' as const,expected:input.boundAccount.account,selectionRevision:sessionMetadata(input.session).claudeSelectionRevision??0}
         :claudeApiRoute?null:(()=>{
-          try{return chooseClaudeDispatch(previousClaudeAccount,sessionMetadata(input.session).claudeSelectionRevision??0,input.turnId,claudeLaunchModel,warmClaudeCacheAccount,remoteClaudeRunner);}
+          try{return chooseClaudeDispatch(previousClaudeAccount,sessionMetadata(input.session).claudeSelectionRevision??0,input.turnId,claudeLaunchModel,warmClaudeCacheAccount,remoteClaudeRunner,undefined,
+            input.session.agent_session_uuid===null&&sessionMetadata(input.session).openingAccount===null);}
           catch(error){
             // Every subscription account is out of room: a new conversation spends the API credit instead of waiting.
             if(error instanceof ProviderDispatchError&&error.message==='Every available Claude account is out of room.'
@@ -789,7 +790,7 @@ export async function executeAgentTurn(input: TurnExecutionInput): Promise<TurnE
         if (boundLabel && refused === boundLabel) {
           throw new ProviderDispatchError({failureClass:'retryable',terminalConfirmed:false,
             ...(validation?.resolution==='missing'?{signInRequired:{account:refused}}:{}),
-            message:`Runner ${remoteClaudeRunner} cannot resolve banked Claude account ${refused} (${validation?.resolution??'unknown'}); the turn is held for its own window until its sign-in is restored.`});
+            message:`Runner ${remoteClaudeRunner} cannot resolve required Claude account ${refused} (${validation?.resolution??'unknown'}); the turn is held until its sign-in is restored.`});
         }
         // Finding 2: pass the full excluded set to the helper, not just the most-recent
         // refusal. Without this the helper could cycle A→B→A→B and leave the loop on an
@@ -835,18 +836,23 @@ export async function executeAgentTurn(input: TurnExecutionInput): Promise<TurnE
       const metadata=sessionMetadata(input.session);
       const runner=metadata.providerAccount!==undefined
         ?metadata.providerRunner??null:codexRelayRunner();
-      let identity:{label:string}|null=metadata.providerAccount!==undefined
-        ?{label:metadata.providerAccount}
+      let identity:{label:string}|null=input.adopted&&metadata.codexAccount
+        ?{label:metadata.codexAccount}
         :runner?null:currentAccount('codex');
-      if(runner&&metadata.providerAccount===undefined&&!input.adopted){
-        try{identity=await runnerMachineCall<{id:string;label:string}|null>(runner,'accounts.identity',{provider:'codex'});}
-        catch(error){
+      if(!input.adopted&&!metadata.outside&&(input.boundAccount||runner)){
+        try {
+          const answer=await sharedCodexAppServerClient().request('account/read',{refreshToken:false},{requestTimeoutMs:20_000});
+          identity=typeof answer?.account?.email==='string'?{label:answer.account.email}:null;
+        } catch {
           throw new ProviderDispatchError({failureClass:'retryable',terminalConfirmed:false,accountReadingWait:true,
-            message:`Runner ${runner} could not read its Codex account before this turn started: ${error instanceof Error?error.message:String(error)}`});
+            message:'The running Codex App Server could not confirm its account before dispatch.'});
         }
       }
+      if(!input.adopted&&input.boundAccount&&identity?.label!==input.boundAccount.account)
+        throw new ProviderDispatchError({failureClass:'retryable',terminalConfirmed:false,
+          message:`Codex did not confirm the required account ${input.boundAccount.account} before dispatch.`});
       runningCodexAccount=identity?.label??null;
-      runningCodexRunner=metadata.providerAccount!==undefined?metadata.providerRunner??null:runner;
+      runningCodexRunner=runner;
     }
     const remoteProviderRunner=remoteClaudeRunner;
     runningClaudeHome=remoteProviderRunner||claudeApiRoute?null:claudeChoice?.home??null;
@@ -977,7 +983,7 @@ export async function executeAgentTurn(input: TurnExecutionInput): Promise<TurnE
               const providerRunner=input.providerEnvironment?.CONCIERGE_PROVIDER_RUNNER?.trim()||null;
               updateSessionMetadata(input.session.id,{providerAccount:runningClaudeAccount,providerRunner});
             }
-            recordSessionEvent({eventId:`claude-account:${input.turnId}:${dispatchAttempt}`,sessionId:input.session.id,turnId:input.turnId,
+            recordSessionEvent({eventId:`claude-account:${input.turnId}:${dispatchAttempt}`,sessionId:input.session.id,inputId:input.inputId,turnId:input.turnId,
               kind:'account',payload:{account:runningClaudeAccount,
                 ...(claudeChoice?{because:claudeChoice.because,expected:claudeChoice.expected}:{})}});
           } catch(error){log('warn','claude_account_record_failed',{turn_id:input.turnId,...errorFields(error)});}
@@ -992,7 +998,7 @@ export async function executeAgentTurn(input: TurnExecutionInput): Promise<TurnE
             const changed=sessionMetadata(input.session).codexAccount!==runningCodexAccount;
             if(changed||birth)updateSessionMetadata(input.session.id,{codexAccount:runningCodexAccount,
               ...(birth?{providerAccount:runningCodexAccount,providerRunner:runningCodexRunner}:{})});
-            recordSessionEvent({eventId:`provider-account:${input.turnId}:${dispatchAttempt}`,sessionId:input.session.id,turnId:input.turnId,
+            recordSessionEvent({eventId:`provider-account:${input.turnId}:${dispatchAttempt}`,sessionId:input.session.id,inputId:input.inputId,turnId:input.turnId,
               kind:'account',payload:{provider:'codex',account:runningCodexAccount,runner:runningCodexRunner}});
           }catch(error){log('warn','provider_account_record_failed',{turn_id:input.turnId,...errorFields(error)});}
         }
@@ -1001,7 +1007,7 @@ export async function executeAgentTurn(input: TurnExecutionInput): Promise<TurnE
           try{
             updateSessionMetadata(input.session.id,{providerAccount:runningGoogleAccount,
               providerRunner:remoteGoogleRunner??null});
-            recordSessionEvent({eventId:`provider-account:${input.turnId}:${dispatchAttempt}`,sessionId:input.session.id,turnId:input.turnId,
+            recordSessionEvent({eventId:`provider-account:${input.turnId}:${dispatchAttempt}`,sessionId:input.session.id,inputId:input.inputId,turnId:input.turnId,
               kind:'account',payload:{provider:'antigravity',account:runningGoogleAccount,runner:remoteGoogleRunner}});
           }catch(error){log('warn','provider_account_record_failed',{turn_id:input.turnId,...errorFields(error)});}
         }

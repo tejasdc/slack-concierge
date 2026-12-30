@@ -1816,12 +1816,17 @@ export class SessionOwner {
   }
   /** Called only inside the communication owner's source-validated request transaction. */
   /** A peer instance's request has no local source input; its scope names the peer and the remote input instead. */
-  createRequestTarget(input:{sourceInputId?:string;sourceRunId?:string;scope?:string;requestId:string;provider:string;effort?:string;escalationReason?:string;attestedHumanModel?:string;project?:string;projectLocation?:{name:string;path:string;cwd:string;runner:string|null};title?:string;summary?:string;smallTask?:boolean;outside?:boolean;onRunner?:boolean;standingRole?:StandingAgentRole;implementation?:boolean;codexNativeTestFaultDeadlineMs?:number;firstInput:{text:string;machineNeed?:import('./machine-need').MachineNeed;attachments?:string[]};saved?:{kind:'scheduled'|'banked';atMs?:number;expiresAtMs?:number;repeatEveryMs?:number;daily?:{time:string;timeZone:string};quietOnly?:boolean}}) {
+  createRequestTarget(input:{sourceInputId?:string;sourceRunId?:string;scope?:string;requestId:string;provider:string;account?:string;effort?:string;escalationReason?:string;attestedHumanModel?:string;project?:string;projectLocation?:{name:string;path:string;cwd:string;runner:string|null};title?:string;summary?:string;smallTask?:boolean;outside?:boolean;onRunner?:boolean;standingRole?:StandingAgentRole;implementation?:boolean;codexNativeTestFaultDeadlineMs?:number;firstInput:{text:string;machineNeed?:import('./machine-need').MachineNeed;attachments?:string[]};saved?:{kind:'scheduled'|'banked';atMs?:number;expiresAtMs?:number;repeatEveryMs?:number;daily?:{time:string;timeZone:string};quietOnly?:boolean}}) {
     const title=normalizeSessionTitle(input.title);
     const source=input.sourceInputId?getAcceptedSessionInput(input.sourceInputId):null;
     const sourceProvider=source&&getSessionById(source.session_id)?.provider_id;
     const delegatedFrom=sourceProvider==='claude-code'||sourceProvider==='codex'?sourceProvider:null;
     const selected=this.requestTarget({...input,choiceKey:input.requestId},delegatedFrom);
+    const accountPolicy=(selected.provider==='codex'||selected.provider==='claude-code')
+      &&!input.outside&&!input.saved&&!input.standingRole&&input.codexNativeTestFaultDeadlineMs===undefined;
+    if(input.account!==undefined&&(!accountPolicy||input.provider==='auto'||typeof input.account!=='string'
+      ||!input.account.trim()||input.account!==input.account.trim()||input.account.length>254))
+      throw new SessionOwnerError('Name an exact account on an ordinary new Claude or Codex request with a provider.',400,'REQUEST_ACCOUNT_INVALID');
     if(input.codexNativeTestFaultDeadlineMs!==undefined){
       if(selected.provider!=='codex'||!Number.isSafeInteger(input.codexNativeTestFaultDeadlineMs)||input.codexNativeTestFaultDeadlineMs<=Date.now()
         ||input.outside||input.onRunner||input.saved||input.standingRole||input.implementation||!input.sourceInputId||!input.sourceRunId)
@@ -1848,6 +1853,7 @@ export class SessionOwner {
     const humanProviderChoice=input.provider!=='auto'&&input.provider!=='chatgpt'&&humanChoseProvider(input.sourceInputId,selected.provider);
     const {provider,...metadata}={...selected,...(humanThinkingChoice&&selected.model?{explicitThinkingModelChoice:selected.model}:{}),
       ...(humanThinkingChoice||humanProviderChoice?{providerChosenBy:'tejas' as const}:{}),...(input.outside?{outside:true}:{}),...(input.onRunner?{onRunner:true}:{}),
+      ...(accountPolicy?{openingAccount:input.account??null}:{}),
       ...(input.implementation?{implementationFor:{requestId:input.requestId,sourceInputId:input.sourceInputId}}:{})};
     if(input.standingRole){
       assertStandingAgentPlacement(this.defaultCwd,input.standingRole,metadata as NativeSessionMetadata);

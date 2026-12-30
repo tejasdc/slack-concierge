@@ -28,7 +28,7 @@ import {movedRequestSources,peerDeliveryTransfers,proposePeerHandoff,supersededB
 import {peerWatchWaitEvidence,type WaitWatch,type WatchWait} from './request-standing';
 import {WATCH_GAP_MS} from './watch-observation';
 import {PEER_HANDOFF_ROUTE,PEER_HANDOFF_SCOPE,peerHandoffSource,readPeerHandoffProposal,type HandoffSelection,type PeerHandoffProposal} from './peer-handoff-proposal';
-import {acceptedInputForTurn,carryingTurn,enqueueSessionInput,getAcceptedSessionInput,handedToARun, withdrawUnstartedServiceInput,humanAuthored,isInferredFinal,nativeRunId,recordSessionEvent,recoverUnsentSteeredInput,retainSessionInput,sessionInputProvenance,sessionMetadata,stablePayload,updateSessionMetadata} from './session-inputs';
+import {requestLaunchAccount,acceptedInputForTurn,carryingTurn,enqueueSessionInput,getAcceptedSessionInput,handedToARun, withdrawUnstartedServiceInput,humanAuthored,isInferredFinal,nativeRunId,recordSessionEvent,recoverUnsentSteeredInput,retainSessionInput,sessionInputProvenance,sessionMetadata,stablePayload,updateSessionMetadata} from './session-inputs';
 import {heldRequestNotice,inputHold,readInputExecution,resolveSessionAddress,sessionAddress,SessionOwnerError,type SessionOwner} from './session-owner';
 import {log,errorFields} from './log';
 import {deliverRequestReminder} from './request-reminder-carrier';
@@ -1050,7 +1050,7 @@ export class SessionPeers {
   }
   private presentedSession(peer:string,remote:string){return receiveSessionFromPeer(remote,peer,this.self);}
   private presentedAddress(peer:string,address:string){return address.startsWith('session:')?`${peer}/${address}`:address;}
-  async ask(actor:PeerActor|ContextPeerActor,input:{peer:string;action_id:string;address?:string;provider?:string;effort?:string;escalationReason?:string;purpose?:'research'|'design-critique'|'design-review';providerReason?:string;project?:string;title?:string;summary?:string;text:string;
+  async ask(actor:PeerActor|ContextPeerActor,input:{peer:string;action_id:string;address?:string;provider?:string;account?:string;effort?:string;escalationReason?:string;purpose?:'research'|'design-critique'|'design-review';providerReason?:string;project?:string;title?:string;summary?:string;text:string;
     originalRequestText?:string;
     transcriptReview?:TranscriptReview;
     responseMode?:'context';contextPayload?:Record<string,any>;contextOperationPayload?:Record<string,any>;
@@ -1065,7 +1065,7 @@ export class SessionPeers {
     const client=this.client(input.peer);
     const effect=input.requestedEffect??'informational';
     const prior=()=>db.query('SELECT * FROM session_peer_requests WHERE source_input_id=? AND action_id=?').get(actor.inputId,input.action_id) as PeerRequestRow|null;
-    const encode=(taskRef:ChatGptTask|null)=>JSON.stringify({peer:input.peer,...(input.responseMode==='context'?{responseMode:'context',contextPayload:input.contextPayload,...(input.contextOperationPayload?{contextOperationPayload:input.contextOperationPayload,contextOperationId:`context-operation:${requestIdFor(actor.inputId,input.action_id)}`}:{})}: {answerGuaranteeVersion:1}),...(input.provider?{provider:input.provider}:{address:input.address}),...(input.title===undefined?{}:{title:input.title}),...(input.summary===undefined?{}:{summary:input.summary}),text:input.text,
+    const encode=(taskRef:ChatGptTask|null)=>JSON.stringify({peer:input.peer,...(input.responseMode==='context'?{responseMode:'context',contextPayload:input.contextPayload,...(input.contextOperationPayload?{contextOperationPayload:input.contextOperationPayload,contextOperationId:`context-operation:${requestIdFor(actor.inputId,input.action_id)}`}:{})}: {answerGuaranteeVersion:1}),...(input.provider?{provider:input.provider}:{address:input.address}),...(input.title===undefined?{}:{title:input.title}),...(input.summary===undefined?{}:{summary:input.summary}),...(input.account===undefined?{}:{account:input.account}),text:input.text,
       ...(input.effort===undefined?{}:{effort:input.effort}),...(input.escalationReason===undefined?{}:{escalationReason:input.escalationReason}),...(input.purpose===undefined?{}:{purpose:input.purpose}),...(input.providerReason===undefined?{}:{providerReason:input.providerReason}),...(input.project===undefined?{}:{project:input.project}),...(input.files===undefined?{}:{files:input.files}),
       ...(input.originalRequestText===undefined?{}:{originalRequestText:input.originalRequestText}),
       ...(input.transcriptReview?{transcriptReview:input.transcriptReview}:{}),
@@ -1173,7 +1173,7 @@ export class SessionPeers {
       ...(humanModelChoices.length?{humanModelChoices}:{}),
       ...(humanProviderChoices.length?{humanProviderChoices}:{}),
       ...(humanChatGptEfforts.length?{humanChatGptEfforts}:{}),
-      ...(input.provider?{provider:input.provider,...(input.effort===undefined?{}:{effort:input.effort}),...(input.escalationReason===undefined?{}:{escalationReason:input.escalationReason}),...(humanModelChoice?{humanModelChoice:selectedModel}:{}),...(input.project===undefined?{}:{project:input.project}),...(input.title===undefined?{}:{title:input.title}),...(input.summary===undefined?{}:{summary:input.summary})}:{address:input.address}),
+      ...(input.provider?{provider:input.provider,...(input.account===undefined?{}:{account:input.account}),...(input.effort===undefined?{}:{effort:input.effort}),...(input.escalationReason===undefined?{}:{escalationReason:input.escalationReason}),...(humanModelChoice?{humanModelChoice:selectedModel}:{}),...(input.project===undefined?{}:{project:input.project}),...(input.title===undefined?{}:{title:input.title}),...(input.summary===undefined?{}:{summary:input.summary})}:{address:input.address}),
       text,message:input.text,requestedEffect:effect,...(input.purpose?{purpose:input.purpose}:{}),...(input.providerReason?{providerReason:input.providerReason}:{}),...(input.machineNeed?{machineNeed:input.machineNeed}:{}),...(input.forwardedReply?{forwardedReply:input.forwardedReply,...(input.forwardedReply.follower?{follower:true,promptAnswer:false}:{promptAnswer:true})}:{}),
       ...(input.originalRequestText===undefined?{}:{originalRequestText:input.originalRequestText}),
       ...(input.transcriptReview?{transcriptReview:input.transcriptReview}:{}),
@@ -1239,11 +1239,12 @@ export class SessionPeers {
     const remote=row.remote_status_json?JSON.parse(row.remote_status_json):null;
     const remoteCheck=remote?peerRequestStatus(remote,{requestId:row.request_id,...peerStatusRecipient(row,remote),requestedEffect:JSON.parse(row.payload_json).requestedEffect}):null;
     const execution=remote?.execution;
+    const account=remoteCheck?.status&&typeof remote.account==='string'?remote.account:null;
     const queued=row.status==='queued_offline';
     return {request_id:row.request_id,status:row.status,outcome:row.outcome,peer:row.peer,source_session_id:`concierge:${row.source_session_id}`,
       availability:queued?{...this.availability(row.peer),note:`This ask is retained here for dispatch to ${row.peer}; no peer receipt is confirmed yet.`}:this.availability(row.peer),
       target_address:recipient.address?this.presentedAddress(row.peer,recipient.address):null,target:recipient.sessionId?this.cachedView(row.peer,recipient.sessionId):null,target_session_id:recipient.sessionId?this.presentedSession(row.peer,recipient.sessionId):null,target_input_id:recipient.inputId,
-      accepted_recipient:{session_id:row.remote_session_id,address:row.remote_address,input_id:row.remote_operation_id},
+      account,accepted_recipient:{session_id:row.remote_session_id,address:row.remote_address,input_id:row.remote_operation_id},
       operation_id:(db.query("SELECT id FROM session_inputs WHERE request_id=? AND kind='request' ORDER BY rowid LIMIT 1").get(row.request_id) as {id:string}|null)?.id??null,
       routed_request_id:null,target_turn_id:null,due_at_ms:row.due_at_ms,overdue_at_ms:row.overdue_at_ms,result:row.result_json?JSON.parse(row.result_json):null,
       remote:remote?{inputState:remote.inputState,inputError:remote.inputError??null,stillWorking:remote.stillWorking,observedAt:remote.observedAt,
@@ -2419,7 +2420,7 @@ export class SessionPeers {
       const scope=`peer:${origin.peer}:${origin.inputId}`;
       let sessionId:number;
       if(typeof input.provider==='string'){
-        const operation=owner.createRequestTarget({scope,requestId,provider:input.provider,effort:input.effort,escalationReason:typeof input.escalationReason==='string'?input.escalationReason:undefined,attestedHumanModel:humanModelChoices.includes(input.humanModelChoice)?input.humanModelChoice:undefined,project:input.project,title:input.title,summary:typeof input.summary==='string'?input.summary:undefined,
+        const operation=owner.createRequestTarget({scope,requestId,provider:input.provider,account:input.account,effort:input.effort,escalationReason:typeof input.escalationReason==='string'?input.escalationReason:undefined,attestedHumanModel:humanModelChoices.includes(input.humanModelChoice)?input.humanModelChoice:undefined,project:input.project,title:input.title,summary:typeof input.summary==='string'?input.summary:undefined,
           firstInput:{text:input.text,...(transcriptReview?{transcriptReview}:{}),...(machineNeed?{machineNeed}:{}),...(attachments.length?{attachments}:{})}});
         sessionId=operation.session_id;
       } else {
@@ -2531,7 +2532,7 @@ export class SessionPeers {
         placementTurnId:custodyPlacement.placement_turn_id,transfers}}
         :turn&&transfers.length?{custodyPlacement:{version:1,canonicalInputId:transfers[0].fromInputId,
           predecessorSessionId:transfers[transfers.length-1].fromSessionId,placementInputId:input.id,placementTurnId:turn.id,transfers}}:{}),
-      inputState,inputError:current.saved.error??null,stillWorking:['running','queued'].includes(execution),
+      account:requestLaunchAccount(input),inputState,inputError:current.saved.error??null,stillWorking:['running','queued'].includes(execution),
       execution:turn?{turnId:turn.id,runId:nativeRunId(turn.id),status:turn.status,settled:!!turn.settled,acknowledged:!!turn.provider_input_acknowledged_at,acknowledgedAt:observed.acknowledgedAt??null,stopped:!!turn.stop_requested_at,stoppedByTejasAtMs:turn.status==='cancelled'?stoppedByTejas(turn.id)?.atMs??null:null,dedicated,answersWithTurn,
         steeringStatus:observed.steering?.status??null,text:turn.status==='done'?turn.agent_text||null:null,error:turn.status!=='done'?turn.agent_text??null:null,sha256:turn.agent_text?hash(turn.agent_text):null}:null,
       // A continuation held for a sign-in or a reset is this request's hold, told to its sender.
@@ -2541,7 +2542,7 @@ export class SessionPeers {
   private deliveryReceipt(row:DeliveryRow) {
     const status=this.status(row.request_id);
     return {request_id:row.request_id,status:row.closed_at_ms?'settled':'delivered',outcome:null,peer:row.peer,role:'recipient',source_session_id:receiveSessionFromPeer(row.origin_session_id,row.peer,this.self),
-      target_session_id:status.sessionId,target_address:status.address,target_input_id:row.target_input_id,operation_id:row.target_input_id,routed_request_id:null,target_turn_id:status.execution?.turnId??null,
+      account:status.account,target_session_id:status.sessionId,target_address:status.address,target_input_id:row.target_input_id,operation_id:row.target_input_id,routed_request_id:null,target_turn_id:status.execution?.turnId??null,
       due_at_ms:null,overdue_at_ms:null,result:null,execution:status.execution?{turn_id:status.execution.turnId,input_kind:status.execution.steeringStatus?'steering':'turn',input_status:status.execution.steeringStatus??status.execution.status,acknowledged_at:status.execution.acknowledgedAt,provider_turn_id:null}:null,
       replyRefusals:replyRefusals(row.target_session_id,row.request_id),
       events:status.replies.map(reply=>({event_id:reply.eventId,kind:reply.kind,status:reply.status,error:null,payload:{text:reply.text,final:reply.kind==='final',workDisposition:reply.workDisposition},routed_request_id:null}))};

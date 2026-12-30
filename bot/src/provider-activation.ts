@@ -105,15 +105,16 @@ function run(command: string, args: string[], timeoutMs: number, environment:Nod
 const LOCAL_CODEX_ACTIVATION_HOLD='codex:local-account-activation';
 function oneCodexRestartAtATime<T>(work: () => Promise<T>): Promise<T> { return withCodexRestartLock(work); }
 
-function activateCodex(): Promise<ActivationReport> { return oneCodexRestartAtATime(activateCodexNow); }
-async function activateCodexNow(): Promise<ActivationReport> {
+function activateCodex(excludeTurnId?:number): Promise<ActivationReport> { return oneCodexRestartAtATime(()=>activateCodexNow(excludeTurnId)); }
+async function activateCodexNow(excludeTurnId?:number): Promise<ActivationReport> {
   // New Codex work is held for the few seconds of the restart, and only then is running work
   // counted: counting first left a window in which a turn could be claimed onto a server about to
   // stop (outage review, 2026-10-08). Running work is never waited on here; the restart is
   // deferred and retried when it finishes, so nothing queued is held while an agent works.
   holdCodexAdmission(LOCAL_CODEX_ACTIVATION_HOLD,true);
   try {
-    const running = runningCodexTurns();
+    const running = runningCodexTurns(excludeTurnId);
+    if(excludeTurnId!==undefined&&externallyRunningCodexTurns()!==0)return {status:"deferred",detail:"Another Codex client has active or uncertain work."};
     if (running !== 0) {
       return {
         status: "deferred",
@@ -448,7 +449,7 @@ async function codexCredentialsAnswer(expectedAccount:string|null):Promise<boole
  * is waiting is in a good state; nothing may take it out of that state on the strength of a
  * file copy.
  */
-async function performActivation(provider: ProviderKey, releasedBy: ReleaseSource): Promise<ActivationReport> {
+async function performActivation(provider: ProviderKey, releasedBy: ReleaseSource, excludeTurnId?:number): Promise<ActivationReport> {
   if (provider === "claude-code") {
     // Every `claude` run reads the credential file at launch, so there is no loaded copy to
     // invalidate — but the file being readable says nothing about it being usable.
@@ -469,8 +470,8 @@ async function performActivation(provider: ProviderKey, releasedBy: ReleaseSourc
     releaseAuthHold(provider, releasedBy);
     return { status: "applied", detail: "Done. This machine is using the new account now." };
   }
-  const report = await activateCodex();
-  pendingCodexActivation = report.status === "deferred";
+  const report = await activateCodex(excludeTurnId);
+  if(excludeTurnId===undefined)pendingCodexActivation = report.status === "deferred";
   // Codex only actually changes account when its App Server comes back on the new token, and
   // a restart that came back healthy says nothing about whether that token renews.
   if (report.status === "applied") {
@@ -483,10 +484,10 @@ async function performActivation(provider: ProviderKey, releasedBy: ReleaseSourc
   return report;
 }
 
-export function activateCredentials(provider: ProviderKey, releasedBy: ReleaseSource = "owner_signin"): Promise<ActivationReport> {
+export function activateCredentials(provider: ProviderKey, releasedBy: ReleaseSource = "owner_signin", excludeTurnId?:number): Promise<ActivationReport> {
   const existing = activationFlights.get(provider);
   if (existing) return existing;
-  const flight = performActivation(provider, releasedBy).finally(() => activationFlights.delete(provider));
+  const flight = performActivation(provider, releasedBy, excludeTurnId).finally(() => activationFlights.delete(provider));
   activationFlights.set(provider, flight);
   return flight;
 }

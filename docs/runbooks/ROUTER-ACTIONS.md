@@ -950,6 +950,16 @@ replacement action or invoke `work recover` to bypass uncertain effects.
 
 ## Agent session communication
 
+A new Claude or Codex request can name its opening account with
+`sessions ask --provider <alias> --account <email>` or
+`sessions implement --account <email>`. The implementation command still defaults
+to the designer's provider and a lower-cost model. A named account needs a verified
+login and available allowance. For default selection and Codex queue behavior, see
+[new request account choice](../architecture/PROVIDER-USAGE.md#new-request-account-choice).
+The `account` field on an individual `sessions get <request-id>` receipt names
+the account recorded when that request launched, or is null before Concierge has
+that evidence. Coordinators can read the field without subscribing to launch notices.
+
 Native Claude home recovery is a source-bound communication action. The exact command,
 candidate proof requirements, refusal behavior and retry semantics are in
 [native conversation home custody](../architecture/RUNNERS.md#native-conversation-home-custody).
