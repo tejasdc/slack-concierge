@@ -166,6 +166,7 @@ export function receiptStatusFromFacts(input:StatusInput,observed:{turn:StatusTu
     if(hold){
       const why=hold.kind==='runner-rehome'?'Concierge is putting Codex’s background service on the server back under its own management'
         :hold.kind==='runner-activation'?'Codex on the server is switching accounts'
+        :hold.kind==='local-account-rollback'?'Concierge is confirming the previous Codex login after an account switch'
         :hold.kind==='runner-runtime-maintenance'?'Codex on the server is being updated'
         :`Codex admission is held (${hold.holder})`;
       const until=hold.clearsAtMs!==null?` It starts by itself by ${context.formatTime(hold.clearsAtMs)} at the latest.`:' It starts by itself once that finishes.';

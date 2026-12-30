@@ -1,3 +1,4 @@
+import {requestLaunchAccount} from './session-inputs';
 import {readHeldMessageSnapshot} from './held-message-resolution-capability';
 import {readTranscriptCorrections, TRANSCRIPT_REVIEW_REQUIRED, withTranscriptCorrections} from './transcript-corrections';
 import {retainedMaterialText} from './session-routed-material';
@@ -2234,8 +2235,8 @@ export class SessionCommunicationCoordinator {
         // Why it is not running yet and when it goes again, read live: a ChatGPT Pro limit read as
         // plain "admitted, queued" here while only the owner journal named the reset (2026-11-17).
         // Only the single-request reads carry it; the Inbox's receipts list stays as cheap as before.
-        const targetInput = withTarget && !row.outcome && row.target_input_id ? getAcceptedSessionInput(row.target_input_id) : null;
-        const hold = targetInput ? inputWaitDetail(targetInput) : null;
+        const targetInput = withTarget && row.target_input_id ? getAcceptedSessionInput(row.target_input_id) : null;
+        const hold = targetInput && !row.outcome ? inputWaitDetail(targetInput) : null;
         const standing = withTarget && !row.outcome ? requestStanding(db, row.request_id, this.now()) : null;
         return { request_id: row.request_id, status: legacyPending ? 'uncertain' : row.status,
             ...(withTarget && !row.outcome ? { hold, standing } : {}),
@@ -2243,6 +2244,7 @@ export class SessionCommunicationCoordinator {
             target_address:sessionAddress(getSessionById(row.target_session_id)!),
             ...(withTarget ? { target: this.dependencies.owner?.view(getSessionById(row.target_session_id)!) } : {}),
             target_session_id: `concierge:${row.target_session_id}`, target_input_id:row.target_input_id,
+            ...(withTarget?{account:requestLaunchAccount(targetInput)}:{}),
             operation_id:(db.query("SELECT id FROM session_inputs WHERE request_id=? AND kind='request' ORDER BY rowid LIMIT 1").get(row.request_id) as {id:string}|null)?.id??null,
             routed_request_id: row.routed_request_id, target_turn_id: row.target_turn_id,
             due_at_ms: due, overdue_at_ms: row.overdue_at_ms, result: row.result_json ? JSON.parse(row.result_json) : null,
@@ -2486,6 +2488,8 @@ export class SessionCommunicationCoordinator {
         address?: string;
         role?: string;
         provider?: string;
+        /** Pin the first launch to a named account, after the owner validates provider and availability. */
+        account?:string;
         purpose?:'research'|'design-critique'|'design-review';
         providerReason?:string;
         implementation?: boolean;
@@ -2651,6 +2655,12 @@ export class SessionCommunicationCoordinator {
                 throw new Error('Implementation handoff starts from a Claude or Codex design session.');
             input={...input,provider:implementationAlias(sourceSession.provider_id,input.provider),
                 requestedEffect:'work',return_to_requester:true};
+        }
+        if(input.account!==undefined){
+            if(typeof input.account!=='string'||!input.account.trim())throw new Error('--account needs an exact account name.');
+            if(!input.provider||input.provider==='auto'||input.provider==='chatgpt'||input.provider==='gemini-web'
+                ||input.address||requestedRole||input.saved||input.outside||input.resurrect||input.purpose)
+                throw new Error('--account selects a named account for a new Claude or Codex session.');
         }
         let routedFrom:{sessionId:string;messageId:string;topicId:string;root:string;title:string;originalText:string;originalCreatedAt:string;authorKind:'human'|'agent'|'service'|'unknown';author:import('./provider-history').MessageAuthor}|null=null;
         if(input.routeMessageId!==undefined){
@@ -2849,7 +2859,7 @@ export class SessionCommunicationCoordinator {
                 if(current.scope!=='work'||current.authorityInputId!==sender.authorityInputId)
                     throw new Error('The work request that authorized this ask is no longer open.');
             }
-            return this.peers().ask(this.peerActor(actor),{peer:input.peer,action_id:input.action_id,address:input.address,provider:input.provider,effort:input.effort,escalationReason:input.escalationReason,purpose:input.purpose,providerReason:input.providerReason,project:input.project,title,summary:input.summary,text:input.text,
+            return this.peers().ask(this.peerActor(actor),{peer:input.peer,action_id:input.action_id,address:input.address,provider:input.provider,account:input.account,effort:input.effort,escalationReason:input.escalationReason,purpose:input.purpose,providerReason:input.providerReason,project:input.project,title,summary:input.summary,text:input.text,
                 forTask:input.for_task,recoveryOf:input.recovery_of,correctionOf:input.correction_of,
                 requestedEffect:input.requestedEffect,authorityInputId:input.requestedEffect==='work'?sender.authorityInputId:undefined,files:input.files,attachments:input.attachments,captureId:input.captureId,evidence:input.evidence,threadRoot,threadSourceMessageId,returnToRequester:input.return_to_requester,
                 originalRequestText,transcriptReview,
@@ -2911,6 +2921,7 @@ export class SessionCommunicationCoordinator {
             ...(input.summary?{summary:input.summary}:{}),...(input.answer_view?{answerView:input.answer_view}:{}),
             ...(input.return_to_requester||bankedForThread?{returnToRequester:true}:{}),...(bankedForThread?{workerThread:true}:{}),...(input.implementation?{implementation:true}:{}),
             ...(input.saved?{saved:input.saved}:{}),
+            ...(input.account===undefined?{}:{account:input.account}),
             ...(input.effort===undefined?{}:{effort:input.effort}),...(input.escalationReason===undefined?{}:{escalationReason:input.escalationReason}),...(input.project===undefined?{}:{project:input.project}),
             ...(input.outside?{outside:true}:{}),...(input.onRunner?{onRunner:true}:{}),
             ...(input.files===undefined?{}:{files:input.files}),...(input.captureId===undefined?{}:{captureId:input.captureId}) });
@@ -3053,7 +3064,7 @@ export class SessionCommunicationCoordinator {
             const firstInput={text:toChatgpt?chatgptText:toGemini?requestWords:`Session request ${id} from concierge:${actor.session}. This is agent-authored input within the originating human task, not a new human message. Requested effect: ${input.requestedEffect??'informational'}. Close it with sessions reply ${id}${(input.requestedEffect??'informational')==='work'?' --work-disposition completed|failed|needs_decision':''} --summary "<one line>". ${REQUEST_PROTOCOL_POINTER}\n\n${input.summary?`Summary: ${input.summary}\n\n`:''}${fitNote?`${fitNote}\n\n`:''}${history?.text?`${history.text}\n\n`:''}${requirementText?`${requirementText}\n\n`:''}${requestWords}`,...extra,...(input.escalationReason?{escalationReason:input.escalationReason}:{}),...(serviceReply?{delivery:'queue'}:{})};
             if(routedFrom)firstInput.text=`This request carries Tejas’s exact Inbox message ${routedFrom.messageId} into this session. Reply to this request; the answer appears under that message in its original thread.\n\n${firstInput.text}`;
             if(input.provider) {
-                const created=this.dependencies.owner!.createRequestTarget({sourceInputId:sourceInput!,sourceRunId:nativeRunId(actor.turn),requestId:id,provider:input.provider,effort:input.effort,escalationReason:input.escalationReason,project:input.project,projectLocation,title,summary:input.summary,smallTask:input.smallTask,codexNativeTestFaultDeadlineMs:input.codexNativeTestFaultDeadlineMs,outside:input.outside,onRunner:input.onRunner,standingRole,implementation:input.implementation,firstInput,saved:input.saved});
+                const created=this.dependencies.owner!.createRequestTarget({sourceInputId:sourceInput!,sourceRunId:nativeRunId(actor.turn),requestId:id,provider:input.provider,account:input.account,effort:input.effort,escalationReason:input.escalationReason,project:input.project,projectLocation,title,summary:input.summary,smallTask:input.smallTask,codexNativeTestFaultDeadlineMs:input.codexNativeTestFaultDeadlineMs,outside:input.outside,onRunner:input.onRunner,standingRole,implementation:input.implementation,firstInput,saved:input.saved});
                 target={session:created.session_id,channel:null,root:null,native:true};
             }
             if(input.saved&&requestedRole&&!input.provider){

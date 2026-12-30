@@ -2,7 +2,7 @@ import { db } from "./state";
 // Types only, so the reader can record into this module without the two importing each
 // other at runtime; the stored snapshot is read back from its table directly below.
 import type { AccountUsage, ProviderUsage } from "./provider-account-usage";
-import {accountReadingAt,accountReadingFresh,includedAllowanceWindows,accountCanTakeWork,withLocalCurrentAccount} from './account-allowance-observation';
+import {accountReadingAt,accountReadingFresh,includedAllowanceWindows,accountCanTakeWork,withLocalCurrentAccount,refillsWithinHours} from './account-allowance-observation';
 import { listAccounts } from './account-home-resolver';
 import { BUDGET_NOTICE_MAX_AGE_MS, type AccountIdentityProvider } from "./provider-accounts";
 import { accountUsageTable } from "./provider-usage-tables";
@@ -202,8 +202,7 @@ function recentPace(samples: Sample[]): Sample[] {
 }
 
 function forecastWindow(provider: AccountIdentityProvider, account: AccountUsage, window: AccountUsage["windows"][number],
-  observedAt: string): UsageForecast {
-  const now = Date.now();
+  observedAt: string, now = Date.now()): UsageForecast {
   const resetsAtMs = at(window.resetsAt);
   const window_ = currentWindowSamples(provider, account.label, window.name, resetsAtMs);
   const samples = recentPace(window_);
@@ -233,6 +232,35 @@ function forecastWindow(provider: AccountIdentityProvider, account: AccountUsage
     spanMinutes: spanMs > 0 ? Math.round(spanMs / 60_000) : null,
     observedAt,
   };
+}
+
+/**
+ * Earliest predicted interruption among the applicable weekly windows. A window
+ * that resets first causes no predicted interruption. Missing pace leaves the
+ * estimate open and lets the caller fall back to observed allowance.
+ */
+export function newWorkAllowanceHorizon(provider: AccountIdentityProvider, account: AccountUsage,
+  model: string | null | undefined, now: number): { interruption: number; used: number; reset: number } {
+  const relevant = includedAllowanceWindows(provider, account, model);
+  const weekly = relevant.filter(window => !refillsWithinHours(window));
+  const windows = weekly.length ? weekly : relevant;
+  const observedAt = new Date(accountReadingAt(account) ?? now).toISOString();
+  let interruption = Infinity, used = 0, reset = Infinity;
+  for (const window of windows) {
+    const forecast = forecastWindow(provider, account, window, observedAt, now);
+    const resets = at(window.resetsAt);
+    if (window.willLastToReset !== true && forecast.runsOutBeforeReset && resets !== null && resets > now) {
+      interruption = Math.min(interruption, Math.max(now, at(forecast.exhaustsAt)!));
+    }
+    used = Math.max(used, window.usedPercent);
+    if (resets !== null && resets > now) reset = Math.min(reset, resets);
+  }
+  return { interruption, used, reset };
+}
+
+export function compareNewWorkAllowance(a: ReturnType<typeof newWorkAllowanceHorizon>,
+  b: ReturnType<typeof newWorkAllowanceHorizon>): number {
+  return b.interruption - a.interruption || a.used - b.used || a.reset - b.reset || 0;
 }
 
 /** Every window of every account of one provider, forecast from the latest reading. */

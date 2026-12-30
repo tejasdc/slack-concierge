@@ -28,7 +28,7 @@ import {movedRequestSources,peerDeliveryTransfers,proposePeerHandoff,supersededB
 import {peerWatchWaitEvidence,type WaitWatch,type WatchWait} from './request-standing';
 import {WATCH_GAP_MS} from './watch-observation';
 import {PEER_HANDOFF_ROUTE,PEER_HANDOFF_SCOPE,peerHandoffSource,readPeerHandoffProposal,type HandoffSelection,type PeerHandoffProposal} from './peer-handoff-proposal';
-import {acceptedInputForTurn,carryingTurn,enqueueSessionInput,getAcceptedSessionInput,handedToARun, withdrawUnstartedServiceInput,humanAuthored,isInferredFinal,nativeRunId,recordSessionEvent,recoverUnsentSteeredInput,retainSessionInput,sessionInputProvenance,sessionMetadata,stablePayload,updateSessionMetadata} from './session-inputs';
+import {requestLaunchAccount,acceptedInputForTurn,carryingTurn,enqueueSessionInput,getAcceptedSessionInput,handedToARun, withdrawUnstartedServiceInput,humanAuthored,isInferredFinal,nativeRunId,recordSessionEvent,recoverUnsentSteeredInput,retainSessionInput,sessionInputProvenance,sessionMetadata,stablePayload,updateSessionMetadata} from './session-inputs';
 import {heldRequestNotice,inputHold,readInputExecution,resolveSessionAddress,sessionAddress,SessionOwnerError,type SessionOwner} from './session-owner';
 import {log,errorFields} from './log';
 import {deliverRequestReminder} from './request-reminder-carrier';
@@ -1050,7 +1050,7 @@ export class SessionPeers {
   }
   private presentedSession(peer:string,remote:string){return receiveSessionFromPeer(remote,peer,this.self);}
   private presentedAddress(peer:string,address:string){return address.startsWith('session:')?`${peer}/${address}`:address;}
-  async ask(actor:PeerActor|ContextPeerActor,input:{peer:string;action_id:string;address?:string;provider?:string;effort?:string;escalationReason?:string;purpose?:'research'|'design-critique'|'design-review';providerReason?:string;project?:string;title?:string;summary?:string;text:string;
+  async ask(actor:PeerActor|ContextPeerActor,input:{peer:string;action_id:string;address?:string;provider?:string;account?:string;effort?:string;escalationReason?:string;purpose?:'research'|'design-critique'|'design-review';providerReason?:string;project?:string;title?:string;summary?:string;text:string;
     originalRequestText?:string;
     transcriptReview?:TranscriptReview;
     responseMode?:'context';contextPayload?:Record<string,any>;contextOperationPayload?:Record<string,any>;
@@ -1065,7 +1065,7 @@ export class SessionPeers {
     const client=this.client(input.peer);
     const effect=input.requestedEffect??'informational';
     const prior=()=>db.query('SELECT * FROM session_peer_requests WHERE source_input_id=? AND action_id=?').get(actor.inputId,input.action_id) as PeerRequestRow|null;
-    const encode=(taskRef:ChatGptTask|null)=>JSON.stringify({peer:input.peer,...(input.responseMode==='context'?{responseMode:'context',contextPayload:input.contextPayload,...(input.contextOperationPayload?{contextOperationPayload:input.contextOperationPayload,contextOperationId:`context-operation:${requestIdFor(actor.inputId,input.action_id)}`}:{})}: {answerGuaranteeVersion:1}),...(input.provider?{provider:input.provider}:{address:input.address}),...(input.title===undefined?{}:{title:input.title}),...(input.summary===undefined?{}:{summary:input.summary}),text:input.text,
+    const encode=(taskRef:ChatGptTask|null)=>JSON.stringify({peer:input.peer,...(input.responseMode==='context'?{responseMode:'context',contextPayload:input.contextPayload,...(input.contextOperationPayload?{contextOperationPayload:input.contextOperationPayload,contextOperationId:`context-operation:${requestIdFor(actor.inputId,input.action_id)}`}:{})}: {answerGuaranteeVersion:1}),...(input.provider?{provider:input.provider}:{address:input.address}),...(input.title===undefined?{}:{title:input.title}),...(input.summary===undefined?{}:{summary:input.summary}),...(input.account===undefined?{}:{account:input.account}),text:input.text,
       ...(input.effort===undefined?{}:{effort:input.effort}),...(input.escalationReason===undefined?{}:{escalationReason:input.escalationReason}),...(input.purpose===undefined?{}:{purpose:input.purpose}),...(input.providerReason===undefined?{}:{providerReason:input.providerReason}),...(input.project===undefined?{}:{project:input.project}),...(input.files===undefined?{}:{files:input.files}),
       ...(input.originalRequestText===undefined?{}:{originalRequestText:input.originalRequestText}),
       ...(input.transcriptReview?{transcriptReview:input.transcriptReview}:{}),
@@ -1173,7 +1173,7 @@ export class SessionPeers {
       ...(humanModelChoices.length?{humanModelChoices}:{}),
       ...(humanProviderChoices.length?{humanProviderChoices}:{}),
       ...(humanChatGptEfforts.length?{humanChatGptEfforts}:{}),
-      ...(input.provider?{provider:input.provider,...(input.effort===undefined?{}:{effort:input.effort}),...(input.escalationReason===undefined?{}:{escalationReason:input.escalationReason}),...(humanModelChoice?{humanModelChoice:selectedModel}:{}),...(input.project===undefined?{}:{project:input.project}),...(input.title===undefined?{}:{title:input.title}),...(input.summary===undefined?{}:{summary:input.summary})}:{address:input.address}),
+      ...(input.provider?{provider:input.provider,...(input.account===undefined?{}:{account:input.account}),...(input.effort===undefined?{}:{effort:input.effort}),...(input.escalationReason===undefined?{}:{escalationReason:input.escalationReason}),...(humanModelChoice?{humanModelChoice:selectedModel}:{}),...(input.project===undefined?{}:{project:input.project}),...(input.title===undefined?{}:{title:input.title}),...(input.summary===undefined?{}:{summary:input.summary})}:{address:input.address}),
       text,message:input.text,requestedEffect:effect,...(input.purpose?{purpose:input.purpose}:{}),...(input.providerReason?{providerReason:input.providerReason}:{}),...(input.machineNeed?{machineNeed:input.machineNeed}:{}),...(input.forwardedReply?{forwardedReply:input.forwardedReply,...(input.forwardedReply.follower?{follower:true,promptAnswer:false}:{promptAnswer:true})}:{}),
       ...(input.originalRequestText===undefined?{}:{originalRequestText:input.originalRequestText}),
       ...(input.transcriptReview?{transcriptReview:input.transcriptReview}:{}),
@@ -1239,13 +1239,16 @@ export class SessionPeers {
     const remote=row.remote_status_json?JSON.parse(row.remote_status_json):null;
     const remoteCheck=remote?peerRequestStatus(remote,{requestId:row.request_id,...peerStatusRecipient(row,remote),requestedEffect:JSON.parse(row.payload_json).requestedEffect}):null;
     const execution=remote?.execution;
+    const result=row.result_json?JSON.parse(row.result_json):null;
+    const account=typeof result?.launchAccount==='string'?result.launchAccount
+      :remoteCheck?.status&&typeof remote.account==='string'?remote.account:null;
     const queued=row.status==='queued_offline';
     return {request_id:row.request_id,status:row.status,outcome:row.outcome,peer:row.peer,source_session_id:`concierge:${row.source_session_id}`,
       availability:queued?{...this.availability(row.peer),note:`This ask is retained here for dispatch to ${row.peer}; no peer receipt is confirmed yet.`}:this.availability(row.peer),
       target_address:recipient.address?this.presentedAddress(row.peer,recipient.address):null,target:recipient.sessionId?this.cachedView(row.peer,recipient.sessionId):null,target_session_id:recipient.sessionId?this.presentedSession(row.peer,recipient.sessionId):null,target_input_id:recipient.inputId,
-      accepted_recipient:{session_id:row.remote_session_id,address:row.remote_address,input_id:row.remote_operation_id},
+      account,accepted_recipient:{session_id:row.remote_session_id,address:row.remote_address,input_id:row.remote_operation_id},
       operation_id:(db.query("SELECT id FROM session_inputs WHERE request_id=? AND kind='request' ORDER BY rowid LIMIT 1").get(row.request_id) as {id:string}|null)?.id??null,
-      routed_request_id:null,target_turn_id:null,due_at_ms:row.due_at_ms,overdue_at_ms:row.overdue_at_ms,result:row.result_json?JSON.parse(row.result_json):null,
+      routed_request_id:null,target_turn_id:null,due_at_ms:row.due_at_ms,overdue_at_ms:row.overdue_at_ms,result,
       remote:remote?{inputState:remote.inputState,inputError:remote.inputError??null,stillWorking:remote.stillWorking,observedAt:remote.observedAt,
         identityValid:remoteCheck?.status!==null&&remoteCheck?.status!==undefined,
         requestId:remote.requestId??null,sessionId:remote.sessionId??null,address:remote.address??null,
@@ -1450,6 +1453,13 @@ export class SessionPeers {
       ||!hasPeerReplyContent({kind:input.kind,text:input.text,fileCount:input.files?.length??0,replyBody:input.replyBody}))
       throw new SessionOwnerError('A reply needs an event ID, kind and either text or a file.');
     const final=input.kind==='final';
+    // Bind the receipt to the authenticated recipient's recorded opening input.
+    // Missing launch evidence must not block a failure report or an older peer reply.
+    const proof=input.launchProof;
+    const launchAccount=final&&author===recipient.sessionId&&proof?.requestId===requestId
+      &&proof.sessionId===recipient.sessionId&&proof.inputId===recipient.inputId
+      &&typeof proof.account==='string'&&proof.account.length>0&&proof.account.length<=254
+      ?proof.account:null;
     if(input.notify&&!final){
       if(db.query('SELECT 1 FROM session_peer_events WHERE event_id=? AND request_id=?').get(input.eventId,requestId))
         return {recorded:'duplicate'};
@@ -1525,6 +1535,7 @@ export class SessionPeers {
         .map((file,index)=>this.dependencies.owner.upload({name:file.name,contentType:file.contentType,base64:file.base64,
           clientActionId:`peer-reply-file:${requestId}:${input.eventId}:${index}`}).attachment.id);
       const payload={text:input.text,final,source:{peer:row.peer,input_id:input.responder?.inputId,run_id:input.responder?.runId},responding_session_id:this.presentedSession(row.peer,author),
+        ...(launchAccount?{launchAccount}:{}),
         ...(final?{settlementProof:input.settlementProof}:{}),
         ...(input.replyBody!==undefined?{replyBody:input.replyBody}:{}),...(input.closingLine?{closingLine:input.closingLine}:{}),...(input.answerGroup?{answerGroup:input.answerGroup}:{}),
         ...(input.answersQuestion?{answersQuestion:true}:{}),...(answerMarkDropped?{answerMarkDropped:true}:{}),...(input.notify?{notify:true}:{}),...(input.alsoMainThread?{alsoMainThread:true}:{}),
@@ -1750,12 +1761,17 @@ export class SessionPeers {
       try{
         const delivery=queuedDelivery;
         if(delivery.responseMode==='context')db.query("UPDATE session_peer_requests SET remote_status_json=json_set(coalesce(remote_status_json,'{}'),'$.contextPostAttemptedAtMs',?) WHERE request_id=?").run(this.now(),row.request_id);
-        accepted=await client.request('POST',delivery.correctionOf?'/sessions/v1/peers/requests/corrected-attachment':'/sessions/v1/peers/requests',delivery);
+        accepted=await client.request('POST',delivery.correctionOf?'/sessions/v1/peers/requests/corrected-attachment'
+          :delivery.account?'/sessions/v1/peers/requests/account-pinned':'/sessions/v1/peers/requests',delivery);
         if(delivery.correctionOf)this.activatePeerAttachmentCorrection(row,accepted);
         this.unreachable.delete(row.peer);
       }
       catch(error){
         this.note(row.peer,error);
+        if(queuedDelivery.account&&error instanceof PeerError&&error.kind==='refused'&&error.status===404){
+          this.settle(row,'failed',`${row.peer} does not support named-account requests yet. The request was not retried without its account selection.`);
+          return;
+        }
         if(JSON.parse(row.payload_json).responseMode==='context'&&error instanceof PeerError&&error.kind==='refused'
           &&error.status!==null&&error.status>=400&&error.status<500){
           const uncertain=error.status===409;
@@ -2232,7 +2248,7 @@ export class SessionPeers {
     return row;
   }
   deliveryFor(inputId:string){return db.query('SELECT * FROM session_peer_deliveries WHERE target_input_id=?').get(inputId) as DeliveryRow|null;}
-  async accept(body:unknown,correctedAttachmentRoute=false) {
+  async accept(body:unknown,correctedAttachmentRoute=false,accountPinnedRoute=false) {
     const input=object(body);
     const requestId=input.requestId;
     if(typeof requestId!=='string'||!/^[0-9a-f-]{36}$/.test(requestId))throw new SessionOwnerError('A peer request needs its UUID.');
@@ -2241,6 +2257,11 @@ export class SessionPeers {
     if(typeof origin.sessionId!=='string'||typeof origin.inputId!=='string'
       ||(typeof origin.runId!=='string'&&!(input.responseMode==='context'&&origin.runId===null&&typeof origin.actionId==='string')))
       throw new SessionOwnerError('A peer request names its exact origin session, input and run, or a saved context action without a run.');
+    if(accountPinnedRoute!==!!input.account)
+      throw new SessionOwnerError('Named account requests use only the dedicated authenticated peer route.',409,'PEER_ACCOUNT_ROUTE');
+    if(input.account!==undefined&&(typeof input.account!=='string'||!input.account.trim()||typeof input.provider!=='string'
+      ||input.address!==undefined||input.responseMode!==undefined||correctedAttachmentRoute))
+      throw new SessionOwnerError('A named account request needs an exact account and a new Claude or Codex session.',400,'PEER_ACCOUNT_INVALID');
     if(input.responseMode!==undefined&&input.responseMode!=='context')
       throw new SessionOwnerError('Unknown peer response mode.',400,'PEER_RESPONSE_MODE_INVALID');
     if(input.responseMode==='context') {
@@ -2356,6 +2377,8 @@ export class SessionPeers {
         throw new SessionOwnerError('Idempotency conflict: original peer request text changed.',409);
       if((retained.correctionOf??null)!==(input.correctionOf??null))
         throw new SessionOwnerError('Idempotency conflict: peer correction identity changed.',409);
+      if((retained.account??null)!==(input.account??null))
+        throw new SessionOwnerError('Idempotency conflict: peer account selection changed.',409,'PEER_ACCOUNT_CHANGED');
       if(correctedAttachmentRoute&&retained.correctionPayloadHash!==hash(JSON.stringify(input)))
         throw new SessionOwnerError('Idempotency conflict: corrected peer request bytes changed.',409,'PEER_CORRECTION_CHANGED');
       if(retained.answerGuaranteeVersion!==input.answerGuaranteeVersion
@@ -2401,6 +2424,7 @@ export class SessionPeers {
     // Only the exact Focus request's custody attestation is retained; anything else is not a grant.
     const focusCustody=origin.focusCustody?.requestId===MAC_FOCUS_REQUEST&&input.requestedEffect==='work'?{requestId:MAC_FOCUS_REQUEST}:null;
     const provenance={origin:{peer:origin.peer,sessionId:origin.sessionId,inputId:origin.inputId,runId:origin.runId},originatingHuman:origin.originatingHuman??null,effectScope:origin.effectScope??null,
+      ...(input.account===undefined?{}:{account:input.account}),
       ...(focusCustody?{focusCustody}:{}),
       ...(humanModelChoices.length?{humanModelChoices}:{}),
       ...(humanProviderChoices.length?{humanProviderChoices}:{}),
@@ -2419,7 +2443,7 @@ export class SessionPeers {
       const scope=`peer:${origin.peer}:${origin.inputId}`;
       let sessionId:number;
       if(typeof input.provider==='string'){
-        const operation=owner.createRequestTarget({scope,requestId,provider:input.provider,effort:input.effort,escalationReason:typeof input.escalationReason==='string'?input.escalationReason:undefined,attestedHumanModel:humanModelChoices.includes(input.humanModelChoice)?input.humanModelChoice:undefined,project:input.project,title:input.title,summary:typeof input.summary==='string'?input.summary:undefined,
+        const operation=owner.createRequestTarget({scope,requestId,provider:input.provider,account:input.account,effort:input.effort,escalationReason:typeof input.escalationReason==='string'?input.escalationReason:undefined,attestedHumanModel:humanModelChoices.includes(input.humanModelChoice)?input.humanModelChoice:undefined,project:input.project,title:input.title,summary:typeof input.summary==='string'?input.summary:undefined,
           firstInput:{text:input.text,...(transcriptReview?{transcriptReview}:{}),...(machineNeed?{machineNeed}:{}),...(attachments.length?{attachments}:{})}});
         sessionId=operation.session_id;
       } else {
@@ -2531,7 +2555,7 @@ export class SessionPeers {
         placementTurnId:custodyPlacement.placement_turn_id,transfers}}
         :turn&&transfers.length?{custodyPlacement:{version:1,canonicalInputId:transfers[0].fromInputId,
           predecessorSessionId:transfers[transfers.length-1].fromSessionId,placementInputId:input.id,placementTurnId:turn.id,transfers}}:{}),
-      inputState,inputError:current.saved.error??null,stillWorking:['running','queued'].includes(execution),
+      account:requestLaunchAccount(input),inputState,inputError:current.saved.error??null,stillWorking:['running','queued'].includes(execution),
       execution:turn?{turnId:turn.id,runId:nativeRunId(turn.id),status:turn.status,settled:!!turn.settled,acknowledged:!!turn.provider_input_acknowledged_at,acknowledgedAt:observed.acknowledgedAt??null,stopped:!!turn.stop_requested_at,stoppedByTejasAtMs:turn.status==='cancelled'?stoppedByTejas(turn.id)?.atMs??null:null,dedicated,answersWithTurn,
         steeringStatus:observed.steering?.status??null,text:turn.status==='done'?turn.agent_text||null:null,error:turn.status!=='done'?turn.agent_text??null:null,sha256:turn.agent_text?hash(turn.agent_text):null}:null,
       // A continuation held for a sign-in or a reset is this request's hold, told to its sender.
@@ -2541,7 +2565,7 @@ export class SessionPeers {
   private deliveryReceipt(row:DeliveryRow) {
     const status=this.status(row.request_id);
     return {request_id:row.request_id,status:row.closed_at_ms?'settled':'delivered',outcome:null,peer:row.peer,role:'recipient',source_session_id:receiveSessionFromPeer(row.origin_session_id,row.peer,this.self),
-      target_session_id:status.sessionId,target_address:status.address,target_input_id:row.target_input_id,operation_id:row.target_input_id,routed_request_id:null,target_turn_id:status.execution?.turnId??null,
+      account:status.account,target_session_id:status.sessionId,target_address:status.address,target_input_id:row.target_input_id,operation_id:row.target_input_id,routed_request_id:null,target_turn_id:status.execution?.turnId??null,
       due_at_ms:null,overdue_at_ms:null,result:null,execution:status.execution?{turn_id:status.execution.turnId,input_kind:status.execution.steeringStatus?'steering':'turn',input_status:status.execution.steeringStatus??status.execution.status,acknowledged_at:status.execution.acknowledgedAt,provider_turn_id:null}:null,
       replyRefusals:replyRefusals(row.target_session_id,row.request_id),
       events:status.replies.map(reply=>({event_id:reply.eventId,kind:reply.kind,status:reply.status,error:null,payload:{text:reply.text,final:reply.kind==='final',workDisposition:reply.workDisposition},routed_request_id:null}))};
@@ -2572,6 +2596,7 @@ export class SessionPeers {
       ?this.dependencies.owner.attachments(payload.attachments).map(({name,contentType,base64})=>({name,contentType,base64}))
       :null;
     return {eventId:reply.event_id,kind:reply.kind,text:payload.text,turnOutcome:payload.turnOutcome,replyBody:payload.replyBody,closingLine:payload.closingLine,answerGroup:payload.answerGroup,answersQuestion:payload.answersQuestion??false,notify:payload.notify===true,alsoMainThread:payload.alsoMainThread===true,workDisposition:payload.workDisposition,evidence:payload.evidence,completionTurnId:payload.completionTurnId??null,
+      ...(payload.launchProof?{launchProof:payload.launchProof}:{}),
       ...(payload.renewalDiagnostic?{renewalDiagnostic:payload.renewalDiagnostic}:{}),
       ...(payload.settlementProof?{settlementProof:payload.settlementProof}:{}),
       ...(payload.handBack?{handBack:payload.handBack}:{}),...(payload.quiet?{quiet:payload.quiet}:{}),...(files?{files}:{}),
@@ -2689,7 +2714,7 @@ export class SessionPeers {
     const accepted=getAcceptedSessionInput(source.input_id);
     const row=this.delivery(input.request_id);
     // Compare the submitted reply, independent of evidence the owner recorded at admission.
-    const {settlementProof,completionTurnId,renewalDiagnostic,...stored}=JSON.parse(prior.payload_json);
+    const {settlementProof,completionTurnId,renewalDiagnostic,launchProof,...stored}=JSON.parse(prior.payload_json);
     const attachments=retainedAttachments();
     if(prior.request_id===row.request_id&&source.run_id&&accepted&&attachments
         &&isDeepStrictEqual(stored,this.replyPayload({...input,attachments},source,accepted.session_id)))
@@ -2721,7 +2746,9 @@ export class SessionPeers {
     const key=JSON.stringify(['input',actor.inputId,input.action_id]);
     const version=JSON.parse(row.origin_provenance_json??'{}').answerGuaranteeVersion;
     const openIds=openChatGptObligations({kind:'peer_delivery',id:`${row.peer}:${row.request_id}`}).map(obligation=>obligation.obligation_id);
+    const launchAccount=input.final?requestLaunchAccount(target):null;
     const payload={...this.replyPayload(input,{input_id:actor.inputId,run_id:nativeRunId(actor.turn)},actor.session),
+      ...(launchAccount?{launchProof:{requestId:row.request_id,sessionId:`concierge:${row.target_session_id}`,inputId:target.id,account:launchAccount}}:{}),
       ...(input.final&&version===1?{settlementProof:{version:1,requestId:row.request_id,recipientPeer:this.self,
         targetSessionId:`concierge:${row.target_session_id}`,unresolvedObligations:openIds.length,
         ...(openIds.length?{openObligationIds:openIds}:{})}}:{}),

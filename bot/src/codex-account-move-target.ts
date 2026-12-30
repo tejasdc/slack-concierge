@@ -1,5 +1,8 @@
 import {currentAccount,listProfiles,codexProfileSource} from './provider-accounts';
-import {storedUsage,accountAvailability} from './provider-usage-forecast';
+import {storedUsage,accountAvailability,newWorkAllowanceHorizon,compareNewWorkAllowance} from './provider-usage-forecast';
+import {providerAccountUsage} from './provider-account-usage';
+import {accountReadingFresh,includedAllowanceWindows} from './account-allowance-observation';
+import {cachedUsageLimit,usageAttempt} from './provider-usage';
 import {providerRunnerTarget} from './provider-runner-target';
 
 /** An account that would not sign in is not tried, or counted as room, for this long. */
@@ -78,4 +81,27 @@ export function codexAccountForNextTurn(now=Date.now()):string|null {
     &&now-(moveBrokenAt.get(target.label)??-Infinity)>=CODEX_MOVE_RETRY_MS
     &&now-pending.since<CODEX_MOVE_PENDING_LIMIT_MS;
   return healthy?target.label:currentAccount('codex')?.label??null;
+}
+
+
+/** New conversations may use any kept account with verified included room on this
+ * machine. The caller must activate the selected login before submitting work. */
+export function codexOpeningAccount(named: string|null, model: string|null, runner: string|null, now=Date.now()) {
+  const usage=providerAccountUsage('codex');
+  if(!usage||usage.problem||(runner&&usage.sourceRunner!==runner))return null;
+  const current=currentAccount('codex')?.label??usage.accounts.find(account=>account.current)?.label;
+  const profiles=runner?[]:listProfiles('codex');
+  const candidates=usage.accounts.flatMap(account=>{
+    if((named!==null&&account.label!==named)||account.signedOut||account.problem
+      ||!accountReadingFresh('codex',usage,account,now,undefined,model)
+      ||cachedUsageLimit(usageAttempt('codex',undefined,account.label)))return [];
+    const windows=includedAllowanceWindows('codex',account,model);
+    if(!windows.length||windows.some(window=>!Number.isFinite(window.usedPercent)||window.usedPercent>=100))return [];
+    const active=account.label===current;
+    const profile=profiles.find(item=>item.label===account.label&&item.signedIn);
+    const source=active||runner?account.label:profile?codexProfileSource(profile.id):null;
+    if(!source||(!active&&named===null&&codexMoveRecentlyRefused(account.label,now)))return [];
+    return [{label:account.label,source,active,horizon:newWorkAllowanceHorizon('codex',account,model,now)}];
+  });
+  return candidates.sort((a,b)=>compareNewWorkAllowance(a.horizon,b.horizon)||Number(b.active)-Number(a.active))[0]??null;
 }

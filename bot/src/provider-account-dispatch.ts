@@ -16,7 +16,7 @@ import {claudeAccountSelection,claudeHomeProven,claudeHomeSignedOut,recordClaude
 import {log} from './log';
 import {releaseUsageContinuationHolds} from './state';
 import {accountFilesView,forgetAccountFiles} from './account-files-memo';
-import {accountAvailability} from './provider-usage-forecast';
+import {accountAvailability,compareNewWorkAllowance,newWorkAllowanceHorizon} from './provider-usage-forecast';
 import {claudeKeychainMayHoldLogin} from './claude-keychain';
 import {needClaudeSignInRenewal} from './signin-renewal';
 import {claudeAccountWorks,releaseAuthHold} from './provider-activation';
@@ -443,7 +443,7 @@ const noOwnClaudeLogin=()=>new ProviderDispatchError({failureClass:'parked_acces
  */
 /** The model a Claude turn with no model of its own is judged for; banked work's pool asks the same. */
 export const DISPATCH_DEFAULT_CLAUDE_MODEL='claude-opus-5-5';
-export function chooseClaudeDispatch(prefer:string|null,seenSelectionRevision=0,turnId?:number,model?:string|null,warmCacheAccount?:string|null,runnerTarget:string|null|undefined=undefined,verifiedHomes?:ReadonlyMap<string,string>):{account:string;home:string|null;because:AccountReason;expected:string|null;selectionRevision:number}|null {
+export function chooseClaudeDispatch(prefer:string|null,seenSelectionRevision=0,turnId?:number,model?:string|null,warmCacheAccount?:string|null,runnerTarget:string|null|undefined=undefined,verifiedHomes?:ReadonlyMap<string,string>,newWork=false):{account:string;home:string|null;because:AccountReason;expected:string|null;selectionRevision:number}|null {
   const proof=turnId===undefined?null:provenWaitingTurns.get(turnId)??null;
   if(turnId!==undefined)provenWaitingTurns.delete(turnId);
   const usage=providerAccountUsage('claude-code');
@@ -495,6 +495,17 @@ export function chooseClaudeDispatch(prefer:string|null,seenSelectionRevision=0,
   // undid the authority's refusal filter — a cached-refused account could win on the ranker's
   // "weekly < 100%" check. Keep the authority-filtered view; if the authority says nothing is
   // eligible, the attemptRoom branch below decides whether to admit a hold-worthy account.
+  if(newWork&&usage){
+    const choices=eligibleRooms.flatMap(room=>{
+      if(room.tightestUsedPercent===null||room.tightestUsedPercent>=100)return [];
+      const account=usage.accounts.find(item=>item.label===room.account);
+      return account&&accountReadingFresh('claude-code',usage,account,now,undefined,resolvedModel)
+        ?[{room,horizon:newWorkAllowanceHorizon('claude-code',account,resolvedModel,now)}]:[];
+    });
+    const first=choices.sort((a,b)=>compareNewWorkAllowance(a.horizon,b.horizon))[0]?.room;
+    if(first)return {account:first.account,home:first.home,because:first.account===expected?'stayed-on-its-account':'moved-for-room',
+      expected,selectionRevision};
+  }
   const choice=chooseAccountForTurn({accounts:eligibleRooms,bound:null,prefer:expected,newlySelected:!!selectedAccount,warmCacheAccount});
   if(choice.account!==null)return {account:choice.account,home:choice.home,because:choice.because,expected,selectionRevision};
   // Fallthrough — nothing eligible per the authority. Admit any home whose verdict is
@@ -527,6 +538,19 @@ export function chooseClaudeDispatch(prefer:string|null,seenSelectionRevision=0,
   });
   throw new ProviderDispatchError({message:'Every available Claude account is out of room.',failureClass:'parked_terminal',
     terminalConfirmed:true,clearsAtMs:clearsAts.length?Math.min(...clearsAts):null});
+}
+
+/** An explicitly named opening account must be usable for the requested model. */
+export function namedClaudeOpeningAccount(account: string, model: string|null, runner: string|null) {
+  const now=Date.now();
+  const usage=providerAccountUsage('claude-code');
+  const resolvedModel=model??DISPATCH_DEFAULT_CLAUDE_MODEL;
+  const room=usage&&savedWorkAccountRooms('claude-code',usage,now,resolvedModel,runner)
+    .find(item=>item.account===account&&(item.home||item.isDefault)&&!item.problem
+      &&item.tightestUsedPercent!==null&&item.tightestUsedPercent<100);
+  if(!room||!canTakeWork('claude-code',{provider:'claude-code',label:account},resolvedModel,now).ok)return null;
+  const home=room.home&&!runner?sharedClaudeHome(account,room.home,true):room.home;
+  return home||room.isDefault?{account,home}:null;
 }
 
 /** The Mac owner can ask in the login Keychain's session. Caller exclusions are

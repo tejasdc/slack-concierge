@@ -16,7 +16,7 @@ import {warmClaudeAccount} from './prompt-cache-lifetime';
 import {yieldBankedTurn} from './saved-work';
 import {recordSessionEvent,sessionMetadata,updateSessionMetadata} from './session-inputs';
 import {dispatchModelForTurn} from './astra-turn-gate';
-import {codexRelayRunner} from './codex-app-server-client';
+import {codexRelayRunner,sharedCodexAppServerClient} from './codex-app-server-client';
 import {runnerMachineCall} from './runner-machine-calls';
 import {claudeAccountSelection} from './provider-account-selection';
 import {holdsInbox} from './inbox-session-pin';
@@ -273,6 +273,8 @@ export interface SlackTurnExecutionInput {
   dispatchAttempt?: number;
   providerEnvironment?: Record<string, string>;
   boundAccount?: {account:string;home:string|null};
+  /** Opening account policy is carried by the accepted create input through safe retries. */
+  openingAccount?: string|null;
   interactionPolicy?: 'standard' | 'consultation-only';
   beforeProviderAdmission?: () => void | Promise<void>;
   /** This run's provider process was started by an earlier coordinator and is being taken back. */
@@ -754,7 +756,8 @@ export async function executeAgentTurn(input: TurnExecutionInput): Promise<TurnE
           selectionRevision:sessionMetadata(input.session).claudeSelectionRevision??0}:null)
       :input.boundAccount?{...input.boundAccount,because:'spending-this-window' as const,expected:input.boundAccount.account,selectionRevision:sessionMetadata(input.session).claudeSelectionRevision??0}
         :claudeApiRoute?null:(()=>{
-          try{return chooseClaudeDispatch(previousClaudeAccount,sessionMetadata(input.session).claudeSelectionRevision??0,input.turnId,claudeLaunchModel,warmClaudeCacheAccount,remoteClaudeRunner);}
+          try{return chooseClaudeDispatch(previousClaudeAccount,sessionMetadata(input.session).claudeSelectionRevision??0,input.turnId,claudeLaunchModel,warmClaudeCacheAccount,remoteClaudeRunner,undefined,
+            input.openingAccount===null);}
           catch(error){
             // Every subscription account is out of room: a new conversation spends the API credit instead of waiting.
             if(error instanceof ProviderDispatchError&&error.message==='Every available Claude account is out of room.'
@@ -789,7 +792,7 @@ export async function executeAgentTurn(input: TurnExecutionInput): Promise<TurnE
         if (boundLabel && refused === boundLabel) {
           throw new ProviderDispatchError({failureClass:'retryable',terminalConfirmed:false,
             ...(validation?.resolution==='missing'?{signInRequired:{account:refused}}:{}),
-            message:`Runner ${remoteClaudeRunner} cannot resolve banked Claude account ${refused} (${validation?.resolution??'unknown'}); the turn is held for its own window until its sign-in is restored.`});
+            message:`Runner ${remoteClaudeRunner} cannot resolve required Claude account ${refused} (${validation?.resolution??'unknown'}); the turn is held until its sign-in is restored.`});
         }
         // Finding 2: pass the full excluded set to the helper, not just the most-recent
         // refusal. Without this the helper could cycle A→B→A→B and leave the loop on an
@@ -837,16 +840,34 @@ export async function executeAgentTurn(input: TurnExecutionInput): Promise<TurnE
         ?metadata.providerRunner??null:codexRelayRunner();
       let identity:{label:string}|null=metadata.providerAccount!==undefined
         ?{label:metadata.providerAccount}
+        :input.adopted&&metadata.codexAccount
+        ?{label:metadata.codexAccount}
         :runner?null:currentAccount('codex');
-      if(runner&&metadata.providerAccount===undefined&&!input.adopted){
-        try{identity=await runnerMachineCall<{id:string;label:string}|null>(runner,'accounts.identity',{provider:'codex'});}
-        catch(error){
+      if(!input.adopted&&!metadata.outside&&input.openingAccount!==undefined){
+        try {
+          const answer=await sharedCodexAppServerClient().request('account/read',{refreshToken:false},{requestTimeoutMs:20_000});
+          const label=answer?.account?.email;
+          if(typeof label!=='string'||!label)throw new Error('The App Server returned no subscription identity.');
+          identity={label};
+        } catch {
+          throw new ProviderDispatchError({failureClass:'retryable',terminalConfirmed:false,accountReadingWait:true,
+            message:'The running Codex App Server could not confirm its account before dispatch.'});
+        }
+      } else if(runner&&metadata.providerAccount===undefined&&!input.adopted){
+        try {
+          identity=await runnerMachineCall<{id:string;label:string}|null>(runner,'accounts.identity',{provider:'codex'});
+        } catch(error) {
           throw new ProviderDispatchError({failureClass:'retryable',terminalConfirmed:false,accountReadingWait:true,
             message:`Runner ${runner} could not read its Codex account before this turn started: ${error instanceof Error?error.message:String(error)}`});
         }
       }
+      const requiredOpeningAccount=typeof input.openingAccount==='string'
+        ?input.openingAccount:input.openingAccount===null?input.boundAccount?.account:undefined;
+      if(!input.adopted&&requiredOpeningAccount&&identity?.label!==requiredOpeningAccount)
+        throw new ProviderDispatchError({failureClass:'retryable',terminalConfirmed:false,
+          message:`Codex did not confirm the required account ${requiredOpeningAccount} before dispatch.`});
       runningCodexAccount=identity?.label??null;
-      runningCodexRunner=metadata.providerAccount!==undefined?metadata.providerRunner??null:runner;
+      runningCodexRunner=runner;
     }
     const remoteProviderRunner=remoteClaudeRunner;
     runningClaudeHome=remoteProviderRunner||claudeApiRoute?null:claudeChoice?.home??null;
@@ -977,7 +998,7 @@ export async function executeAgentTurn(input: TurnExecutionInput): Promise<TurnE
               const providerRunner=input.providerEnvironment?.CONCIERGE_PROVIDER_RUNNER?.trim()||null;
               updateSessionMetadata(input.session.id,{providerAccount:runningClaudeAccount,providerRunner});
             }
-            recordSessionEvent({eventId:`claude-account:${input.turnId}:${dispatchAttempt}`,sessionId:input.session.id,turnId:input.turnId,
+            recordSessionEvent({eventId:`claude-account:${input.turnId}:${dispatchAttempt}`,sessionId:input.session.id,inputId:input.inputId,turnId:input.turnId,
               kind:'account',payload:{account:runningClaudeAccount,
                 ...(claudeChoice?{because:claudeChoice.because,expected:claudeChoice.expected}:{})}});
           } catch(error){log('warn','claude_account_record_failed',{turn_id:input.turnId,...errorFields(error)});}
@@ -992,7 +1013,7 @@ export async function executeAgentTurn(input: TurnExecutionInput): Promise<TurnE
             const changed=sessionMetadata(input.session).codexAccount!==runningCodexAccount;
             if(changed||birth)updateSessionMetadata(input.session.id,{codexAccount:runningCodexAccount,
               ...(birth?{providerAccount:runningCodexAccount,providerRunner:runningCodexRunner}:{})});
-            recordSessionEvent({eventId:`provider-account:${input.turnId}:${dispatchAttempt}`,sessionId:input.session.id,turnId:input.turnId,
+            recordSessionEvent({eventId:`provider-account:${input.turnId}:${dispatchAttempt}`,sessionId:input.session.id,inputId:input.inputId,turnId:input.turnId,
               kind:'account',payload:{provider:'codex',account:runningCodexAccount,runner:runningCodexRunner}});
           }catch(error){log('warn','provider_account_record_failed',{turn_id:input.turnId,...errorFields(error)});}
         }
@@ -1001,7 +1022,7 @@ export async function executeAgentTurn(input: TurnExecutionInput): Promise<TurnE
           try{
             updateSessionMetadata(input.session.id,{providerAccount:runningGoogleAccount,
               providerRunner:remoteGoogleRunner??null});
-            recordSessionEvent({eventId:`provider-account:${input.turnId}:${dispatchAttempt}`,sessionId:input.session.id,turnId:input.turnId,
+            recordSessionEvent({eventId:`provider-account:${input.turnId}:${dispatchAttempt}`,sessionId:input.session.id,inputId:input.inputId,turnId:input.turnId,
               kind:'account',payload:{provider:'antigravity',account:runningGoogleAccount,runner:remoteGoogleRunner}});
           }catch(error){log('warn','provider_account_record_failed',{turn_id:input.turnId,...errorFields(error)});}
         }
@@ -1486,6 +1507,14 @@ export async function executeAgentTurn(input: TurnExecutionInput): Promise<TurnE
       const replaySafe = !dispatchBoundary.unsafeSteering
         && (!dispatchBoundary.admissionIntended
           || Boolean(structuredFailure?.terminalConfirmed && providerIdentityCompatible));
+      if (replaySafe && input.presentation === 'native' && turnStopWasRequested(input.turnId)) {
+        if (!cancelRunningTurnAndReleaseSession(input.turnId, input.ownerInstanceId, 'Stopped before provider work was accepted.'))
+          throw new Error('Stopped turn could not atomically release its session lock.');
+        input.cancellationController?.resolveWithoutProviderCancellation();
+        await progressController?.finish('cancelled');
+        await statusController?.stop();
+        return { status: 'cancelled', turnId: input.turnId };
+      }
       const claudeConversationRefused=input.providerId==='claude-code'&&structuredFailure?.threadScoped
         &&isClaudeConversationRefusal(message);
       if(replaySafe&&input.presentation==='native'&&claudeConversationRefused
@@ -1649,6 +1678,12 @@ export async function executeAgentTurn(input: TurnExecutionInput): Promise<TurnE
       if (retryable) await progressController?.pauseForRetry();
       else await progressController?.finish("error");
       await statusController?.stop();
+      if (replaySafe && input.presentation === 'native' && turnStopWasRequested(input.turnId)) {
+        if (!cancelRunningTurnAndReleaseSession(input.turnId, input.ownerInstanceId, 'Stopped before provider work was accepted.'))
+          throw new Error('Stopped turn could not atomically release its session lock.');
+        input.cancellationController?.resolveWithoutProviderCancellation();
+        return { status: 'cancelled', turnId: input.turnId };
+      }
       if(input.presentation==='native'&&!retryable&&!ambiguous) {
         if(!failRunningTurnAndReleaseSession(input.turnId,input.ownerInstanceId,message))throw new Error('Native provider refusal could not release its exact execution.');
         log('error','native_provider_refused',{...errorFields(error),turn_id:input.turnId,session_id:input.session.id,dispatch_attempt:dispatchAttempt});
@@ -1685,7 +1720,14 @@ export async function executeAgentTurn(input: TurnExecutionInput): Promise<TurnE
                 return denial?`Status: parked - ${denial}; the original input is preserved`
                   :`Status: parked - Codex completed without acknowledging this accepted input or producing work; the original input is preserved for exact transcript-verified recovery with sessions codex-recover <original-request-id>`;})()
               : `Status: parked - provider dispatch failed; input preserved as turn ${input.turnId} until resumed`,
+            cancelOnStop: replaySafe,
           });
+      if (!preserved && replaySafe && input.presentation === 'native' && turnStopWasRequested(input.turnId)) {
+        if (!cancelRunningTurnAndReleaseSession(input.turnId, input.ownerInstanceId, 'Stopped before provider work was accepted.'))
+          throw new Error('Stopped turn could not atomically release its session lock.');
+        input.cancellationController?.resolveWithoutProviderCancellation();
+        return { status: 'cancelled', turnId: input.turnId };
+      }
       if (!preserved) throw new Error("Provider dispatch failure could not be durably preserved.");
       if(runnerAccountReadingWait)void scheduleProviderAccountUsageRefresh().catch(()=>{});
       preserveWorkingReaction = retryable;

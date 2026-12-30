@@ -65,6 +65,9 @@ wording and Tejas's quoted reasons as dated evidence, not current operating auth
 - [Gemini Takeout](docs/contracts/session-owner-v1.md#gemini-takeout-evidence-and-new-sessions)
   uses the existing archive search and history. A new coding session requires an
   exact pinned export and the source adapter's verified dialogue proof.
+- New worker requests can name their opening Claude or Codex account. Default
+  choice uses allowance forecasts, and request receipts expose the recorded launch
+  account. See [new request account choice](docs/architecture/PROVIDER-USAGE.md#new-request-account-choice).
 - Agent session commands use each machine's installed wrapper, which selects
   the current release; see [runner command paths](docs/architecture/RUNNERS.md#agent-session-commands).
 - Fresh Mac Claude commands verify the exact managed login before selection,

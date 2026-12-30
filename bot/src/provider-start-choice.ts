@@ -4,11 +4,12 @@ import { providerAccountUsage } from './provider-account-usage';
 import { accountReadingFresh,includedAllowanceWindows,refillsWithinHours,codexCreditsCanCover } from './account-allowance-observation';
 import { savedWorkAccountRooms } from './provider-account-dispatch';
 import { NOTICE_AT_PERCENT, storedUsage } from './provider-usage-forecast';
-import { codexAccountForNextTurn } from './codex-account-move-target';
+import { codexAccountForNextTurn, codexOpeningAccount } from './codex-account-move-target';
 import { cachedUsageLimit, claudeAccountCachedReset, usageAttempt } from './provider-usage';
 import {AUTOMATIC_PROVIDER_ALIASES,resolveProviderAlias, providerDisplayName } from './aliases';
 import {modelCapacityRefused} from './provider-model-capacity';
 import {claudeAllowanceHeld} from './claude-allowance-hold';
+import {providerRunnerTarget} from './provider-runner-target';
 
 export type AutomaticProvider = keyof typeof AUTOMATIC_PROVIDER_ALIASES;
 /**
@@ -160,14 +161,21 @@ export function budgetBriefWithProviderRoom(provider: 'claude-code' | 'codex', n
 /** A stable request ID spreads starts in proportion to verified remaining allowance.
  * The 90% warning is already the reserve boundary: use accounts below it first. */
 export function chooseProviderForNewWork(canStart: (provider: AutomaticProvider) => boolean,
-  choiceKey: string, now = Date.now(), delegatedFrom: 'claude-code' | 'codex' | null = null, smallTask = false): AutomaticProvider {
+  choiceKey: string, now = Date.now(), delegatedFrom: 'claude-code' | 'codex' | null = null, smallTask = false, openingAccountPolicy=false): AutomaticProvider {
   if (!choiceKey) throw new Error('Automatic provider choice needs the accepted action identity.');
   const eligible = (smallTask ? ['claude-code','codex','antigravity'] : ['claude-code','codex']) as AutomaticProvider[];
   const rooms = candidatesForNewWork(now);
   const candidates = eligible.flatMap(provider => {
+    if(!canStart(provider))return [];
+    if(openingAccountPolicy&&provider==='codex'){
+      const model=resolveProviderAlias(AUTOMATIC_PROVIDER_ALIASES.codex).model;
+      const opening=model&&modelCapacityRefused(provider,model,now)?null:codexOpeningAccount(null,model??null,providerRunnerTarget('codex'),now);
+      if(opening)return [{provider,account:opening.label,used:opening.horizon.used,paidCredits:false,
+        resetsAt:null,windowResetAt:null,providerRoom:providerTotalRoom(provider,now)}];
+    }
     const candidate = rooms.filter(room => room.provider === provider)
       .sort((a,b) => a.used - b.used || (a.windowResetAt ?? Infinity) - (b.windowResetAt ?? Infinity))[0];
-    return candidate && canStart(provider) ? [candidate] : [];
+    return candidate ? [candidate] : [];
   });
   const delegationRoom = !smallTask && delegatedFrom ? otherProviderRoomForDelegation(delegatedFrom, now) : null;
   if (delegationRoom && canStart(delegationRoom)) return delegationRoom;
