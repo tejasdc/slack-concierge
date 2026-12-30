@@ -528,6 +528,11 @@ export function existingCodexHome(credential: string): string | null {
   return null;
 }
 
+/** The login on this machine's disk, independent of the last account observation. */
+export function localCodexAccount():ProviderAccount|null {
+  return codexAccount(readJson(credentialPath('codex')));
+}
+
 export type CodexAccountMove = Readonly<{ incoming: ProviderAccount; outgoing: ProviderAccount | null; undo(): void }>;
 
 /**

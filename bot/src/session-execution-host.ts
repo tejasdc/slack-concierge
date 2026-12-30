@@ -17,7 +17,7 @@ import {thesaurusTurnContext} from './thesaurus-context';
 import {mkdtemp,writeFile,rm} from 'node:fs/promises';
 import {basename,join} from 'node:path';
 import {tmpdir,homedir} from 'node:os';
-import {db,holdCodexAdmission,turnStopWasRequested,releaseUsageContinuationHolds,getClaudePreferredModel,getSessionById,getChannel,markTurnSteeringMessageSending,markTurnSteeringMessageSent,markTurnSteeringMessageFailed,markTurnSteeringMessageAmbiguous,finalizeTurnSteeringMessageAmbiguity,updateTurnSteeringReplayText,markTurnProviderAdmissionIntended,failRunningTurnAndReleaseSession,interruptOrphanedTurn,cancelRunningTurnAndReleaseSession,claimNativeResultReconciliation,claimOrphanedDelivery,recordTurnProviderTurnId,markTurnResponseDelivered,finishDeliveredTurn,finishTurn,settleTurnDependencies,relinquishTurnDelivery,requeueProvenUnsentNativeChatGptTurn,requeueOrphanedPreAdmissionTurn,reserveCodexUnacknowledgedRecovery,codexUnacknowledgedRecovery,parseAdditionalPaths,type QueuedTurnClaimRow,type SessionRow} from './state';
+import {db,holdCodexAdmission,codexAdmissionHoldSince,turnStopWasRequested,releaseUsageContinuationHolds,getClaudePreferredModel,getSessionById,getChannel,markTurnSteeringMessageSending,markTurnSteeringMessageSent,markTurnSteeringMessageFailed,markTurnSteeringMessageAmbiguous,finalizeTurnSteeringMessageAmbiguity,updateTurnSteeringReplayText,markTurnProviderAdmissionIntended,failRunningTurnAndReleaseSession,interruptOrphanedTurn,cancelRunningTurnAndReleaseSession,claimNativeResultReconciliation,claimOrphanedDelivery,recordTurnProviderTurnId,markTurnResponseDelivered,finishDeliveredTurn,finishTurn,settleTurnDependencies,relinquishTurnDelivery,requeueProvenUnsentNativeChatGptTurn,requeueOrphanedPreAdmissionTurn,reserveCodexUnacknowledgedRecovery,codexUnacknowledgedRecovery,parseAdditionalPaths,type QueuedTurnClaimRow,type SessionRow} from './state';
 import {acceptedExecutionPayload,acceptedInputForTurn,adoptProviderConversationTitle,attachSessionSteering,bindSessionProvider,enqueueSessionInput,getAcceptedSessionInput,humanAuthored,interestRequestText,nativeRunId,providerRunnerForSession,recordRecoveredResultAttention,recordSessionEvent,recordSessionInputAttention,recoverUnsentAntigravityInputs,recoverUnsentSteeredInput,releaseEarlierWaitingInputs,releaseWaitingInputs,sessionMetadata,steeringAttemptEventId,steeringMayHaveReachedProvider,stablePayload,updateSessionMetadata,type AcceptedSessionInput} from './session-inputs';
 import {lastLaunchedConversationHome,nativeConversationHome} from './session-runner-home';
 import {assertClaudeConversationRetryStillOwned,executeAgentTurn,type NativeTurnResult} from './turn-execution';
@@ -184,7 +184,7 @@ import {attachedRecordingWords,transcriptionPrompt} from './transcription';
 import {ProviderLoginManager} from './auth-login';
 import {codexSignInState,codexAccountInUse} from './codex-device-login';
 import {CodexAccountLogin} from './codex-account-login';
-import {currentAccount,accountMemoryFallback,listProfiles,saveProfile,refreshClaudeAccount,setCodexAccountInUse,codexProfileSource,moveCodexAccountIntoUse,type ProviderAccount,type ProviderProfile,type ProviderKey} from './provider-accounts';
+import {currentAccount,accountMemoryFallback,listProfiles,saveProfile,refreshClaudeAccount,setCodexAccountInUse,codexProfileSource,moveCodexAccountIntoUse,localCodexAccount,type ProviderAccount,type ProviderProfile,type ProviderKey} from './provider-accounts';
 import {beginCodexAccountSwitch} from './codex-saved-login-renewal';
 import {ClaudeAccountLogin} from './claude-account-login';
 import {providerAccountUsage,scheduleProviderAccountUsageRefresh,usageRefreshing,type ProviderUsage} from './provider-account-usage';
@@ -198,7 +198,7 @@ import {useCodexResetCredit} from './codex-reset-credit';
 import {storedUsage,withResetAdvice,accountAvailability} from './provider-usage-forecast';
 import {budgetBriefWithProviderRoom} from './provider-start-choice';
 import type {ProviderAuthEphemera} from './provider-auth-ephemera';
-import {MANAGED_CODEX,activateCredentials,claudeAccountWorks,claudeCredentialsAnswer,runningCodexTurns,externallyRunningCodexTurns,withLocalCodexAccountSwitch,releaseAuthHold,type ActivationReport} from './provider-activation';
+import {MANAGED_CODEX,activateCredentials,claudeAccountWorks,claudeCredentialsAnswer,runningCodexTurns,externallyRunningCodexTurns,withLocalCodexAccountSwitch,releaseAuthHold,retainLocalCodexRollback,LOCAL_CODEX_SWITCH_HOLD,type ActivationReport} from './provider-activation';
 import {resumeBlockedParkedHeadTurns,releaseAuthHeldWork,observeExecutionChanges,executionChanged} from './state';
 import {activateRunnerCodexAccount} from './runner-provider-account-owner';
 import {noticeTime,publishProviderFreeNotice} from './provider-free-notice';
@@ -1043,12 +1043,14 @@ export class SessionExecutionHost {
       }finally{this.codexSwitching=false;}
     }
     if(this.codexSwitching)return deferred('Another Codex switch is still finishing on this machine.');
-    const busy=()=>runningCodexTurns(opening?.turnId)!==0||(opening&&externallyRunningCodexTurns()!==0);
+    if(opening&&codexAdmissionHoldSince(LOCAL_CODEX_SWITCH_HOLD)!==null)
+      return deferred('Codex is still confirming the previous account switch.');
+    const busy=()=>runningCodexTurns(opening?.turnId)!==0||externallyRunningCodexTurns()!==0;
     if(busy())return deferred('Codex is working on this machine. The switch can run after that work finishes.');
     const releaseSavedLogin=beginCodexAccountSwitch();
     if(!releaseSavedLogin)return deferred('A saved Codex login is being renewed. The switch can run after that reading finishes.');
     this.codexSwitching=true;
-    const holder='codex:local-account-switch-proof';
+    const holder=LOCAL_CODEX_SWITCH_HOLD;
     try {
       holdCodexAdmission(holder,true);
       return await withLocalCodexAccountSwitch(prove=>{
@@ -1057,12 +1059,12 @@ export class SessionExecutionHost {
         return this.moveCodexAndProve(source,prove,opening?.turnId);
       });
     } finally {
-      holdCodexAdmission(holder,false);
+      if(codexAdmissionHoldSince(holder)===null)holdCodexAdmission(holder,false);
       this.codexSwitching=false;
       releaseSavedLogin();
     }
   }
-  private async moveCodexAndProve(source:string,prove:(account:string,excludeTurnId?:number)=>Promise<ActivationReport>,excludeTurnId?:number):Promise<ProviderAuthRefreshResult>{
+  private async moveCodexAndProve(source:string,prove:(account:string,excludeTurnId?:number,restoring?:boolean)=>Promise<ActivationReport>,excludeTurnId?:number):Promise<ProviderAuthRefreshResult>{
     const move=moveCodexAccountIntoUse(source);
     let activation:ActivationReport;
     try { activation=await prove(move.incoming.label,excludeTurnId); }
@@ -1072,6 +1074,7 @@ export class SessionExecutionHost {
       // owns the authoritative identity write; `move.incoming` is the Codex account
       // whose credential was just moved into use on this machine.
       await accountStateActor.operatorSwitched('codex',{id:move.incoming.id,label:move.incoming.label});
+      if(codexAdmissionHoldSince(LOCAL_CODEX_SWITCH_HOLD)!==null)holdCodexAdmission(LOCAL_CODEX_SWITCH_HOLD,false);
       releaseUsageContinuationHolds('codex');
       releaseAuthHold('codex','owner_signin');
       releaseUsageHeldWork('codex','owner_switch');
@@ -1079,15 +1082,23 @@ export class SessionExecutionHost {
       return {status:'completed',activation:{status:'applied',detail:`Codex on this machine now runs on ${move.incoming.label}.`},
         resumedTurnIds:this.resumeParkedWorkAfterAuthRefresh('codex')};
     }
+    const previous=move.outgoing?.label??null;
+    // Once a restart was attempted, a failed response does not prove which login
+    // the daemon kept. Record the required identity before restoring the files.
+    if(activation.status!=='deferred')retainLocalCodexRollback(previous);
     move.undo();
-    if(activation.status==='deferred')return {status:'failed',detail:activation.detail,activation};
-    // Codex never restarted, so the account was never tried: say what failed, not "could not sign in".
-    if(activation.restartFailed)return {status:'failed',detail:activation.detail};
-    const back=move.outgoing?await prove(move.outgoing.label,excludeTurnId):null;
-    log('warn','provider_profile_switch_refused',{provider:'codex',reason:'account_did_not_authenticate',previous_answered:back?back.status==='applied':null});
-    const still=move.outgoing?(back?.status==='applied'?` Still on ${move.outgoing.label}.`:` Codex is back on ${move.outgoing.label}, which did not answer either.`):'';
-    return {status:'failed',needsSignIn:true,detail:`${move.incoming.label} could not sign in from this machine.${still}`};
+    const diskRestored=(localCodexAccount()?.label??null)===previous;
+    if(activation.status==='deferred'&&diskRestored)return {status:'failed',detail:activation.detail,activation};
+    if(!diskRestored)retainLocalCodexRollback(previous);
+    const back=previous&&diskRestored?await prove(previous,excludeTurnId,true).catch(()=>null):null;
+    if(back?.status==='applied'){
+      holdCodexAdmission(LOCAL_CODEX_SWITCH_HOLD,false);
+      return {status:'failed',needsSignIn:true,detail:`Codex could not confirm ${move.incoming.label}. It is back on ${previous}.`};
+    }
+    log('warn','codex_account_rollback_unconfirmed',{disk_restored:diskRestored,previous_answered:false});
+    return {status:'failed',detail:'Codex could not confirm the previous login after the switch. New Codex work remains held while Concierge checks it.'};
   }
+
   private claudeSwitching=false;
   private async switchClaudeAccount(profileId:string):Promise<ProviderAuthRefreshResult>{
     const key='claude-code' as const;
@@ -1186,7 +1197,7 @@ export class SessionExecutionHost {
    */
   // A signed-out account in use moves the same way (2026-12-20).
   private async moveCodexOffSpentAccount():Promise<void>{
-    if(this.codexSwitching||runningCodexTurns()!==0)return;
+    if(this.codexSwitching||codexAdmissionHoldSince(LOCAL_CODEX_SWITCH_HOLD)!==null||runningCodexTurns()!==0)return;
     const target=codexAccountWithRoomWhileInUseIsSpent();
     if(!target||codexMoveRecentlyRefused(target.label))return;
     log('info','codex_account_move_started',{reason:target.inUseSignedOut?'in_use_account_cannot_work':'in_use_account_spent'});
@@ -1780,7 +1791,8 @@ export class SessionExecutionHost {
     const binding={account:target.label,home:null};
     if(target.active)return binding;
     const defer=()=>{
-      if(requeueOrphanedPreAdmissionTurn(turnId,this.options.instanceId,Date.now()+providerRetryDelayMs(claim.dispatch_attempt)))return 'queued' as const;
+      if(requeueOrphanedPreAdmissionTurn(turnId,this.options.instanceId,Date.now()+providerRetryDelayMs(claim.dispatch_attempt),
+        {dispatchAttempt:claim.dispatch_attempt,allowPriorAttemptAcknowledgement:true}))return 'queued' as const;
       if(stop())return 'stopped' as const;
       throw new Error('The queued Codex turn could not be safely returned before admission.');
     };

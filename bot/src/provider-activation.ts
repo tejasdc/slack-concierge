@@ -1,3 +1,4 @@
+import {localCodexAccount} from './provider-accounts';
 import {applyClaudeHomeSignIn,claudeStatusAccount} from './claude-token-login';
 import { spawn } from "node:child_process";
 import { codexDaemonImageCommand } from './agent-ledger-image-boundary';
@@ -6,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { basename, dirname, join } from "node:path";
 import { forgetAccountFiles } from "./account-files-memo";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, watch, type FSWatcher } from "node:fs";
-import { authHeldInputCount, codexAdmissionRecoveryHolds, db, expireCodexRunnerHolds, holdCodexAdmission, observeExecutionChanges, releaseAuthHeldWork } from "./state";
+import { authHeldInputCount, codexAdmissionHeld, codexAdmissionRecoveryHolds, db, expireCodexRunnerHolds, holdCodexAdmission, observeExecutionChanges, releaseAuthHeldWork, turnStopWasRequested } from "./state";
 import { log } from "./log";
 import { SMALLEST_CLAUDE_MODEL } from "./aliases";
 import { releaseUsageHeldWork } from "./provider-usage";
@@ -103,25 +104,39 @@ function run(command: string, args: string[], timeoutMs: number, environment:Nod
 // One Codex restart at a time: a switch that arrives during a replacement waits for it and then
 // restarts onto its own account, rather than sharing a result that loaded the old one.
 const LOCAL_CODEX_ACTIVATION_HOLD='codex:local-account-activation';
+export const LOCAL_CODEX_SWITCH_HOLD='codex:local-account-switch-proof';
+
+function retainedLocalCodexRollback() {
+  if(!codexAdmissionHeld(LOCAL_CODEX_SWITCH_HOLD))return null;
+  const recovery=codexAdmissionRecoveryHolds().find(row=>row.holder===LOCAL_CODEX_SWITCH_HOLD)?.recovery;
+  return recovery?.kind==='local-account-rollback'?recovery:null;
+}
+
+export function retainLocalCodexRollback(account:string|null):void {
+  holdCodexAdmission(LOCAL_CODEX_SWITCH_HOLD,true,{kind:'local-account-rollback',account});
+}
+
+function codexRestartDeferral(excludeTurnId?:number,restoring=false):ActivationReport|null {
+  if(excludeTurnId!==undefined&&!restoring&&turnStopWasRequested(excludeTurnId))
+    return {status:'deferred',detail:'The worker stopped before the Codex restart.'};
+  const owned=runningCodexTurns(excludeTurnId),external=externallyRunningCodexTurns();
+  if(owned===0&&external===0)return null;
+  return {status:'deferred',detail:owned<0||external<0
+    ?'Codex activity could not be confirmed, so the App Server was left running.'
+    :'Another Codex turn is active or uncertain, so the App Server was left running.'};
+}
+
 function oneCodexRestartAtATime<T>(work: () => Promise<T>): Promise<T> { return withCodexRestartLock(work); }
 
-async function activateCodexNow(excludeTurnId?:number): Promise<ActivationReport> {
+async function activateCodexNow(excludeTurnId?:number,restoring=false): Promise<ActivationReport> {
   // New Codex work is held for the few seconds of the restart, and only then is running work
   // counted: counting first left a window in which a turn could be claimed onto a server about to
   // stop (outage review, 2026-10-08). Running work is never waited on here; the restart is
   // deferred and retried when it finishes, so nothing queued is held while an agent works.
   holdCodexAdmission(LOCAL_CODEX_ACTIVATION_HOLD,true);
   try {
-    const running = runningCodexTurns(excludeTurnId);
-    if(excludeTurnId!==undefined&&externallyRunningCodexTurns()!==0)return {status:"deferred",detail:"Another Codex client has active or uncertain work."};
-    if (running !== 0) {
-      return {
-        status: "deferred",
-        detail: running < 0
-          ? "Signed in. This machine will start using the new account once Codex restarts here; it could not be checked for running work just now, so nothing was restarted."
-          : `Signed in. ${running} Codex ${running === 1 ? "session is" : "sessions are"} still working on this machine, so it was left alone. It moves to the new account once that work finishes.`,
-      };
-    }
+    const blocked=codexRestartDeferral(excludeTurnId,restoring);
+    if(blocked)return blocked;
     if (!codexUpdaterDisabled()) {
       log("error", "provider_activation_failed", { provider: "codex", reason: "automatic_updater_not_disabled" });
       return { status: "failed", restartFailed: true,
@@ -136,6 +151,8 @@ async function activateCodexNow(excludeTurnId?:number): Promise<ActivationReport
       return { status: "failed", restartFailed: true,
         detail: "Codex's background service on this machine was started outside its manager, so it could not be restarted onto the new account. Your sign-in is kept; nothing was switched." };
     }
+    const changed=codexRestartDeferral(excludeTurnId,restoring);
+    if(changed)return changed;
     const restart = unmanaged ? await replaceUnmanagedServer() : await run(MANAGED_CODEX, ["app-server", "daemon", "restart"], 90_000);
     if (restart.code !== 0) {
       log("error", "provider_activation_failed", { provider: "codex", exit_code: restart.code, unmanaged, output: restart.output.slice(0, 500) });
@@ -414,7 +431,7 @@ export async function claudeCredentialsAnswer(home:string|null=null,expectedAcco
   return (await claudeAccountWorks(home,expectedAccount)).ok;
 }
 
-async function codexCredentialsAnswer(expectedAccount:string|null):Promise<boolean>{
+async function codexCredentialsAnswer(expectedAccount:string|null,refreshToken=true):Promise<boolean>{
   // Asked of the running daemon, the process that does his work, and with a renewal forced.
   // A separate `codex exec` answered here before: it ran on its own copy of the token, so it
   // said OK on 2026-09-29 while the daemon had already been refused ("refresh token reused")
@@ -426,7 +443,7 @@ async function codexCredentialsAnswer(expectedAccount:string|null):Promise<boole
   try {
     const answer=await withRetry({operation:'codex-credential-probe',key:'running-daemon',
       policy:RETRY_POLICIES.providerCredentialProbe,
-      run:()=>sharedCodexAppServerClient().request('account/read',{refreshToken:true},{requestTimeoutMs:20_000}),
+      run:()=>sharedCodexAppServerClient().request('account/read',{refreshToken},{requestTimeoutMs:20_000}),
       classifyError:()=> 'transient'});
     account=typeof answer?.account?.email==='string'?answer.account.email:null;
     refused=!account;
@@ -470,9 +487,17 @@ async function performActivation(provider: ProviderKey, releasedBy: ReleaseSourc
     return { status: "applied", detail: "Done. This machine is using the new account now." };
   }
   return oneCodexRestartAtATime(async()=>{
-    const report=await restartAndProveCodex(currentAccount('codex')?.label??null);
+    const rollback=retainedLocalCodexRollback();
+    const local=localCodexAccount();
+    const explicitSignIn=releasedBy==='owner_signin'&&!!local;
+    if(rollback&&!explicitSignIn&&(!rollback.account||rollback.account!==local?.label))
+      return {status:'failed',detail:'The previous Codex login is not confirmed on disk; admission remains held.'};
+    const report=rollback?.account&&local?.label===rollback.account&&await codexCredentialsAnswer(rollback.account,false)
+      ?{status:'applied' as const,detail:'The App Server confirmed the previous Codex account.'}
+      :await restartAndProveCodex(local?.label??null);
     pendingCodexActivation=report.status==='deferred';
     if(report.status==='applied'){
+      if(rollback)holdCodexAdmission(LOCAL_CODEX_SWITCH_HOLD,false);
       releaseUsageContinuationHolds(provider);
       releaseUsageHeldWork(provider);
       if(authHeldInputCount(provider)>0)releaseAuthHold(provider,releasedBy);
@@ -486,8 +511,8 @@ export function withLocalCodexAccountSwitch<T>(work:(prove:typeof restartAndProv
   return oneCodexRestartAtATime(()=>work(restartAndProveCodex));
 }
 
-async function restartAndProveCodex(expectedAccount:string|null,excludeTurnId?:number):Promise<ActivationReport> {
-  const report=await activateCodexNow(excludeTurnId);
+async function restartAndProveCodex(expectedAccount:string|null,excludeTurnId?:number,restoring=false):Promise<ActivationReport> {
+  const report=await activateCodexNow(excludeTurnId,restoring);
   if(report.status==='applied'&&!await codexCredentialsAnswer(expectedAccount))
     return {status:'failed',detail:'Codex restarted, but that account could not sign in from this machine.'};
   return report;
@@ -515,7 +540,8 @@ export function watchAuthHeldCredentials(): () => void {
     if(!interval){interval=setInterval(()=>{for(const provider of providers)check(provider,"interval");},180_000);interval.unref?.();}
   };
   const check=(provider:ProviderKey,source:ReleaseSource)=>{
-    if(stopped || checking.has(provider) || (!authHeldInputCount(provider) && !(provider==='codex'&&pendingCodexActivation)))return;
+    if(stopped||checking.has(provider)||(!authHeldInputCount(provider)
+      &&!(provider==='codex'&&(pendingCodexActivation||retainedLocalCodexRollback()))))return;
     checking.add(provider);
     const runner=providerRunnerTarget(provider);
     const work=runner?checkRunnerAuthHeld(provider,runner,source):activateCredentials(provider,source);
@@ -579,7 +605,7 @@ export function watchAuthHeldCredentials(): () => void {
     }).catch(error=>log('error','codex_admission_hold_expiry_failed',{error:String(error)}));
   };
   expireRunnerHolds();
-  const holdExpiry=setInterval(expireRunnerHolds,30_000);
+  const holdExpiry=setInterval(()=>{expireRunnerHolds();if(retainedLocalCodexRollback())check('codex','interval');},30_000);
   const durableCodexHolds=codexAdmissionRecoveryHolds();
   if(durableCodexHolds.some(({recovery})=>recovery.kind==='runner-rehome'))pendingCodexRepair=true;
   void import('./runner-provider-account-owner').then(module=>module.resumeRunnerCodexAdmissionHolds())
@@ -589,7 +615,7 @@ export function watchAuthHeldCredentials(): () => void {
     void import('./runner-provider-account-owner').then(module=>module.resumeRunnerCodexRuntimeMaintenance())
       .catch(error=>log('error','codex_runtime_maintenance_recovery_failed',{error:String(error)}));
     updateInterval();
-    if(pendingCodexActivation && runningCodexTurns()===0)check('codex','turn_finished');
+    if((pendingCodexActivation||retainedLocalCodexRollback())&&runningCodexTurns()===0)check('codex','turn_finished');
     if(pendingCodexRepair && runningCodexTurns()===0)repair();
   });
   for(const provider of providers)check(provider,'startup');

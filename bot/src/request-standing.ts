@@ -91,6 +91,7 @@ function codexAdmissionWords(source:Database,sessionId:number):{words:string;unt
  const hold=codexAdmissionHoldFact(source,!!parse(session.native_metadata_json)?.outside);
  if(!hold)return null;
  return {words:hold.kind==='runner-activation'?'Waiting for Codex to finish switching accounts':hold.kind==='runner-runtime-maintenance'?'Waiting for Codex to finish updating'
+  :hold.kind==='local-account-rollback'?'Waiting for Concierge to confirm the previous Codex login'
   :'Waiting for Codex to take new work again',untilMs:hold.clearsAtMs};
 }
 

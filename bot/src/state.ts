@@ -4470,16 +4470,26 @@ export function requeueOrphanedPreAdmissionTurn(
   turnId: number,
   ownerInstanceId: string | null,
   nextAttemptMs = 0,
+  options?: { dispatchAttempt?: number; allowPriorAttemptAcknowledgement?: boolean },
 ): boolean {
   return db.transaction(() => {
     const turn = db.query(`
       SELECT session_id, projection_mode, progress_stream_state, progress_stream_ts FROM turns
       WHERE id=? AND status='running' AND owner_instance_id IS ?
+        AND (? IS NULL OR dispatch_attempt=?)
         AND turn_kind IN ('slack_user', 'comparison', 'machine_alert', 'native')
         AND stop_requested_at IS NULL
         AND provider_admission_intended_at IS NULL
         AND provider_started_at IS NULL AND provider_turn_id IS NULL
-        AND provider_input_acknowledged_at IS NULL
+        AND (provider_input_acknowledged_at IS NULL OR (
+          ?=1 AND dispatch_attempt>1
+          AND EXISTS (SELECT 1 FROM session_owner_events prior_attempt
+            WHERE prior_attempt.turn_id=turns.id AND prior_attempt.kind='provider_turn_attempt'
+              AND json_extract(prior_attempt.payload_json,'$.dispatchAttempt')<turns.dispatch_attempt)
+          AND NOT EXISTS (SELECT 1 FROM session_owner_events current_attempt
+            WHERE current_attempt.turn_id=turns.id AND current_attempt.kind='provider_turn_attempt'
+              AND json_extract(current_attempt.payload_json,'$.dispatchAttempt')=turns.dispatch_attempt)
+        ))
         AND NOT EXISTS (SELECT 1 FROM turn_steering_messages
           WHERE turn_id=turns.id AND status IN ('sent', 'sending', 'ambiguous'))
         AND NOT EXISTS (SELECT 1 FROM turn_artifact_deliveries WHERE turn_id=turns.id)
@@ -4487,7 +4497,8 @@ export function requeueOrphanedPreAdmissionTurn(
           SELECT 1 FROM turn_artifact_batches
           WHERE turn_id=turns.id AND status<>'collecting'
         )
-    `).get(turnId, ownerInstanceId) as {
+    `).get(turnId, ownerInstanceId, options?.dispatchAttempt ?? null, options?.dispatchAttempt ?? null,
+      options?.allowPriorAttemptAcknowledgement ? 1 : 0) as {
       session_id: number;
       projection_mode: string;
       progress_stream_state: string;
@@ -4510,8 +4521,10 @@ export function requeueOrphanedPreAdmissionTurn(
           status_projection_error=NULL, status_projection_next_attempt_ms=0,
           status_projection_parked_at=NULL
       WHERE id=? AND status='running' AND owner_instance_id IS ?
+        AND (? IS NULL OR dispatch_attempt=?)
         AND stop_requested_at IS NULL AND provider_admission_intended_at IS NULL
-    `).run(Date.now()+3*60_000, nextAttemptMs, RETRYING_PROVIDER_TURN_STATUS_TEXT, turnId, ownerInstanceId);
+    `).run(Date.now()+3*60_000, nextAttemptMs, RETRYING_PROVIDER_TURN_STATUS_TEXT, turnId, ownerInstanceId,
+      options?.dispatchAttempt ?? null, options?.dispatchAttempt ?? null);
     if (changed.changes !== 1) return false;
     if (turn.projection_mode === "agent" && turn.progress_stream_state === "starting" && !turn.progress_stream_ts) {
       db.query("DELETE FROM agent_progress_messages WHERE turn_id=? AND creation_state='pending'").run(turnId);
@@ -5946,6 +5959,7 @@ for(const row of db.query('SELECT holder,recovery_json,created_at_ms FROM codex_
 }
 if(codexAdmissionHolders.isHeld)log('warn','codex_admission_holders_restored',{holders:codexAdmissionHolders.names});
 export type CodexAdmissionRecovery={kind:'runner-activation';runner:string;account:string;operationId:string}|{kind:'runner-rehome';runner:string}
+  |{kind:'local-account-rollback';account:string|null}
   |{kind:'runner-runtime-maintenance';runner:string;operationId:string;sourceInputId:string;sourceRunId:string;actionId:string;requiredCommit:string};
 export function holdCodexAdmission(holder:string,held:boolean,recovery?:CodexAdmissionRecovery){
   if(held&&recovery){
@@ -5977,7 +5991,7 @@ export function expireCodexRunnerHolds(nowMs=Date.now()):Array<{holder:string;ki
 }
 export function codexAdmissionRecoveryHolds():Array<{holder:string;recovery:CodexAdmissionRecovery}>{
   return (db.query('SELECT holder,recovery_json FROM codex_admission_holds').all() as {holder:string;recovery_json:string}[])
-    .flatMap(row=>{try{const recovery=JSON.parse(row.recovery_json);return recovery&&typeof recovery.runner==='string'?[{holder:row.holder,recovery}]:[];}catch{return [];}});
+    .flatMap(row=>{try{const recovery=JSON.parse(row.recovery_json);return recovery&&(typeof recovery.runner==='string'||recovery.kind==='local-account-rollback')?[{holder:row.holder,recovery}]:[];}catch{return [];}});
 }
 
 function retainedRuntimeMaintenanceAction(runner:string,binding:RuntimeMaintenanceBinding){
@@ -6055,6 +6069,7 @@ export type HeldQueuedRow=ClaimableNotClaimedRow&{hold:string;reason:string;clea
 function codexHoldReason(kind:string):string{
   return kind==='runner-rehome'?'Codex on the server is being restarted under Concierge’s management'
     :kind==='runner-activation'?'Codex on the server is switching accounts'
+    :kind==='local-account-rollback'?'Concierge is confirming the previous Codex login after an account switch'
     :kind==='runner-runtime-maintenance'?'Codex on the server is being updated'
     :'Codex on the server has not finished restarting';
 }
