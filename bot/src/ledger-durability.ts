@@ -20,7 +20,10 @@ const PERIODIC_SYNC_MS = 1_000;
 const SLOW_SYNC_MS = 1_000;
 const STALLED_SYNC_LOG_MS = 60_000;
 const RESTART_AFTER_MS = 5_000;
-const CHECKPOINT = { quietBytes: 64 * 1024 * 1024, forceBytes: 256 * 1024 * 1024, quietPressure: 10, intervalMs: 5_000 };
+// Small copies: a 64 MB copy ran 4.5 s at the median and overlapped an owner stall of 300 ms or
+// more in 52% of cases (2.8% for any window that long), on 2026-12-29. Copying every 4 MB keeps
+// each burst of log reads and database writes short. See docs/architecture/LEDGER-DURABILITY.md.
+const CHECKPOINT = { quietBytes: 4 * 1024 * 1024, forceBytes: 16 * 1024 * 1024, quietPressure: 10, intervalMs: 5_000 };
 
 type Waiter = { changes: number; sampledAtMs: number; precedingSyncId: number | null;
   context?: LedgerBarrierContext; resolve: () => void };
