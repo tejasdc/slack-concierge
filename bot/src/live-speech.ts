@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { ScreenshotRefusal, takeLocalScreenshot } from "./local-screenshot";
 import { LocalCaptureState, localCaptureId } from "./local-capture-state";
 import { log } from "./log";
-import { macVoiceObserver } from "./mac-voice-observer";
+import { macVoiceObserver, type RecordingEndDetails, type RecordingEndReason } from "./mac-voice-observer";
 import { speechEngine } from "./speech-engine";
 import { transcribeWholeRecording } from "./transcription";
 
@@ -69,7 +69,7 @@ async function begin(id: string, mode?: unknown, pageSessionId?: unknown) {
   recording.decoded = new Promise((resolve) => { decoder.on("close", (code) => { recording.ended = true; resolve(code ?? 1); }); decoder.on("error", () => { recording.ended = true; resolve(1); }); });
   recordings.set(id, recording);
   macVoiceObserver.begin(id, mode, pageSessionId, recordings.size - 1);
-  try { await started; } catch (error) { cancel(id); throw error; }
+  try { await started; } catch (error) { cancel(id, "engine_start_failed"); throw error; }
 }
 
 // A decoder that stopped while the page was still recording would otherwise take every later piece
@@ -81,7 +81,7 @@ function live(id: string) {
   if (!recording) throw new SpeechRefusal("SPEECH_UNKNOWN_RECORDING", 404);
   if (recording.ended) {
     log("warn", "live_speech_decoder_ended", { audio_ms: Math.round(recording.frames / 16) });
-    cancel(id);
+    cancel(id, "decoder_ended");
     throw new SpeechRefusal("SPEECH_DECODER_ENDED", 409);
   }
   return recording;
@@ -108,7 +108,7 @@ async function finish(id: string) {
   const recording = recordings.get(id);
   if (!recording) throw new SpeechRefusal("SPEECH_UNKNOWN_RECORDING", 404);
   recordings.delete(id);
-  macVoiceObserver.end(id);
+  macVoiceObserver.end(id, endDetails(recording, "page_finish"));
   finishing++;
   try {
     const stopped = Date.now();
@@ -127,11 +127,19 @@ async function finish(id: string) {
   } finally { finishing--; }
 }
 
-function cancel(id: string) {
+function endDetails(recording: Recording, reason: RecordingEndReason): RecordingEndDetails {
+  return { reason, lastPageContactAt: recording.touchedAt, audioMs: recording.frames / 16 };
+}
+
+// Only a successful finish was logged, so a recording that ended any other way left no trace in
+// the speech log (event 2b119974, 2026-12-31). Each cancel now says why, without words or audio.
+function cancel(id: string, reason: Exclude<RecordingEndReason, "page_finish">) {
   const recording = recordings.get(id);
   if (!recording) return;
   recordings.delete(id);
-  macVoiceObserver.end(id);
+  const details = endDetails(recording, reason);
+  macVoiceObserver.end(id, details);
+  log("info", "live_recording_cancelled", { reason, audio_ms: Math.round(details.audioMs), since_page_contact_ms: Date.now() - recording.touchedAt });
   recording.decoder.kill("SIGKILL");
   speechEngine.cancelStream(recording.stream);
 }
@@ -209,7 +217,7 @@ async function handle(request: Request): Promise<Response> {
         else if (parts[4] === "append") { await append(id, audio()); result = { ok: true }; }
         else if (parts[4] === "drain") result = await drain(id, Number(body.cursor ?? 0));
         else if (parts[4] === "finish") result = await finish(id);
-        else if (parts[4] === "cancel") { cancel(id); result = { ok: true }; }
+        else if (parts[4] === "cancel") { cancel(id, "page_cancel"); result = { ok: true }; }
         else throw new SpeechRefusal("SPEECH_NOT_FOUND", 404);
       } else throw new SpeechRefusal("SPEECH_NOT_FOUND", 404);
     } else throw new SpeechRefusal("SPEECH_NOT_FOUND", 404);
@@ -248,11 +256,11 @@ export function startLiveSpeechListener() {
     servers.push(Bun.serve({ ...options, port: Number(match[2]) + 1, tls: { cert: Bun.file(`${TLS_DIR}/cert.pem`), key: Bun.file(`${TLS_DIR}/key.pem`) } }));
   }
   // A page closed mid-recording never finishes; its stream is dropped rather than held forever.
-  const sweep = setInterval(() => { for (const [id, recording] of recordings) if (Date.now() - recording.touchedAt > IDLE_MS) cancel(id); }, 60_000);
+  const sweep = setInterval(() => { for (const [id, recording] of recordings) if (Date.now() - recording.touchedAt > IDLE_MS) cancel(id, "idle_sweep"); }, 60_000);
   sweep.unref?.();
   macVoiceObserver.start();
   log("info", "live_speech_listener_online", { hostname: match[1], port: Number(match[2]), https_port: servers[1] ? Number(match[2]) + 1 : null, origins: [...ORIGINS] });
-  return { stop: async () => { clearInterval(sweep); await macVoiceObserver.stop(); localCapture.close(); for (const id of [...recordings.keys()]) cancel(id); for (const server of servers) await server.stop(true); } };
+  return { stop: async () => { clearInterval(sweep); for (const id of [...recordings.keys()]) cancel(id, "listener_stopped"); await macVoiceObserver.stop(); localCapture.close(); for (const server of servers) await server.stop(true); } };
 }
 
 export const handleLiveSpeechRequest = handle;

@@ -21,7 +21,15 @@ let lastPersistError: string | null = null;
 
 type ProcessReading = { pid: number; birthAbstime: number; userNs: number; systemNs: number; physicalBytes: number; path: string };
 type Sample = { at: string; elapsedMs: number; helper: ProcessReading | null; engine: ProcessReading | null; launcher: ProcessReading | null; shell: ProcessReading | null; children: ProcessReading[]; error?: string };
-type VoiceEvent = { id: string; mode: "dictation" | "canvas_voice" | "think_aloud" | "unknown"; pageSessionId: string | null; beganAt: string; endedAt?: string; cutoffAt?: string; page: { pid: number; birthAbstime: number; evidence: string } | null; attribution: string; attributionDiagnostics?: AttributionDiagnostics; samples: Sample[]; deadline: number; afterUntil?: number };
+type VoiceEvent = { id: string; mode: "dictation" | "canvas_voice" | "think_aloud" | "unknown"; pageSessionId: string | null; beganAt: string; endedAt?: string; cutoffAt?: string; recordingEnd?: RecordingEnd; page: { pid: number; birthAbstime: number; evidence: string } | null; attribution: string; attributionDiagnostics?: AttributionDiagnostics; samples: Sample[]; deadline: number; afterUntil?: number };
+// How the listener's recording ended, recorded since 2026-12-31. Before that, finish and every
+// cancel looked alike, and an end after the 120 s sampling cutoff was dropped (event 2b119974).
+export type RecordingEndReason = "page_finish" | "page_cancel" | "idle_sweep" | "decoder_ended" | "engine_start_failed" | "listener_stopped";
+type RecordingEnd = {
+  reason: RecordingEndReason | "unknown" | "observer_stopped" | "observer_capacity";
+  at: string; afterCutoff: boolean; lastPageContactAt: string | null; audioMs: number | null;
+};
+export type RecordingEndDetails = { reason: RecordingEndReason; lastPageContactAt: number; audioMs: number };
 // Content-free: process IDs, WebKit page-proxy IDs, timestamps, counts and command outcome classes only.
 type StageOutcome = { stage: "log_query" | "renderer_launch"; outcome: "ok" | "timeout" | "exit" | "signal" | "output_limit" | "spawn_error" | "unknown_error"; elapsedMs: number; exitCode?: number; signal?: string; errorCode?: string };
 type CaptureTransition = { pageProxyId: number; pid: number; from: number; to: number; at: string | null };
@@ -254,6 +262,34 @@ function persist(event: VoiceEvent) {
   });
 }
 
+// Sampling stops at the 120 s cutoff, but the record waits, without further samples, for the
+// listener's recording to really end. The listener ends every recording itself (finish, cancel,
+// decoder or engine failure, its 10-minute idle sweep, or shutdown), so the wait is bounded.
+const awaitingEnd = new Map<string, VoiceEvent>();
+const awaitingEndCapacity = 8;
+
+function closeWithoutListenerEnd(event: VoiceEvent, reason: "observer_stopped" | "observer_capacity") {
+  event.recordingEnd = { reason, at: new Date().toISOString(), afterCutoff: true, lastPageContactAt: null, audioMs: null };
+  persist(event);
+}
+
+function awaitEnd(event: VoiceEvent) {
+  awaitingEnd.set(event.id, event);
+  void settleAttribution(event);
+  if (awaitingEnd.size <= awaitingEndCapacity) return;
+  const [oldestId, oldest] = awaitingEnd.entries().next().value!;
+  awaitingEnd.delete(oldestId);
+  closeWithoutListenerEnd(oldest, "observer_capacity");
+}
+
+function recordingEnd(details: RecordingEndDetails | undefined, afterCutoff: boolean): RecordingEnd {
+  return {
+    reason: details?.reason ?? "unknown", at: new Date().toISOString(), afterCutoff,
+    lastPageContactAt: details && Number.isFinite(details.lastPageContactAt) ? new Date(details.lastPageContactAt).toISOString() : null,
+    audioMs: details && Number.isFinite(details.audioMs) ? Math.round(details.audioMs) : null,
+  };
+}
+
 async function tick() {
   if (busy) return;
   busy = true;
@@ -269,7 +305,8 @@ async function tick() {
       if (now < (event.afterUntil ?? event.deadline)) continue;
       events.delete(id);
       if (now >= event.deadline) event.cutoffAt = new Date().toISOString();
-      persist(event);
+      if (event.endedAt) persist(event);
+      else awaitEnd(event);
     }
     if (!events.size && eventTimer) { clearInterval(eventTimer); eventTimer = undefined; }
   } finally { busy = false; }
@@ -282,7 +319,15 @@ export const macVoiceObserver = {
     timer.unref?.();
     void tick();
   },
-  async stop() { if (timer) clearInterval(timer); if (eventTimer) clearInterval(eventTimer); timer = undefined; eventTimer = undefined; await persistQueue; },
+  async stop() {
+    if (timer) clearInterval(timer);
+    if (eventTimer) clearInterval(eventTimer);
+    timer = undefined; eventTimer = undefined;
+    // The listener ends its recordings before stopping the observer; anything still waiting here
+    // is saved as stopped rather than lost, since its sampling already finished.
+    for (const [id, event] of awaitingEnd) { awaitingEnd.delete(id); closeWithoutListenerEnd(event, "observer_stopped"); }
+    await persistQueue;
+  },
   // otherRecordings counts the listener's other active recordings at begin; a caller that cannot
   // say leaves page identity unprovable, because another recording may own another capturing page.
   begin(id: string, mode: unknown, pageSessionId: unknown, otherRecordings?: number) {
@@ -299,12 +344,21 @@ export const macVoiceObserver = {
     const snapshot = sample().then((current) => { event.samples.push(current); return current; });
     attributionWork.set(event, { snapshot, concurrentRecordings });
   },
-  end(id: string) {
+  end(id: string, details?: RecordingEndDetails) {
+    const late = awaitingEnd.get(id);
+    if (late) {
+      awaitingEnd.delete(id);
+      late.endedAt = new Date().toISOString();
+      late.recordingEnd = recordingEnd(details, true);
+      persist(late);
+      return;
+    }
     const event = events.get(id);
     if (!event) return;
     event.endedAt = new Date().toISOString();
+    event.recordingEnd = recordingEnd(details, false);
     event.afterUntil = Math.min(Date.now() + 30_000, event.deadline);
     void settleAttribution(event);
   },
-  status() { return { activeEvents: events.size, pendingWrites, ringSamples: pre.length, lastSampleAt: last?.at ?? null, lastSampleElapsedMs: last?.elapsedMs ?? null, lastPageAttribution: [...events.values()].at(-1)?.attribution ?? null, lastAttributionReason: [...events.values()].at(-1)?.attributionDiagnostics?.reason ?? null, lastPersistError }; },
+  status() { return { activeEvents: events.size, awaitingEnd: awaitingEnd.size, pendingWrites, ringSamples: pre.length, lastSampleAt: last?.at ?? null, lastSampleElapsedMs: last?.elapsedMs ?? null, lastPageAttribution: [...events.values()].at(-1)?.attribution ?? null, lastAttributionReason: [...events.values()].at(-1)?.attributionDiagnostics?.reason ?? null, lastPersistError }; },
 };
