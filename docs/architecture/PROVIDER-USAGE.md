@@ -765,9 +765,12 @@ exhaustion creates no predicted interruption. When forecasts do not distinguish
 accounts, measured weekly room and the next reset break ties. Claude launches
 from the chosen account's own home on the execution host. Codex uses the shared
 App Server and moves that login through the existing guarded switch at an idle
-boundary. The request remains queued if another Codex turn is still active. If
-a local switch cannot prove restoration of the previous login, Concierge holds
-new Codex turns and confirms that login before resuming them.
+boundary. If the switch must wait for active work, an unnamed opening can start
+on the active login when its fresh reading confirms included room in every
+applicable window. Concierge confirms that login with the App Server before
+submitting the turn. An opening that needs an unavailable login remains queued
+while a safe switch is pending. An unresolved switch holds admission until the
+existing recovery procedure resolves it.
 
 A caller can name the first account explicitly. Its opening turn must use that
 account, and an unavailable account produces a refusal instead of substituting
