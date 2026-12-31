@@ -176,12 +176,25 @@ async function renewClaudeHomeForUsage(home: string, rejected = false): Promise<
 }
 
 /** One account's windows from the usage endpoint, or null when it refuses this token. */
+/**
+ * Claude rate-limits its usage endpoint and says how long to wait. Until 2026-12-31 every account was
+ * asked again every five minutes regardless, while the endpoint answered 429 with Retry-After of about
+ * an hour for all three accounts at once, so usage stayed unknown after he had signed all three in.
+ * One pause for the whole endpoint, because the refusal arrived for every account together.
+ */
+let usageReadPausedUntil = 0;
 async function usageWindows(accessToken: string): Promise<UsageWindow[] | null> {
+  if (Date.now() < usageReadPausedUntil) return null;
   const response = await fetch("https://api.anthropic.com/api/oauth/usage", {
     headers: { authorization: `Bearer ${accessToken}`, "anthropic-beta": "oauth-2025-04-20",
       "user-agent": "Concierge/1.0" },
     signal: AbortSignal.timeout(12_000),
   });
+  if (response.status === 429) {
+    const seconds = Number(response.headers.get("retry-after"));
+    usageReadPausedUntil = Date.now() + (Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : 15 * 60_000);
+    return null;
+  }
   if (!response.ok) return null;
   const usage: any = await response.json();
   const windows: UsageWindow[] = [];
