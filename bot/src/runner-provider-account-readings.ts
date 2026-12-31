@@ -213,15 +213,44 @@ async function usageWindows(accessToken: string): Promise<UsageWindow[] | null> 
 
 const tokenReads = new Map<string, { issuedAt: string; nextAt: number; windows: UsageWindow[] | null; readAt: string | null }>();
 /**
- * Usage asked with the long-lived sign-in itself, which may be limited to inference and refused here.
- * A refusal says nothing about whether work can run, so it never marks the account signed out.
+ * The provider's own allowance figures for a long-lived sign-in. Its token cannot read the usage
+ * endpoint at all (403 "OAuth token does not meet scope requirement user:profile", seen 2026-12-31
+ * once an hour-long 429 lifted), so every account on one stayed "usage unknown". Claude returns the
+ * same subscription figures as headers on every reply, so one one-token reply from the smallest
+ * model reads them; asked every 15 minutes to keep that cost negligible.
+ */
+async function headerWindows(accessToken: string): Promise<UsageWindow[] | null> {
+  const response = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: { authorization: `Bearer ${accessToken}`, "anthropic-version": "2023-06-01", "anthropic-beta": "oauth-2025-04-20",
+      "content-type": "application/json", "user-agent": "Concierge/1.0" },
+    body: JSON.stringify({ model: "claude-haiku-5-5", max_tokens: 1,
+      system: "You are Claude Code, Anthropic's official CLI for Claude.", messages: [{ role: "user", content: "hi" }] }),
+    signal: AbortSignal.timeout(30_000),
+  });
+  const header = (name: string) => response.headers.get(`anthropic-ratelimit-unified-${name}`);
+  const windows: UsageWindow[] = [];
+  const add = (name: string, key: string) => {
+    const fraction = Number(header(`${key}-utilization`));
+    if (header(`${key}-utilization`) === null || !Number.isFinite(fraction)) return;
+    const reset = Number(header(`${key}-reset`));
+    windows.push({ name, usedPercent: Math.round(fraction * 1000) / 10,
+      resetsAt: Number.isFinite(reset) && reset > 0 ? new Date(reset * 1000).toISOString() : null, willLastToReset: null, runsOutAt: null });
+  };
+  add("5-hour", "5h");
+  add("Weekly", "7d");
+  return windows.length ? windows : null;
+}
+/**
+ * Usage for an account running on its long-lived sign-in, read from the provider's reply headers.
+ * A failed read says nothing about whether work can run, so it never marks the account signed out.
  */
 async function longLivedWindows(home: string, token: ClaudeTokenRecord): Promise<{ windows: UsageWindow[]; readAt: string } | null> {
   let prior = tokenReads.get(home);
   if (!prior || prior.issuedAt !== token.issuedAt || Date.now() >= prior.nextAt) {
     let windows: UsageWindow[] | null = null;
-    try { windows = await usageWindows(token.token); } catch { /* unknown */ }
-    prior = { issuedAt: token.issuedAt, nextAt: Date.now() + 5 * 60_000, windows: windows?.length ? windows : null,
+    try { windows = await headerWindows(token.token); } catch { /* unknown */ }
+    prior = { issuedAt: token.issuedAt, nextAt: Date.now() + 15 * 60_000, windows: windows?.length ? windows : null,
       readAt: windows?.length ? new Date().toISOString() : null };
     tokenReads.set(home, prior);
   }
