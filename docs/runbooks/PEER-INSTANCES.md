@@ -68,9 +68,13 @@ audio or words. CPU use for an interval is the delta of cumulative user plus sys
 for the same PID and birth identity divided by the sample interval; never join different births.
 Older `begin` callers remain valid and have unknown mode and page session ID.
 `endedAt` means the listener's recording actually ended. If the 120-second observation limit
-arrives first, the record has `cutoffAt`; the limit is not a speech stop. Since 2026-12-31 sampling
-still stops at `cutoffAt`, but the record waits without further samples until the listener's
-recording ends, then gains `endedAt` and `recordingEnd` with `afterCutoff: true`. `recordingEnd`
+arrives first, the record has `cutoffAt`; the limit is not a speech stop. The record is saved at
+`cutoffAt` with its bounded samples, as before. Since 2026-12-31 the observer then keeps waiting,
+without further samples, for the listener's recording to end, and completes that same saved
+record (same recording ID and begin time, still without an end) by adding `endedAt` and
+`recordingEnd` with `afterCutoff: true`; its samples and attribution are not changed, and no
+second record is written. A crash before the end leaves the saved cut-off record with no end,
+which stays unknown. `recordingEnd`
 says how it ended (`page_finish`, `page_cancel`, `idle_sweep` after 10 minutes without page
 contact, `decoder_ended`, `engine_start_failed`, `listener_stopped`), the last time the page sent
 audio or read results, and the decoded audio length; the speech log also gains one
