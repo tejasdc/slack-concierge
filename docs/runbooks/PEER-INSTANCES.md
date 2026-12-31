@@ -74,7 +74,11 @@ without further samples, for the listener's recording to end, and completes that
 record (same recording ID and begin time, still without an end) by adding `endedAt` and
 `recordingEnd` with `afterCutoff: true`; its samples and attribution are not changed, and no
 second record is written. A crash before the end leaves the saved cut-off record with no end,
-which stays unknown. `recordingEnd`
+which stays unknown. Each write freezes the end and samples when it is queued, and the file holds
+at most one row per recording ID and begin time: an existing row is only ever completed once,
+and a completion whose cut-off write never reached the file appends the whole record. An orderly
+listener stop saves recordings still sampling or in their 30-second tail with the samples they
+already have (no invented cutoff, no extra sample). `recordingEnd`
 says how it ended (`page_finish`, `page_cancel`, `idle_sweep` after 10 minutes without page
 contact, `decoder_ended`, `engine_start_failed`, `listener_stopped`), the last time the page sent
 audio or read results, and the decoded audio length; the speech log also gains one
