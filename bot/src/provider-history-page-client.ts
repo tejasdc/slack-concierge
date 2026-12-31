@@ -70,8 +70,16 @@ export class ProviderHistoryPageClient {
   }
   /** Tops up one Codex conversation's kept history window in the background; failures only cost the next open. */
   prepareCodexWindow(sessionId:number,thread:string){
-    void this.request({operation:'prepare',sessionId:`concierge:${sessionId}`,cwd:'',cursor:null,limit:1,after:null,thread}).catch(()=>{});
+    // One top-up per conversation at a time: a change during one asks for exactly one more after
+    // it, so a burst of completed items costs at most two top-ups, not one per item.
+    if(this.preparing.has(thread)){this.preparing.set(thread,true);return;}
+    this.preparing.set(thread,false);
+    void this.request({operation:'prepare',sessionId:`concierge:${sessionId}`,cwd:'',cursor:null,limit:1,after:null,thread}).catch(()=>{}).finally(()=>{
+      const again=this.preparing.get(thread);this.preparing.delete(thread);
+      if(again)this.prepareCodexWindow(sessionId,thread);
+    });
   }
+  private readonly preparing=new Map<string,boolean>();
   /** Loads the worker before the first open asks for a page, instead of during it. */
   warm(){if(!this.sealed)this.ensure();}
   request(work:Work):Promise<unknown>{

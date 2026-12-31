@@ -876,7 +876,10 @@ on the runner is refused as `PROVIDER_ACCOUNT_HOME_UNAVAILABLE: … for <account
 2026-12-17 hey@tejas.nyc's cleared sign-in made every history read of its conversations fail.
 A Codex history read whose account is not the live root's current sign-in reads the live root
 (`~/.codex`), where the shared App Server writes every conversation; on 2026-12-29 an account
-switch made every Codex timestamp read for tejas@chann.app fail.
+switch made every Codex timestamp read for tejas@chann.app fail. A Codex timestamp read may carry the
+caller's kept rollout mark (`from`); the runner then reads only past it, checks that the mark names
+this thread's own rollout in that home, and returns the new mark, so a runner restart does not
+rescan whole long rollouts.
 
 Usage breakdown follows the same boundary. The runner scans its registered account homes into its
 own incremental cache. For a report, the owner sends a compressed, one-week snapshot of the
