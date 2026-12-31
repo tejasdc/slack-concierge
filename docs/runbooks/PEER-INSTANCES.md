@@ -67,8 +67,17 @@ the listener. The file holds no
 audio or words. CPU use for an interval is the delta of cumulative user plus system nanoseconds
 for the same PID and birth identity divided by the sample interval; never join different births.
 Older `begin` callers remain valid and have unknown mode and page session ID.
-`endedAt` means the recording actually finished or was cancelled. If the 120-second observation
-limit arrives first, the record has `cutoffAt` and no `endedAt`; the limit is not a speech stop.
+`endedAt` means the listener's recording actually ended. If the 120-second observation limit
+arrives first, the record has `cutoffAt`; the limit is not a speech stop. Since 2026-12-31 sampling
+still stops at `cutoffAt`, but the record waits without further samples until the listener's
+recording ends, then gains `endedAt` and `recordingEnd` with `afterCutoff: true`. `recordingEnd`
+says how it ended (`page_finish`, `page_cancel`, `idle_sweep` after 10 minutes without page
+contact, `decoder_ended`, `engine_start_failed`, `listener_stopped`), the last time the page sent
+audio or read results, and the decoded audio length; the speech log also gains one
+`live_recording_cancelled` line per non-finish end. The listener ends every recording itself, so
+the wait is bounded by its idle sweep; at most eight records wait, and any still waiting at
+shutdown are saved as `observer_stopped`. Earlier records, such as 2b119974 (cut off with no end
+reported), stay as written: their end was never captured.
 
 The observer names a page renderer only from WebKit's own per-recording capture report. When a
 thnkr.ing page opens the microphone, the Web App logs `WebPageProxy::updateReportedMediaCaptureState`
