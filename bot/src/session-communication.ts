@@ -86,7 +86,7 @@ import {ProviderCapabilityUnavailableError} from './provider-policy';
 import {codexAccountSwitchReply} from './codex-account-switch-receipt';
 import { log } from './log';
 import { deliverRequestReminder } from './request-reminder-carrier';
-import { HOLD_WAKE_MS, PARKED_WAKE_MS, PARKED_WAKE_WINDOW_MS, parkedWakeText, QUIET_WAKE_MS, QUIET_WAKES_BEFORE_STALL, QUIET_WAKES_PER_WINDOW, QUIET_WAKE_WINDOW_MS, requestWatchWait, dependencySettledSince, dependencyStuck, holdWakeText, liveWatchOf, quietWakeText, requestStanding, requestThreadPostMs, requestThreadRoots, runPostedIntoRequestThread } from './request-standing';
+import { HOLD_WAKE_MS, PARKED_WAKE_MS, PARKED_WAKE_WINDOW_MS, parkedWakeText, QUIET_WAKE_MS, QUIET_WAKES_BEFORE_STALL, QUIET_WAKES_PER_WINDOW, QUIET_WAKE_WINDOW_MS, requestWatchWait, dependencySettledSince, dependencyStuck, holdWakeText, liveWatchOf, quietWakeText, requestStanding, requestThreadPostMs, requestThreadRoots, requestTopicRoots, runHasVisibleForwardedAnswer, runPostedIntoRequestThread } from './request-standing';
 import { heldPrerequisite } from './request-prerequisite-hold';
 import { STEP_ASKS, finishedTodoRefusal, type TodoState } from './question-todos';
 import {boundSearchResponse,conceptQuery} from './search-response-boundary';
@@ -240,6 +240,7 @@ export function chatgptRequestLine(): string {
 export const CHATGPT_ASK_FOR_CONTEXT = 'First, before any work: check whether anything you need is missing from this message and its files (code, the data model, database schema, architecture, logs, constraints, or any other context). If something you need is missing, reply only with a numbered list of exactly what you need and why, then stop; I will send it in this same conversation and you will do the work then. If nothing you need is missing, say so in one line, list any optional context that would improve the answer and mark it optional, then do the work in full. Never save a request for context until the end of your answer.';
 const action = (value: string) => { if (typeof value !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(value))
     throw new Error('A stable source-scoped action_id is required.'); return value; };
+const QUIET_WAKE_INPUT=/^request-quiet:([^:]+):\d+(?::session:[1-9][0-9]*)?$/;
 const text = (value: string) => { if (typeof value !== 'string' || !value.trim())
     throw new Error('A nonempty message is required.'); return value; };
 /** A reply or post is a message: words, files, or both. Only an empty one is refused. */
@@ -464,6 +465,12 @@ export class SessionCommunicationCoordinator {
         const retained = retainSlackInput(source.channel_id, source.message_ts);
         return { ...this.actor({input_id:retained.id,run_id:nativeRunId(claim.turn_id)}),
             source: {channel_id:source.channel_id,message_ts:source.message_ts},root:claim.reply_thread_ts };
+    }
+    /** A steered input can cite the same run while the run's actual opener remains the quiet wake. */
+    private quietWakeInputId(actor:Actor):string|null {
+        if(actor.inputId&&QUIET_WAKE_INPUT.test(actor.inputId))return actor.inputId;
+        const opener=db.query('SELECT accepted_input_id FROM turns WHERE id=? AND session_id=?').get(actor.turn,actor.session) as {accepted_input_id:string|null}|null;
+        return opener?.accepted_input_id&&QUIET_WAKE_INPUT.test(opener.accepted_input_id)?opener.accepted_input_id:null;
     }
     /**
      * A frozen ask resumed by a later run of the same session. The live run authenticates the
@@ -1465,6 +1472,17 @@ export class SessionCommunicationCoordinator {
             const topicId=namedTopic??topicOfRoot(rootInputId);
             if(input.topic&&input.topic!==topicId)
                 throw new Error(`That destination does not belong to thread ${input.topic}. Nothing was posted.`);
+            if(input.keep_working){
+                const quietWake=QUIET_WAKE_INPUT.exec(this.quietWakeInputId(actor)??'');
+                if(quietWake){
+                    const request=db.query('SELECT request_id,source_session_id,target_session_id,thread_root_input_id FROM session_communication_requests WHERE request_id=? AND outcome IS NULL AND thread_root_input_id IS NOT NULL')
+                        .get(quietWake[1]) as {request_id:string;source_session_id:number;target_session_id:number;thread_root_input_id:string}|null;
+                    const requestRoots=request?requestTopicRoots(db,request.request_id,request.thread_root_input_id,request.source_session_id):[];
+                    const sameTopic=!!request&&request.target_session_id===actor.session&&requestRoots.includes(rootInputId);
+                    if(request&&sameTopic&&runHasVisibleForwardedAnswer(db,request,actor.session,nativeRunId(actor.turn)))
+                        throw new Error('A forwarded answer from this turn is already visible in this topic and satisfies the quiet reminder. Do not publish a second reminder update; declare the outcome now, or send a final reply if the request is complete. Nothing was posted.');
+                }
+            }
             if(router){
                 const opening=getAcceptedSessionInput(sourceInputId);
                 if(opening?.origin==='service'&&JSON.parse(opening.payload_json).alreadyPostedInThread===true)
@@ -1615,9 +1633,10 @@ export class SessionCommunicationCoordinator {
 
     /** The routed entrance reads outside the outcome transaction. Committed retries need no peer. */
     async prepareOutcomeWatchWait(input:{source:CommunicationSource;action_id:string;outcome:string}) {
-        const wake=input.outcome==='done'&&input.source?.input_id?.match(/^request-quiet:([^:]+):\d+/);
-        if(!wake||!this.dependencies.peers)return;
+        if(input.outcome!=='done'||!this.dependencies.peers)return;
         const actor=this.actor(input.source);
+        const wake=this.quietWakeInputId(actor)?.match(QUIET_WAKE_INPUT);
+        if(!wake)return;
         if(db.query('SELECT 1 FROM session_inputs WHERE scope=? AND action_id=? AND receipt_json IS NOT NULL')
             .get(`communication:${actor.inputId}`,input.action_id))return;
         const parent=db.query('SELECT * FROM session_communication_requests WHERE request_id=? AND thread_root_input_id IS NOT NULL')
@@ -1689,7 +1708,7 @@ export class SessionCommunicationCoordinator {
             if(saved.duplicate)return {...JSON.parse(saved.input.receipt_json??'{}'),duplicate:true};
             // A turn opened by the hourly quiet wake of a thread request owes that thread a post he can read (or the request's final
             // reply): a quiet progress reply or a bare `done` left concierge:9427 silent for hours (2026-12-23).
-            const quietWake=input.outcome!=='failed'&&actor.inputId?/^request-quiet:([^:]+):\d+/.exec(actor.inputId):null;
+            const quietWake=input.outcome!=='failed'?this.quietWakeInputId(actor)?.match(QUIET_WAKE_INPUT):null;
             let waitingRequestId:string|null=null;
             if(quietWake){
                 const open=db.query('SELECT request_id,source_session_id,target_session_id,thread_root_input_id FROM session_communication_requests WHERE request_id=? AND outcome IS NULL AND thread_root_input_id IS NOT NULL')
