@@ -158,6 +158,24 @@ export function updateSessionMetadata(sessionId:number, change:Partial<NativeSes
     ||('inboxRole' in change&&change.inboxRole!=='project-router')||change.inbox===false))throw new Error(INBOX_PIN_REFUSAL);
   db.query('UPDATE sessions SET native_metadata_json=? WHERE id=?').run(JSON.stringify({...sessionMetadata(session),...change}),sessionId);
   executionChanged();
+  if('title' in change)nameCodexThreadOf(sessionId);
+}
+/**
+ * Keep the session's Codex thread named after the session and filed in the Agents section, so the
+ * ChatGPT app lists words instead of the opening identity header. Fire and forget: naming is a
+ * side effect that never fails, delays or retries a turn (codex-thread-naming.ts logs a failure).
+ */
+function nameCodexThreadOf(sessionId:number){
+  try{
+    const session=getSessionById(sessionId);
+    if(!session||session.provider_id!=='codex'||!session.agent_session_uuid)return;
+    const meta=sessionMetadata(session);
+    // Only threads Concierge created: an imported or reconstructed conversation is not one.
+    if(meta.origin&&meta.origin!=='native')return;
+    const {codexThreadName,nameAndFileCodexThread}=require('./codex-thread-naming') as typeof import('./codex-thread-naming');
+    const name=codexThreadName({title:meta.title,summary:meta.summary});
+    if(name)void nameAndFileCodexThread(session.agent_session_uuid,name);
+  }catch(error){log('warn','codex_thread_naming_skipped',{session_id:sessionId,error_message:error instanceof Error?error.message:String(error)});}
 }
 export function normalizeSessionTitle(value:unknown):string|undefined {
   if(value===undefined)return undefined;
@@ -257,6 +275,7 @@ export function bindSessionProvider(sessionId:number, provider:ProviderId, uuid:
     }
   }
   executionChanged();
+  if(provider==='codex')nameCodexThreadOf(sessionId);
 }
 export function getAcceptedSessionInput(id:string) {
   return db.query('SELECT * FROM session_inputs WHERE id=?').get(id) as AcceptedSessionInput|null;
