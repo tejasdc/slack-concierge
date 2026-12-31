@@ -273,7 +273,7 @@ const REASONING_EFFORT_SYNONYMS: Record<string, ReasoningEffort> = {
 export const CHATGPT_THINKING_LEVELS = ["light", "medium", "high", "extra-high", "pro"] as const;
 export type ChatgptThinkingLevel = typeof CHATGPT_THINKING_LEVELS[number];
 export const DEFAULT_CHATGPT_THINKING: ChatgptThinkingLevel = "pro";
-// Tejas's own ChatGPT chats (asked for through the Inbox) run at Extra High on the newest model, in
+// Tejas's own ChatGPT chats (asked for through the Inbox) run at the top thinking level on the newest model, in
 // his normal chat list; agents' chats run at Pro inside the "Agents" project. Tejas, 2026-10-09: "my
 // ... session should also definitely use the, the highest, extra high thinking levels. In the
 // latest model". The model value carries whose chat it is: "tejas:<level>" for his.
