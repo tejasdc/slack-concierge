@@ -199,7 +199,7 @@ import {storedUsage,withResetAdvice,accountAvailability} from './provider-usage-
 import {budgetBriefWithProviderRoom} from './provider-start-choice';
 import type {ProviderAuthEphemera} from './provider-auth-ephemera';
 import {MANAGED_CODEX,activateCredentials,claudeAccountWorks,claudeCredentialsAnswer,runningCodexTurns,externallyRunningCodexTurns,withLocalCodexAccountSwitch,releaseAuthHold,retainLocalCodexRollback,retainedLocalCodexRollback,LOCAL_CODEX_ROLLBACK_HOLD,type ActivationReport} from './provider-activation';
-import {resumeBlockedParkedHeadTurns,releaseAuthHeldWork,observeExecutionChanges,executionChanged} from './state';
+import {resumeBlockedParkedHeadTurns,releaseAuthHeldWork,observeExecutionChanges,executionChanged,codexAdmissionHeld} from './state';
 import {activateRunnerCodexAccount} from './runner-provider-account-owner';
 import {noticeTime,publishProviderFreeNotice} from './provider-free-notice';
 import {accountHome,setRunnerAccountInUse,codexAccountIdForLabel} from './provider-accounts';
@@ -1800,6 +1800,14 @@ export class SessionExecutionHost {
     const stop=()=>turnStopWasRequested(turnId)
       &&cancelRunningTurnAndReleaseSession(turnId,this.options.instanceId,'Stopped before provider admission.');
     if(stop())return 'stopped';
+    const defer=()=>{
+      if(requeueOrphanedPreAdmissionTurn(turnId,this.options.instanceId,Date.now()+providerRetryDelayMs(claim.dispatch_attempt),
+        {dispatchAttempt:claim.dispatch_attempt,allowPriorAttemptAcknowledgement:true}))return 'queued' as const;
+      if(stop())return 'stopped' as const;
+      throw new Error('The queued Codex turn could not be safely returned before admission.');
+    };
+    const admissionHeld=()=>this.codexSwitching||codexAdmissionHeld();
+    if(admissionHeld())return defer();
     const target=codexOpeningAccount(named,model,runner);
     if(!target){
       if(named!==null)throw new Error(`Concierge could not verify sign-in and available allowance for Codex account ${named}.`);
@@ -1807,18 +1815,24 @@ export class SessionExecutionHost {
     }
     const binding={account:target.label,home:null};
     if(target.active)return binding;
-    const defer=()=>{
-      if(requeueOrphanedPreAdmissionTurn(turnId,this.options.instanceId,Date.now()+providerRetryDelayMs(claim.dispatch_attempt),
-        {dispatchAttempt:claim.dispatch_attempt,allowPriorAttemptAcknowledgement:true}))return 'queued' as const;
-      if(stop())return 'stopped' as const;
-      throw new Error('The queued Codex turn could not be safely returned before admission.');
+    const startOnActiveAccountOrDefer=()=>{
+      // The forecast is a preference for unnamed openings. A live or unresolved switch
+      // still fences admission, even when the previous account's allowance looks usable.
+      if(named===null&&!admissionHeld()){
+        const active=codexOpeningAccount(null,model,runner,{activeOnly:true});
+        if(active){
+          log('info','codex_opening_kept_active_account',{turn_id:turnId,runner,account:active.label,preferred_account:target.label});
+          return {account:active.label,home:null};
+        }
+      }
+      return defer();
     };
-    if(this.codexSwitching||runningCodexTurns(turnId)!==0||externallyRunningCodexTurns()!==0)return defer();
+    if(runningCodexTurns(turnId)!==0||externallyRunningCodexTurns()!==0)return startOnActiveAccountOrDefer();
     try {
       const switched=await this.putCodexAccountInUse(target.source,{turnId,operationId:`opening:${turnId}:${claim.dispatch_attempt}`});
       if(stop())return 'stopped';
       if(switched.status==='completed')return binding;
-      if(switched.activation?.status==='deferred')return defer();
+      if(switched.activation?.status==='deferred')return startOnActiveAccountOrDefer();
       throw new Error(switched.detail??`Codex could not confirm the switch to ${target.label}.`);
     } catch (error) {
       if(stop())return 'stopped';

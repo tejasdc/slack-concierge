@@ -5976,7 +5976,9 @@ export function holdCodexAdmission(holder:string,held:boolean,recovery?:CodexAdm
 export function codexAdmissionHoldSince(holder:string):number|null{
   return (db.query('SELECT created_at_ms FROM codex_admission_holds WHERE holder=?').get(holder) as {created_at_ms:number}|null)?.created_at_ms??null;
 }
-export function codexAdmissionHeld(holder:string):boolean{return codexAdmissionHolders.names.includes(holder);}
+export function codexAdmissionHeld(holder?:string):boolean{
+  return holder===undefined?codexAdmissionHolders.isHeld:codexAdmissionHolders.names.includes(holder);
+}
 /** Reopen admission for a holder while keeping its durable row (its operation's retained intent). */
 export function openCodexAdmissionKeepingIntent(holder:string):void{
   if(!codexAdmissionHolders.set(holder,false))return;

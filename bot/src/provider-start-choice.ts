@@ -169,7 +169,7 @@ export function chooseProviderForNewWork(canStart: (provider: AutomaticProvider)
     if(!canStart(provider))return [];
     if(openingAccountPolicy&&provider==='codex'){
       const model=resolveProviderAlias(AUTOMATIC_PROVIDER_ALIASES.codex).model;
-      const opening=model&&modelCapacityRefused(provider,model,now)?null:codexOpeningAccount(null,model??null,providerRunnerTarget('codex'),now);
+      const opening=model&&modelCapacityRefused(provider,model,now)?null:codexOpeningAccount(null,model??null,providerRunnerTarget('codex'),{now});
       if(opening)return [{provider,account:opening.label,used:opening.horizon.used,paidCredits:false,
         resetsAt:null,windowResetAt:null,providerRoom:providerTotalRoom(provider,now)}];
     }

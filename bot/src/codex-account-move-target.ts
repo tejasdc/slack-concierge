@@ -86,7 +86,8 @@ export function codexAccountForNextTurn(now=Date.now()):string|null {
 
 /** New conversations may use any kept account with verified included room on this
  * machine. The caller must activate the selected login before submitting work. */
-export function codexOpeningAccount(named: string|null, model: string|null, runner: string|null, now=Date.now()) {
+export function codexOpeningAccount(named: string|null, model: string|null, runner: string|null,
+  {activeOnly=false,now=Date.now()}: {activeOnly?:boolean;now?:number} = {}) {
   const usage=providerAccountUsage('codex');
   if(!usage||usage.problem||(runner&&usage.sourceRunner!==runner))return null;
   const current=currentAccount('codex')?.label??usage.accounts.find(account=>account.current)?.label;
@@ -98,6 +99,7 @@ export function codexOpeningAccount(named: string|null, model: string|null, runn
     const windows=includedAllowanceWindows('codex',account,model);
     if(!windows.length||windows.some(window=>!Number.isFinite(window.usedPercent)||window.usedPercent>=100))return [];
     const active=account.label===current;
+    if(activeOnly&&!active)return [];
     const profile=profiles.find(item=>item.label===account.label&&item.signedIn);
     const source=active||runner?account.label:profile?codexProfileSource(profile.id):null;
     if(!source||(!active&&named===null&&codexMoveRecentlyRefused(account.label,now)))return [];
