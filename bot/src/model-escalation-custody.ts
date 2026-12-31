@@ -158,7 +158,8 @@ const NUMBER_WORD=`(?:${Object.keys(NUMBER_WORDS).join('|')}|\\d+)`;
 const SPOKEN_VERSION=new RegExp(`\\b(GP[TD]?\\s*-?\\s*)?(${NUMBER_WORD}(?:\\s+point\\s+${NUMBER_WORD})*)(?=\\s*-?\\s*(?:Astra|Sol)\\b)`,'gi');
 export function resolveSpokenVersions(words:string):string {
   const digits=words.replace(SPOKEN_VERSION,(whole:string,prefix:string|undefined,spoken:string)=>
-    /[a-z]/i.test(spoken)?`${prefix??''}${spoken.split(/\s+point\s+/i).map(part=>NUMBER_WORDS[part.toLowerCase()]??part).join('.')}`:whole);
+    // A number word is a version only with "point" or a GPT prefix; "one Astra session" is a count.
+    /[a-z]/i.test(spoken)&&(!!prefix||/\spoint\s/i.test(spoken))?`${prefix??''}${spoken.split(/\s+point\s+/i).map(part=>NUMBER_WORDS[part.toLowerCase()]??part).join('.')}`:whole);
   return digits.replace(/\b(?:GP[TD]?\s*-?\s*)?(\d+(?:\s+\d+)?(?:\.\d+)*)\s*-?\s*(Astra|Sol)\b/gi,(whole:string,number:string,name:string)=>{
     // A model's exact id ("gpt-6-astra") names only itself.
     if(/^gpt-[\d.]+-(?:astra|sol)$/i.test(whole))return whole;

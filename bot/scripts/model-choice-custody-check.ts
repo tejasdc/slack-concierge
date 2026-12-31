@@ -158,6 +158,7 @@ for(const phrase of ['Use GP 16.3 Astra','Use GP 666.3 Astra','Use 6.32 Astra','
   "Use GP 66.3 Astra. Actually, don't.","Use Fable to review Astra's output"])
   {text=phrase;assert.equal(humanChoseTopModel('human',CURRENT_ASTRA_MODEL),false,phrase);}
 text='Use GP 66.2 Astra';assert.equal(humanChoseTopModel('human','gpt-6.2-astra'),true,'the repair keeps a retired version retired');
+text='Use one Astra session for this';assert.equal(humanChoseTopModel('human',CURRENT_ASTRA_MODEL),true,'a counted number word is not a version');
 text="Use Fable to review Astra's output";assert.equal(humanChoseTopModel('human','claude-fable-5-2'),true);
 text='Use Claude Fable 5.1';assert.equal(humanChoseTopModel('human','claude-fable-5-2'),false);
 // Rollover: if 6.4 became current, a repaired 6.3 still names only 6.3, while the family name floats.
