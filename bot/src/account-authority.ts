@@ -337,7 +337,10 @@ export function canTakeAnyWork(provider: ProviderId, account: AccountRef, now: n
       worstClearsAt = worstClearsAt === null ? verdict.clearsAtMs : Math.max(worstClearsAt, verdict.clearsAtMs);
     }
     // If a verdict is `no-home` / `signed-out` / `reading-stale`, further model checks won't help.
-    if (verdict.reason !== "cached-refusal" && verdict.reason !== "reading-exhausted") {
+    // `unknown` can be one model's own gap: a reading taken from Claude's reply headers names no
+    // Fable-only weekly window, so Fable (first in the chain) read unknown and Accounts showed
+    // "status unknown" for accounts whose Opus week had room (2026-12-31). Try the next model.
+    if (verdict.reason !== "cached-refusal" && verdict.reason !== "reading-exhausted" && verdict.reason !== "unknown") {
       return verdict;
     }
   }
