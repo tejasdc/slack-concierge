@@ -1386,7 +1386,7 @@ ChatGPT finishes. The browser is remote-box's always-running real Chrome
 
 `--chatgpt-project <https://chatgpt.com/g/g-p-<lowercase-alphanumeric>/project|g-p-id>`
 selects an exact native ChatGPT project, separately from the development `--project`.
-It accepts ordinary `--effort` (agent default `pro`, `--his-chat` default `extra-high`); its retained model is
+It accepts ordinary `--effort` (agent default `pro`, `--his-chat` default `pro`, the top step ChatGPT offers since 2026-12-15); its retained model is
 `[tejas:]project:<g-p-id>:<thinking-level>`. The browser confirms the selected project
 before sending. An explicit project overrides the default Agents project or ordinary chat
 destination without changing whose chat it is. Its displayed agent name is `ChatGPT · Pro`

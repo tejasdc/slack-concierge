@@ -277,7 +277,10 @@ export const DEFAULT_CHATGPT_THINKING: ChatgptThinkingLevel = "pro";
 // his normal chat list; agents' chats run at Pro inside the "Agents" project. Tejas, 2026-10-09: "my
 // ... session should also definitely use the, the highest, extra high thinking levels. In the
 // latest model". The model value carries whose chat it is: "tejas:<level>" for his.
-export const DEFAULT_HIS_CHATGPT_THINKING: ChatgptThinkingLevel = "extra-high";
+// "Highest" is the top step ChatGPT offers: since its 2026-12-15 change that is GPT-6.3 Astra Pro
+// (steps 6.2 Sol Instant/Medium/High, 6.3 Astra Light/Medium/Pro; Extra High no longer exists), and
+// every "extra-high" own chat stopped before Send (run d161a8c7, 2026-12-30).
+export const DEFAULT_HIS_CHATGPT_THINKING: ChatgptThinkingLevel = "pro";
 export const HIS_CHATGPT_PREFIX = "tejas:";
 // Historical GPT metadata is "gpt:<g-…>" after the owner prefix: the
 // GPT runs on the model its maker chose, so it carries no thinking level. Tejas, 2026-10-13, asking
