@@ -145,4 +145,23 @@ assert.equal(humanChoseTopModel('human','claude-fable-5-2'),true,'Fable from the
 spoken='I mean, never use Astra for this.';
 assert.equal(humanChoseTopModel('human',CURRENT_ASTRA_MODEL),false,'a spoken refusal still refuses');
 spoken=null;
+// A garbled version number is resolved against the real versions in the model list (2026-12-31:
+// "GP 66.3 Astra" in his poster-thread message). The one repair is a doubled major number, to that
+// exact version; spoken numbers are read as digits; anything else names nothing. Cases from the
+// ChatGPT Pro critique of the rule.
+text="Please work with a better intelligent agent here. Uh, get us GP 66.3 Astra here to do all of the design based on the Fred against India poster. And some of my inspirations.";
+assert.equal(humanChoseTopModel('human',CURRENT_ASTRA_MODEL),true,'his Dec 31 words choose the current Astra');
+for(const phrase of ['Use GP 66.3 Astra','Use GP 6 6.3 Astra','Use GP six point three Astra','Use GP 6 point three Astra','Use Fable and Astra'])
+  {text=phrase;assert.equal(humanChoseTopModel('human',CURRENT_ASTRA_MODEL),true,phrase);}
+for(const phrase of ['Use GP 16.3 Astra','Use GP 666.3 Astra','Use 6.32 Astra','Use 63 Astra','Use GP 66.2 Astra','Use GP six point two Astra',
+  'Use GP 6.2    Astra','Use GPT-6.2-Astra','Use Astra 6.2','Use GP 6.2.3 Astra','Use GPT-6.4 Astra','Use GP 66.3 Astra if the cheaper model fails',
+  "Use GP 66.3 Astra. Actually, don't.","Use Fable to review Astra's output"])
+  {text=phrase;assert.equal(humanChoseTopModel('human',CURRENT_ASTRA_MODEL),false,phrase);}
+text='Use GP 66.2 Astra';assert.equal(humanChoseTopModel('human','gpt-6.2-astra'),true,'the repair keeps a retired version retired');
+text='Use one Astra session for this';assert.equal(humanChoseTopModel('human',CURRENT_ASTRA_MODEL),true,'a counted number word is not a version');
+text="Use Fable to review Astra's output";assert.equal(humanChoseTopModel('human','claude-fable-5-2'),true);
+text='Use Claude Fable 5.1';assert.equal(humanChoseTopModel('human','claude-fable-5-2'),false);
+// Rollover: if 6.4 became current, a repaired 6.3 still names only 6.3, while the family name floats.
+text='Use GP 66.3 Astra';assert.equal(humanChoseTopModel('human','gpt-6.4-astra'),false,'a repaired version never authorizes a newer one');
+text='Use Astra';assert.equal(humanChoseTopModel('human','gpt-6.4-astra'),true);
 console.log('human model, provider and effort choices reject questions and conditions');
