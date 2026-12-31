@@ -34,9 +34,12 @@ export async function readRunnerClaudeTranscriptChunk(input:{runner:string;accou
 }
 
 /** Returns provider timestamps keyed by the exact Codex turn and item identities. */
-export async function readRunnerCodexTimestamps(runner:string,account:string,threadId:string,identities:readonly {turnId:string;itemId:string}[]):Promise<Map<string,string|null>>{
+/** With `from` (a kept rollout mark, or null for the start), the runner reads only past it and returns
+ * the new mark; without it, the runner uses its own in-memory position, lost when it restarts. */
+export async function readRunnerCodexTimestamps(runner:string,account:string,threadId:string,identities:readonly {turnId:string;itemId:string}[],
+  from?:{path:string;identity:string;offset:number}|null):Promise<Map<string,string|null>&{mark?:{path:string;identity:string;offset:number}|null}>{
   if(identities.length>2_000)throw new Error('INVALID_PROVIDER_HISTORY_IDENTITIES');
-  const result=await runnerMachineCall<any>(runner,'provider-history.codex.timestamps',{account,threadId,identities});
+  const result=await runnerMachineCall<any>(runner,'provider-history.codex.timestamps',{account,threadId,identities,...(from===undefined?{}:{from})});
   if(!result||result.threadId!==threadId||!Array.isArray(result.timestamps)||result.timestamps.length>500_000)
     throw new Error('INVALID_PROVIDER_HISTORY_REPLY');
   const timestamps=new Map<string,string|null>();
@@ -47,7 +50,10 @@ export async function readRunnerCodexTimestamps(runner:string,account:string,thr
     if(timestamps.has(key))throw new Error('INVALID_PROVIDER_HISTORY_REPLY');
     timestamps.set(key,row.timestamp);
   }
-  return timestamps;
+  const mark=result.mark;
+  // A runner from before marks ignores `from` and answers without one; the caller then keeps its old mark.
+  const valid=mark===null||mark&&typeof mark.path==='string'&&typeof mark.identity==='string'&&Number.isSafeInteger(mark.offset)&&mark.offset>=0;
+  return Object.assign(timestamps,from===undefined||mark===undefined||!valid?{}:{mark});
 }
 
 /** Matches an authored subject against one exact provider conversation. Legacy null-account
