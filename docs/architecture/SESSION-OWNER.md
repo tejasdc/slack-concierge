@@ -239,7 +239,18 @@ A working holder has no hold wake and no hold episode. A web chat holder is neve
 `sessions post --thread <root> --keep-working` command (an update, not the answer, so it never rings
 his phone), or a final reply. A turn that the wake opened cannot declare any outcome but `failed` while
 the request is open until the turn has posted into that thread (a post whose source run is this turn's);
-the refusal names the post command. A held request has at most one such wake queued behind its hold.
+the refusal names the post command. A forwarded answer from the same run also satisfies the wake when
+the holder authored it, even when the answer cites a different exact steered input, and it is visible
+in the main conversation under any root in that canonical topic. A post in another topic or inside a
+nested message thread does not count; neither do quiet progress-only partials or collapsed posts. A
+quiet final with visible words does count.
+If that answer already satisfies a quiet wake, a later
+`--keep-working` post from that same wake into the topic is refused as redundant; the turn can declare
+its outcome or send a final reply. Ordinary posts made outside that reminder action keep their normal
+behavior. Reminder text first tells the holder to answer a pending forwarded human reply about its work
+once with `sessions reply <request-id> --partial --answers-question --mine "<what of your work it is about>" -- "<answer>"`.
+That creates the visible answer and satisfies the reminder. A held request has at most one such wake
+queued behind its hold.
 After the third wake with no visible post since the first, the request is stalled ("no thread post after
 three hourly reminders") so the Inbox router reassigns it; the count lives on the request row
 (`quiet_streak_since_ms`, `quiet_streak_count`) and starts again only when a visible post lands after it

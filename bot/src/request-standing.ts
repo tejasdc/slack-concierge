@@ -9,6 +9,7 @@ import {noticeTime} from './notice-time';
 import {inboxRequestRoot,topicRouteAnchor} from './inbox-request-root';
 import {observationForWatch,WATCH_GAP_MS} from './watch-observation';
 import {unrequestedProgressPostSql} from './inbox-progress-post';
+import {activePostCollapseSql} from './inbox-collapse-visibility';
 
 /**
  * Where one open request stands, computed once, for every surface (docs/plans/2026-11-16-request-standing.md).
@@ -259,6 +260,15 @@ export function requestThreadRoots(source:Database,requestId:string,threadRoot:s
  return [...new Set([root,threadRoot,topicRouteAnchor(source,inboxSessionId,root)].filter((id):id is string=>!!id))];
 }
 
+const visibleForwardedAnswerSql=`event.kind='post'
+  AND event.input_id IN (SELECT value FROM json_each(?))
+  AND json_extract(event.payload_json,'$.postedBy')='owner-forward'
+  AND json_extract(event.payload_json,'$.postedBySession')=?
+  AND json_extract(event.payload_json,'$.answerSource.runId') IS NOT NULL
+  AND json_extract(event.payload_json,'$.messageThreadRootId') IS NULL
+  AND NOT (${unrequestedProgressPostSql})
+  AND NOT EXISTS (SELECT 1 FROM session_owner_events collapsed WHERE ${activePostCollapseSql('collapsed','event.event_id')})`;
+
 /**
  * When his thread last heard from this request: its creation or the latest post a person reading the thread sees,
  * from any author (a final reply's forward counts). A quiet progress reply, a turn ending and a progress event do not:
@@ -269,15 +279,45 @@ export function requestThreadPostMs(source:Database,row:{request_id:string;creat
  const roots=requestThreadRoots(source,row.request_id,row.thread_root_input_id,row.source_session_id);
  const post=source.query(`SELECT max(CAST(strftime('%s',event.created_at) AS INTEGER))*1000 AS at FROM session_owner_events event
    WHERE event.kind='post' AND event.input_id IN (SELECT value FROM json_each(?)) AND NOT (${unrequestedProgressPostSql})`).get(JSON.stringify(roots)) as {at:number|null}|null;
- return Math.max(row.created_at_ms,post?.at??0);
+ const topicRoots=requestTopicRoots(source,row.request_id,row.thread_root_input_id,row.source_session_id);
+ const target=source.query('SELECT target_session_id FROM session_communication_requests WHERE request_id=?').get(row.request_id) as {target_session_id:number}|null;
+ const forwarded=source.query(`SELECT max(CAST(strftime('%s',event.created_at) AS INTEGER))*1000 AS at FROM session_owner_events event
+   WHERE ${visibleForwardedAnswerSql}
+   AND CAST(strftime('%s',event.created_at) AS INTEGER)*1000>=?`)
+    .get(JSON.stringify(topicRoots),`concierge:${target?.target_session_id??-1}`,row.created_at_ms) as {at:number|null}|null;
+ return Math.max(row.created_at_ms,post?.at??0,forwarded?.at??0);
+}
+
+/** Every root currently filed under the request's canonical topic can show in the same main conversation. */
+export function requestTopicRoots(source:Database,requestId:string,threadRoot:string,sourceSessionId:number):string[]{
+ const canonicalRoot=inboxRequestRoot(source,requestId,threadRoot)??threadRoot;
+ const anchor=topicRouteAnchor(source,sourceSessionId,canonicalRoot);
+ const roots=[...new Set([canonicalRoot,anchor].filter((item):item is string=>!!item))];
+ const topic=(source.query('SELECT topic_id FROM inbox_topic_roots WHERE root_input_id=?').get(canonicalRoot)
+  ??(anchor?source.query('SELECT topic_id FROM inbox_topic_roots WHERE root_input_id=?').get(anchor):null)) as {topic_id:string}|null;
+ if(!topic)return roots;
+ const topicRoots=source.query('SELECT root_input_id FROM inbox_topic_roots WHERE topic_id=?').all(topic.topic_id) as {root_input_id:string}[];
+ const topicRootIds=topicRoots.map(item=>item.root_input_id);
+ const anchors=topicRootIds.filter(root=>root.startsWith('topic-change:'))
+  .map(root=>topicRouteAnchor(source,sourceSessionId,root)).filter((item):item is string=>!!item);
+ return [...new Set([...topicRootIds,...anchors])];
+}
+
+/** A forwarded answer is visible progress when the holder authored it in the main topic conversation during this run. */
+export function runHasVisibleForwardedAnswer(source:Database,row:{request_id:string;source_session_id:number;thread_root_input_id:string|null},sessionId:number,runId:string):boolean{
+ if(!row.thread_root_input_id)return false;
+ const roots=requestTopicRoots(source,row.request_id,row.thread_root_input_id,row.source_session_id);
+ return !!source.query(`SELECT 1 FROM session_owner_events event WHERE ${visibleForwardedAnswerSql}
+   AND json_extract(event.payload_json,'$.answerSource.runId')=? LIMIT 1`).get(JSON.stringify(roots),`concierge:${sessionId}`,runId);
 }
 
 /** Whether this run has posted into the request's thread, which is what a quiet wake's turn owes. */
 export function runPostedIntoRequestThread(source:Database,row:{request_id:string;source_session_id:number;thread_root_input_id:string|null},sessionId:number,runId:string):boolean{
  if(!row.thread_root_input_id)return false;
  const roots=requestThreadRoots(source,row.request_id,row.thread_root_input_id,row.source_session_id);
- return !!source.query(`SELECT 1 FROM session_owner_events event WHERE event.kind='post' AND event.input_id IN (SELECT value FROM json_each(?))
+ const ordinary=!!source.query(`SELECT 1 FROM session_owner_events event WHERE event.kind='post' AND event.input_id IN (SELECT value FROM json_each(?))
    AND json_extract(event.payload_json,'$.postSource.runId')=? AND json_extract(event.payload_json,'$.postedBySession')=? LIMIT 1`).get(JSON.stringify(roots),runId,`concierge:${sessionId}`);
+ return ordinary||runHasVisibleForwardedAnswer(source,row,sessionId,runId);
 }
 
 const threadPostCommand=(root:string)=>`router-actions.sh sessions post --thread ${root} --keep-working --action-id <a stable id> -- <a finding, milestone or real blocker for Tejas>`;
@@ -288,7 +328,7 @@ const threadPostCommand=(root:string)=>`router-actions.sh sessions post --thread
  */
 export function quietWakeText(standing:RequestStanding,requestLabel:string,minutesQuiet:number,threadRoot:string):string{
  return `${requestLabel} has had no update in Tejas's thread for ${minutesQuiet} minutes and is still open. Where it stands: ${standing.text}. `
-  +'If a confirmed watch or active renewing series is already named on this request, you may end quietly. Otherwise post a useful finding, milestone or real blocker: '
+  +'If this turn also carries a forwarded human reply about your work in this same topic, answer that request once with sessions reply <request-id> --partial --answers-question --mine "<what of your work it is about>" -- "<answer>". The answer satisfies this reminder only when it appears in this topic\'s main conversation; a reply in another topic or inside a nested message thread does not. Do not add a reminder-specific post after answering. If no such same-topic main-conversation answer applies and a confirmed watch or active renewing series is already named on this request, you may end quietly. If neither applies, post a useful finding, milestone or real blocker: '
   +`${threadPostCommand(threadRoot)}. Or close the request with a final reply (completed, failed, or hand it back). Without one of these, ending your turn is refused.`;
 }
 

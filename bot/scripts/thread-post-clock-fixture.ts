@@ -16,8 +16,8 @@ process.env.CONCIERGE_WORKSPACE_ROOT=scratch;
 process.env.CONCIERGE_TEST_MODE='1';
 process.env.CONCIERGE_TEST_AUTHORIZATION=REQUEST_STANDING_TEST_AUTHORIZATION;
 
-const [{db,claimNextQueuedTurn,markTurnProviderAdmissionIntended,acknowledgeTurnProviderInput},
-  {SessionOwner},{SessionCommunicationCoordinator},{nativeRunId,updateSessionMetadata},{topicsCommand},{requestStanding,requestThreadPostMs,HOLD_WAKE_MS,QUIET_WAKE_MS},{STILL_WAITING_AFTER_MS}]=await Promise.all([
+const [{db,claimNextQueuedTurn,markTurnProviderAdmissionIntended,acknowledgeTurnProviderInput,markTurnSteeringMessageSending,markTurnSteeringMessageSent},
+  {SessionOwner},{SessionCommunicationCoordinator},{nativeRunId,updateSessionMetadata,retainSessionInput,recordSessionEvent,attachSessionSteering},{topicsCommand},{requestStanding,requestThreadPostMs,HOLD_WAKE_MS,QUIET_WAKE_MS},{STILL_WAITING_AFTER_MS}]=await Promise.all([
   import('../src/state'),import('../src/session-owner'),import('../src/session-communication'),import('../src/session-inputs'),import('../src/session-topics'),import('../src/request-standing'),import('../src/request-liveness')]);
 
 const errors:unknown[]=[];
@@ -57,7 +57,10 @@ try {
   const root=router.inputId;
   const actor={sessionId:router.sessionId,turnId:router.turnId,inputId:root,runId:router.source.run_id};
   const area=topicsCommand(actor,{verb:'area.create',action_id:'area',name:'Thread post fixture'}).area;
-  topicsCommand(actor,{verb:'create',action_id:'topic',title:'Followed thread',roots:[root],area_ids:[area.id]});
+  const secondRoot=retainSessionInput({sessionId:router.sessionId,scope:'fixture-root',actionId:'second-root',
+    kind:'input',origin:'agent',sourceInputId:root,sourceRunId:router.source.run_id,payload:{text:'A second message in the same topic.'}}).input.id;
+  recordSessionEvent({eventId:`accepted:${secondRoot}`,sessionId:router.sessionId,inputId:secondRoot,kind:'accepted',payload:{}});
+  topicsCommand(actor,{verb:'create',action_id:'topic',title:'Followed thread',roots:[root,secondRoot],area_ids:[area.id]});
   const create=async()=>{const made=await owner.create({clientActionId:randomUUID(),provider:'codex',purpose:'chat'});return {id:Number(made.session.id.slice(10)),address:made.session.address};};
   const ask=async(label:string,to:{address:string})=>{
     const sent=await communication.ask({source:router.source,action_id:`clock-${label}`,address:to.address,thread:root,transcriptCorrections:[],summary:`Work ${label}`,text:`Do ${label}.`,requestedEffect:'work'});
@@ -141,6 +144,38 @@ try {
   await tick(HOUR+MINUTE);
   assert.deepEqual(quietInputs(quietId).map(input=>input.id),[`request-quiet:${quietId}:1`,`request-quiet:${quietId}:2`],'an hour after the post, the next wake');
   assert.equal(row(quietId).quiet_streak_count,1,'the post began the count again: this is the first wake since it');
+  db.query("UPDATE turns SET status='cancelled' WHERE status='queued' AND session_id<>?").run(quiet.id);
+  const nextWake=run();
+  assert.equal(nextWake.inputId,`request-quiet:${quietId}:2`);
+  (communication as any).stopped=false;
+  const forwarded=owner.submit(inbox.session.id,{clientActionId:'fixture-forwarded-question',text:'What happened at step 4?',
+    replyToMessage:{kind:'message',sessionId:inbox.session.id,messageId:secondRoot},deliverTo:`concierge:${quiet.id}`,
+    agentSource:{inputId:root,runId:router.source.run_id}});
+  const forwardRequest=db.query('SELECT request_id FROM session_communication_requests WHERE source_input_id=?')
+    .get(forwarded.operation.inputId) as {request_id:string}|null;
+  assert.ok(forwardRequest,'the marked test input was forwarded');
+  // The disposable host substitutes for the provider transport, acknowledging the same
+  // retained request as steering into the already-running reminder turn.
+  const steering=attachSessionSteering(`request:${forwardRequest.request_id}`,nextWake.turnId);
+  markTurnSteeringMessageSending(steering.steering_id!);
+  markTurnSteeringMessageSent(steering.steering_id!);
+  const steeringSource={input_id:steering.id,run_id:nextWake.source.run_id};
+  const answer='Step 4 finished. The migration is ready for its final check.';
+  await communication.reply({source:steeringSource,action_id:'answer-forward',request_id:forwardRequest.request_id,text:answer,
+    final:false,answers_question:true,mine:'The migration this session is testing'});
+  const postsInWake=()=>db.query(`SELECT event_id,input_id,payload_json FROM session_owner_events
+    WHERE kind='post' AND (json_extract(payload_json,'$.answerSource.runId')=? OR json_extract(payload_json,'$.postSource.runId')=?)`)
+    .all(nextWake.source.run_id,nextWake.source.run_id) as {event_id:string;input_id:string;payload_json:string}[];
+  assert.equal(postsInWake().length,1);
+  assert.equal(postsInWake()[0]!.input_id,secondRoot);
+  assert.equal(JSON.parse(postsInWake()[0]!.payload_json).postedBySession,`concierge:${quiet.id}`);
+  db.query('UPDATE session_owner_events SET created_at=datetime(?/1000,\'unixepoch\') WHERE event_id=?').run(clock,postsInWake()[0]!.event_id);
+  assert.equal(requestThreadPostMs(db,row(quietId)),Math.floor(clock/1000)*1000,'a visible forwarded answer from the current holder advances the quiet clock');
+  assert.throws(()=>communication.post({source:nextWake.source,action_id:'repeat-as-reminder',thread:root,text:answer,keep_working:true}),
+    /already.*(?:answer|update)|(?:answer|update).*already/i,'the same wake cannot require or publish a second progress post');
+  communication.outcome({source:steeringSource,action_id:'wake-done-after-forward',outcome:'done'});
+  assert.equal(postsInWake().length,1,'the forwarded answer alone satisfies the quiet wake');
+  (communication as any).stopped=true;
   endTurns(quiet.id);
 
   // Phase 3: a watch that expires leaves the request with no live watch; a thread silent for an hour wakes its holder.
@@ -312,7 +347,7 @@ try {
 
   // Replay the cross-machine case through two isolated owners and the real exact status route.
   const {PeerClient,SessionPeers}=await import('../src/session-peers');
-  const {enqueueSessionInput,retainSessionInput}=await import('../src/session-inputs');
+  const {enqueueSessionInput}=await import('../src/session-inputs');
   const {sessionAddress}=await import('../src/session-owner');
   const {getSessionById}=await import('../src/state');
   const {requestApiHandler}=await import('../src/routed-request-api');
