@@ -211,10 +211,11 @@ async function attribute(shell: ProcessReading | null, candidates: ProcessReadin
   return finish("unique_webkit_capture_page", "unique", evidence, { pid: renderer.pid, birthAbstime: renderer.birthAbstime, evidence: `Web App ${shell.pid} page proxy ${page.pageProxyId} reported starting active microphone capture; only capturing page; live child; no other listener recording` });
 }
 
-// A cut-off record is written at the cutoff, so its bounded samples survive a crash. A later end
-// completes that same stored record (same recording ID and begin time, still without an end):
-// only `endedAt` and `recordingEnd` are added; its samples and attribution stay as stored, so the
-// late end is never mistaken for more observed samples or a second recording.
+// One stored row per recording, identified by its ID and begin time. A cut-off record is written
+// at the cutoff, so its bounded samples survive a crash; a later end completes that row once,
+// adding only `endedAt` and `recordingEnd`, and never touches its samples or attribution. A row
+// that already exists in any other state is left exactly as stored. A completion whose cut-off
+// write never reached the file appends the whole record instead, so nothing is lost.
 async function writeEvent(event: VoiceEvent, lateEnd: boolean) {
   await mkdir(stateDir, { recursive: true });
   const path = join(stateDir, "voice-process-events.json");
@@ -223,8 +224,10 @@ async function writeEvent(event: VoiceEvent, lateEnd: boolean) {
   catch (error) {
     if (!(error && typeof error === "object" && "code" in error && error.code === "ENOENT")) throw error;
   }
-  const stored = lateEnd ? previous.find((item) => item.id === event.id && item.beganAt === event.beganAt && item.cutoffAt && !item.endedAt && !item.recordingEnd) : undefined;
+  const stored = previous.find((item) => item.id === event.id && item.beganAt === event.beganAt);
   if (stored) {
+    const completable = lateEnd && stored.cutoffAt && !stored.endedAt && !stored.recordingEnd;
+    if (!completable) return;
     if (event.endedAt) stored.endedAt = event.endedAt;
     stored.recordingEnd = event.recordingEnd;
   }
@@ -261,8 +264,11 @@ function settleAttribution(event: VoiceEvent) {
 function persist(event: VoiceEvent, lateEnd = false) {
   // A shared temp path and read-modify-write file require one writer, including overlapping finishes.
   pendingWrites++;
+  // The end and samples are frozen when the write is queued: an end arriving while this write
+  // waits for attribution or the queue belongs to its own later completion, not to this row.
+  const frozen = { endedAt: event.endedAt, cutoffAt: event.cutoffAt, recordingEnd: event.recordingEnd && { ...event.recordingEnd }, samples: event.samples.slice() };
   const settled = settleAttribution(event);
-  persistQueue = persistQueue.then(() => settled).then(() => writeEvent(event, lateEnd)).then(() => {
+  persistQueue = persistQueue.then(() => settled).then(() => writeEvent({ ...event, ...frozen }, lateEnd)).then(() => {
     lastPersistError = null;
   }).catch((error) => {
     lastPersistError = error instanceof Error ? error.message.slice(0, 100) : "unknown";
@@ -333,8 +339,14 @@ export const macVoiceObserver = {
     if (timer) clearInterval(timer);
     if (eventTimer) clearInterval(eventTimer);
     timer = undefined; eventTimer = undefined;
-    // The listener ends its recordings before stopping the observer; anything still waiting here
-    // is saved as stopped rather than lost, since its sampling already finished.
+    // A recording still sampling, or in its 30-second tail after an end, is saved with the samples
+    // it already has; no cutoff is invented and no further sample is taken. One the listener never
+    // ended is marked observer_stopped. Anything waiting for a late end is closed the same way.
+    for (const [id, event] of events) {
+      events.delete(id);
+      if (!event.endedAt) event.recordingEnd = { reason: "observer_stopped", at: new Date().toISOString(), afterCutoff: false, lastPageContactAt: null, audioMs: null };
+      persist(event);
+    }
     for (const [id, event] of awaitingEnd) { awaitingEnd.delete(id); closeWithoutListenerEnd(event, "observer_stopped"); }
     await persistQueue;
   },
