@@ -101,6 +101,9 @@ const standinNativeClient:CodexAppServerClientLike & {close():Promise<void>}={
       });
       return {turn:{id:'successor-native-turn'}};
     }
+    // Binding a session names its thread and files it in Agents (codex-thread-naming.ts); the fake daemon answers only those.
+    if(method==='threadSection/list')return {data:[{id:'fixture-agents-section',name:'Agents',appearance:null}],nextCursor:null};
+    if(method==='threadSection/create'||method==='thread/name/set'||method==='thread/section/move')return {};
     throw new Error(`unexpected native request ${method}`);
   },async close(){},
 };
