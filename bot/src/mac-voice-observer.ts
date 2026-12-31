@@ -211,7 +211,11 @@ async function attribute(shell: ProcessReading | null, candidates: ProcessReadin
   return finish("unique_webkit_capture_page", "unique", evidence, { pid: renderer.pid, birthAbstime: renderer.birthAbstime, evidence: `Web App ${shell.pid} page proxy ${page.pageProxyId} reported starting active microphone capture; only capturing page; live child; no other listener recording` });
 }
 
-async function writeEvent(event: VoiceEvent) {
+// A cut-off record is written at the cutoff, so its bounded samples survive a crash. A later end
+// completes that same stored record (same recording ID and begin time, still without an end):
+// only `endedAt` and `recordingEnd` are added; its samples and attribution stay as stored, so the
+// late end is never mistaken for more observed samples or a second recording.
+async function writeEvent(event: VoiceEvent, lateEnd: boolean) {
   await mkdir(stateDir, { recursive: true });
   const path = join(stateDir, "voice-process-events.json");
   let previous: VoiceEvent[] = [];
@@ -219,8 +223,13 @@ async function writeEvent(event: VoiceEvent) {
   catch (error) {
     if (!(error && typeof error === "object" && "code" in error && error.code === "ENOENT")) throw error;
   }
+  const stored = lateEnd ? previous.find((item) => item.id === event.id && item.beganAt === event.beganAt && item.cutoffAt && !item.endedAt && !item.recordingEnd) : undefined;
+  if (stored) {
+    if (event.endedAt) stored.endedAt = event.endedAt;
+    stored.recordingEnd = event.recordingEnd;
+  }
   const cutoff = Date.now() - eventRetentionMs;
-  const retained = [...previous, event]
+  const retained = (stored ? previous : [...previous, event])
     .filter((item) => Date.parse(item.beganAt) >= cutoff)
     .map((item) => ({ ...item, samples: item.samples.slice(-100) }));
   await writeFile(`${path}.tmp`, JSON.stringify(retained), { mode: 0o600 });
@@ -249,11 +258,11 @@ function settleAttribution(event: VoiceEvent) {
   return work.settled;
 }
 
-function persist(event: VoiceEvent) {
+function persist(event: VoiceEvent, lateEnd = false) {
   // A shared temp path and read-modify-write file require one writer, including overlapping finishes.
   pendingWrites++;
   const settled = settleAttribution(event);
-  persistQueue = persistQueue.then(() => settled).then(() => writeEvent(event)).then(() => {
+  persistQueue = persistQueue.then(() => settled).then(() => writeEvent(event, lateEnd)).then(() => {
     lastPersistError = null;
   }).catch((error) => {
     lastPersistError = error instanceof Error ? error.message.slice(0, 100) : "unknown";
@@ -262,20 +271,21 @@ function persist(event: VoiceEvent) {
   });
 }
 
-// Sampling stops at the 120 s cutoff, but the record waits, without further samples, for the
-// listener's recording to really end. The listener ends every recording itself (finish, cancel,
-// decoder or engine failure, its 10-minute idle sweep, or shutdown), so the wait is bounded.
+// Sampling stops at the 120 s cutoff and the record is saved then. The observer keeps waiting,
+// without further samples, for the listener's recording to really end, and adds that end to the
+// saved record. The listener ends every recording itself (finish, cancel, decoder or engine
+// failure, its 10-minute idle sweep, or shutdown), so the wait is bounded; a crash before then
+// leaves the saved cut-off record with no end, which stays unknown.
 const awaitingEnd = new Map<string, VoiceEvent>();
 const awaitingEndCapacity = 8;
 
 function closeWithoutListenerEnd(event: VoiceEvent, reason: "observer_stopped" | "observer_capacity") {
   event.recordingEnd = { reason, at: new Date().toISOString(), afterCutoff: true, lastPageContactAt: null, audioMs: null };
-  persist(event);
+  persist(event, true);
 }
 
 function awaitEnd(event: VoiceEvent) {
   awaitingEnd.set(event.id, event);
-  void settleAttribution(event);
   if (awaitingEnd.size <= awaitingEndCapacity) return;
   const [oldestId, oldest] = awaitingEnd.entries().next().value!;
   awaitingEnd.delete(oldestId);
@@ -305,8 +315,8 @@ async function tick() {
       if (now < (event.afterUntil ?? event.deadline)) continue;
       events.delete(id);
       if (now >= event.deadline) event.cutoffAt = new Date().toISOString();
-      if (event.endedAt) persist(event);
-      else awaitEnd(event);
+      persist(event);
+      if (!event.endedAt) awaitEnd(event);
     }
     if (!events.size && eventTimer) { clearInterval(eventTimer); eventTimer = undefined; }
   } finally { busy = false; }
@@ -350,7 +360,7 @@ export const macVoiceObserver = {
       awaitingEnd.delete(id);
       late.endedAt = new Date().toISOString();
       late.recordingEnd = recordingEnd(details, true);
-      persist(late);
+      persist(late, true);
       return;
     }
     const event = events.get(id);
