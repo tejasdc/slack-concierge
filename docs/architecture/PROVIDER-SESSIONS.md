@@ -844,7 +844,12 @@ The one exception is a session an agent started for his work on his verified
 choice of that model: it keeps the model for that work's later turns. His
 words are what he typed plus the transcript of any voice recording on the same
 message (Concierge's own transcription), and "GPT-6 Astra", his name for the
-family, chooses the current Astra.
+family, chooses the current Astra. A version spoken with a GPT family name is
+resolved against the real versions in Concierge's model list: spoken numbers
+become digits, an exact version names only itself, a doubled major number
+("66.3") repairs to that exact version, and anything else names no model
+(failure record `docs/incidents/2026-12-31-garbled-model-version-refused.md`).
+A possessive ("Astra's output") is not a choice of that model.
 Two kinds of work carry their authority forward instead. A standing judgment
 agent (a role marked `judgment` in the standing-agent registry: the
 engineering-process steward, Thinkering's nightly review and the AI provider

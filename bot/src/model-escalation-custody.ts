@@ -2,7 +2,7 @@ import {getAcceptedSessionInput,sessionInputProvenance} from './session-inputs';
 import {db} from './state';
 import {topModel} from './model-escalation';
 import {isThinkingModel} from './implementation-models';
-import {CHATGPT_THINKING_LEVELS,providerSpokenNames} from './aliases';
+import {CHATGPT_THINKING_LEVELS,THINKING_MODEL_CHOICES,providerSpokenNames} from './aliases';
 
 // Split his message into statements, keeping decimal model versions ("GPT-6.1") whole and
 // retaining each statement's closing mark so questions can be told apart.
@@ -82,7 +82,9 @@ export function hisWordsChoose(words:string,mention:RegExp,after?:RegExp):boolea
       // "Never, ever use Astra": a clause that is only "never" negates the next one; a lone
       // "No," answers what came before ("No, use Astra").
       const negatedBefore=index>0&&/^\s*(?:never|not\s+ever)\s*$/i.test(clauses[index-1]!);
-      if(negatedBefore||NEGATION.test(pre)||SET_ASIDE.test(pre)||ALTERNATIVE.test(rest)||RETRACTED.test(rest))return false;
+      // "Astra's output" names something the model made, not the model to run.
+      const possessive=/^'s\b/i.test(rest);
+      if(possessive||negatedBefore||NEGATION.test(pre)||SET_ASIDE.test(pre)||ALTERNATIVE.test(rest)||RETRACTED.test(rest))return false;
       // A remark has the name or a pronoun as its subject; a command starts with its verb.
       const instruction=(index===0&&(want||!!request))||(pre!==''&&!NOT_IMPERATIVE.test(body));
       return instruction&&(!after||after.test(rest));
@@ -128,6 +130,47 @@ export function modelMention(model:string):RegExp|null {
   return null;
 }
 
+/**
+ * The speech recogniser garbles version numbers ("GPT-6.3 Astra" came back as "GP 66.3 Astra" on
+ * 2026-12-31). Before his words are read, each version spoken with a GPT family name is resolved
+ * against the real versions in Concierge's own model list, never an agent's correction:
+ * - spoken numbers become digits ("six point three" → 6.3);
+ * - an exact real version stays that version, so a retired one never chooses the current model;
+ * - the one repair is a doubled major number ("66.3", "6 6.3" → 6.3), and it resolves to that
+ *   exact version, retired or current;
+ * - anything else stays unresolved and keeps its span, so the bare name inside it is not read as
+ *   a choice and the refusal stands.
+ * A ChatGPT Pro design critique on 2026-12-31 rejected matching any real version as a suffix
+ * ("16.3" would pass) and treating unknown versions as the current model ("6.4" would pass).
+ * His typed and dictated text are not told apart, so the repair applies to both; no real version
+ * is spelled with a doubled major, so a typed one can only be the same garble.
+ */
+const GPT_FAMILY_VERSIONS:Record<string,string[]>=(()=>{
+  const families:Record<string,Set<string>>={};
+  for(const id of THINKING_MODEL_CHOICES){
+    const match=/^gpt-([\d.]+)-(astra|sol)$/i.exec(id);
+    if(match)(families[match[2]!.toLowerCase()]??=new Set()).add(match[1]!);
+  }
+  return Object.fromEntries(Object.entries(families).map(([name,versions])=>[name,[...versions]]));
+})();
+const NUMBER_WORDS:Record<string,string>={zero:'0',one:'1',two:'2',three:'3',four:'4',five:'5',six:'6',seven:'7',eight:'8',nine:'9',ten:'10'};
+const NUMBER_WORD=`(?:${Object.keys(NUMBER_WORDS).join('|')}|\\d+)`;
+const SPOKEN_VERSION=new RegExp(`\\b(GP[TD]?\\s*-?\\s*)?(${NUMBER_WORD}(?:\\s+point\\s+${NUMBER_WORD})*)(?=\\s*-?\\s*(?:Astra|Sol)\\b)`,'gi');
+export function resolveSpokenVersions(words:string):string {
+  const digits=words.replace(SPOKEN_VERSION,(whole:string,prefix:string|undefined,spoken:string)=>
+    /[a-z]/i.test(spoken)?`${prefix??''}${spoken.split(/\s+point\s+/i).map(part=>NUMBER_WORDS[part.toLowerCase()]??part).join('.')}`:whole);
+  return digits.replace(/\b(?:GP[TD]?\s*-?\s*)?(\d+(?:\s+\d+)?(?:\.\d+)*)\s*-?\s*(Astra|Sol)\b/gi,(whole:string,number:string,name:string)=>{
+    // A model's exact id ("gpt-6-astra") names only itself.
+    if(/^gpt-[\d.]+-(?:astra|sol)$/i.test(whole))return whole;
+    const known=GPT_FAMILY_VERSIONS[name.toLowerCase()]??[];
+    if(known.includes(number))return `GPT-${number} ${name}`;
+    const doubled=/^(\d+)\s*\1(\.\d+)$/.exec(number);
+    const repaired=doubled?`${doubled[1]}${doubled[2]}`:null;
+    if(repaired&&known.includes(repaired))return `GPT-${repaired} ${name}`;
+    return `GPT-${number.replace(/\s+/g,'_')} ${name}`;
+  });
+}
+
 export function humanChoseTopModel(sourceInputId:string|undefined,model:string):boolean {
   const human=humanWords(sourceInputId);
   if(!human)return false;
@@ -135,7 +178,7 @@ export function humanChoseTopModel(sourceInputId:string|undefined,model:string):
     &&Array.isArray(human.provenance.humanModelChoices)
     &&human.provenance.humanModelChoices.some((choice:unknown)=>typeof choice==='string'&&topModel(choice)===topModel(model));
   const mention=modelMention(model);
-  return !!mention&&!!topModel(model)&&hisWordsChoose(human.words,mention);
+  return !!mention&&!!topModel(model)&&hisWordsChoose(resolveSpokenVersions(human.words),mention);
 }
 
 /** Verified human words or the same model-specific choice retained by an authenticated peer. */
@@ -147,7 +190,7 @@ export function humanChoseThinkingModel(sourceInputId:string|undefined,model:str
   if(human.words===null)return !!human.provenance?.originatingHuman
     &&Array.isArray(human.provenance.humanModelChoices)&&human.provenance.humanModelChoices.includes(model);
   const mention=modelMention(model);
-  return !!mention&&hisWordsChoose(human.words,mention);
+  return !!mention&&hisWordsChoose(resolveSpokenVersions(human.words),mention);
 }
 
 /** A declared research route honors the human's explicit provider, including a retained peer choice. */
