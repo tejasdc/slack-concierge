@@ -423,6 +423,10 @@ export class CodexSessionObserver {
     if (typeof item.type !== "string" || typeof item.id !== "string" || !item.id
       || ["reasoning", "hookPrompt"].includes(item.type)) return;
     this.observeMessages(params);
+    // The kept window follows a live turn item by item. Topping it up only at turn end left a long
+    // tool-heavy turn 5-26 pages behind, and the next open listed them all (Dec 30-31 nightly).
+    const binding = typeof params.threadId === "string" ? getUniqueCodexSessionBinding(params.threadId) : null;
+    if (binding) this.invalidateHistory(binding.session_id, params.threadId);
   }
 
   private async releaseIdleSubscription(threadId: string) {

@@ -4,7 +4,7 @@ import {link,mkdir,open,readFile,readdir,realpath,stat,unlink,writeFile} from 'n
 import {join,resolve} from 'node:path';
 import {homedir} from 'node:os';
 import {dirname} from 'node:path';
-import {codexTranscriptTimestamps} from './provider-transcript-metadata';
+import {codexTranscriptTimestamps,codexTranscriptTimestampsAfter} from './provider-transcript-metadata';
 import {sharedCodexAppServerClient} from './codex-app-server-client';
 import {jsonLines} from './json-lines';
 import {archivedClaudeTranscript} from './claude-archive-resume';
@@ -161,6 +161,18 @@ export async function serveProviderHistoryCall(method:string,params:any,resolveH
     const home=resolveReadHome('codex',accountLabel);
     if(!home)throw homeUnavailable('codex',accountLabel);
     const request=(name:string,args:Record<string,unknown>)=>sharedCodexAppServerClient().request(name,args);
+    // With the caller's kept mark, only the rollout bytes after it are read, so a restarted runner
+    // does not rescan a whole long rollout on the next open (0.4-2.2 s after the Dec 31 restarts).
+    if(params.from!==undefined){
+      const from=params.from;
+      if(from!==null&&(typeof from!=='object'||typeof from.path!=='string'||typeof from.identity!=='string'||!Number.isSafeInteger(from.offset)))
+        throw new Error('INVALID_PROVIDER_HISTORY_MARK');
+      const read=await codexTranscriptTimestampsAfter(threadId,request,from,home);
+      return {threadId,mark:read?.mark??null,timestamps:read?identities.flatMap(({turnId,itemId}:any)=>{
+        const key=JSON.stringify([turnId,itemId]);
+        return read.timestamps.has(key)?[{identity:[turnId,itemId],timestamp:read.timestamps.get(key)}]:[];
+      }):[]};
+    }
     const timestamps=await codexTranscriptTimestamps(threadId,request,home);
     return {threadId,timestamps:identities.flatMap(({turnId,itemId}:any)=>{
       const key=JSON.stringify([turnId,itemId]);

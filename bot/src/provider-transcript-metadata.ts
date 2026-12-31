@@ -55,13 +55,15 @@ export type CodexTranscriptMark={path:string;identity:string;offset:number};
  * history window): a top-up after a restart reads only what Codex wrote since, never the whole
  * rollout again. A replaced or shortened rollout, or no mark, reads it from its first byte.
  */
-export async function codexTranscriptTimestampsAfter(thread:string,request:Request,from:CodexTranscriptMark|null)
+export async function codexTranscriptTimestampsAfter(thread:string,request:Request,from:CodexTranscriptMark|null,home?:string)
   :Promise<{timestamps:Timestamps;mark:CodexTranscriptMark}|null> {
-  const path=from?.path??await codexRolloutPath(thread,request);
+  // A caller's mark only says where to resume; the file itself is always this thread's own rollout
+  // in this home, so a mark sent by another process can never name a different file.
+  const path=home===undefined&&from?.path?from.path:await codexRolloutPath(thread,request,home);
   if(!path)return null;
   try {
     const info=await stat(path),identity=JSON.stringify([info.dev,info.ino]);
-    const resume=from&&from.identity===identity&&info.size>=from.offset;
+    const resume=from&&from.path===path&&from.identity===identity&&Number.isSafeInteger(from.offset)&&from.offset>=0&&info.size>=from.offset;
     const state:FileState={identity,offset:resume?from.offset:0,timestamps:new Map(),reading:Promise.resolve()};
     await readFrom(path,thread,state,info.size);
     return {timestamps:state.timestamps,mark:{path,identity,offset:state.offset}};

@@ -196,8 +196,9 @@ export function codexHistoryMessages(value: unknown, turnId: string, sessionUuid
  * history answered 503 on every open because its account's home could not be resolved for
  * this one lookup, while every message itself was readable.
  */
-async function runnerCodexTimestampsOrNone(runner:string,account:string,thread:string,identities:readonly {turnId:string;itemId:string}[],onUnavailable?:()=>void){
-  try{return await readRunnerCodexTimestamps(runner,account,thread,identities);}
+async function runnerCodexTimestampsOrNone(runner:string,account:string,thread:string,identities:readonly {turnId:string;itemId:string}[],onUnavailable?:()=>void,
+  from?:CodexTranscriptMark|null):Promise<Map<string,string|null>&{mark?:CodexTranscriptMark|null}>{
+  try{return await readRunnerCodexTimestamps(runner,account,thread,identities,from);}
   catch(error){
     log("warn","codex_history_timestamps_unavailable",{runner,thread,...errorFields(error)});
     onUnavailable?.();
@@ -405,10 +406,13 @@ export async function readCodexHistoryWindow(input:{sessionUuid:string;want?:{di
         identities.push({turnId:entry.turnId,itemId:entry.id});listed.add(key);
       }
     }
-    const read=input.runner&&input.account?null:await codexTranscriptTimestampsAfter(thread,request,resumable);
-    const timestamps=input.runner&&input.account
-      ?await runnerCodexTimestampsOrNone(input.runner,input.account,thread,identities,()=>noteDetail('timestamps','unavailable'))
-      :read?.timestamps??new Map<string,string|null>();
+    // The runner resumes from the window's kept mark as the local read does, so its own restart
+    // costs nothing: it rereads only what the rollout gained since this window was last kept.
+    const fromRunner=input.runner&&input.account
+      ?await runnerCodexTimestampsOrNone(input.runner,input.account,thread,identities,()=>noteDetail('timestamps','unavailable'),resumable):null;
+    const read=fromRunner?(fromRunner.mark?{timestamps:fromRunner,mark:fromRunner.mark}:null)
+      :input.runner&&input.account?null:await codexTranscriptTimestampsAfter(thread,request,resumable);
+    const timestamps=fromRunner??read?.timestamps??new Map<string,string|null>();
     noteDetail('timestamps_from',input.runner&&input.account?'runner':'local');
     lap('timestamps_ms');
     const omissions=new Set<string>(met>=0?kept!.omissions:[]);
