@@ -37,6 +37,10 @@ cannot strand shutdown before request closure or the final custody flush.
 
 The history child explicitly sets `CONCIERGE_READ_WORKER=1`: ledger access opens a
 physically read-only connection, enables query-only mode and skips schema writes.
+Each import child runs with its own temporary folder as TMPDIR, which the owner removes after the
+child exits however it exits (a child stopped at its 120 s limit used to leave its 300-460 MB segment
+copy behind); folders older than ten minutes left by a dead owner are swept at the next import, and a
+conversation whose import keeps failing is retried after 30 s, doubling to at most an hour.
 The import child reads the native transcript, truncates only scratch segment copies,
 builds a derived `.next.sqlite` transaction, closes it and atomically renames it over
 the derived snapshot. The verification child opens both databases read-only and
