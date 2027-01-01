@@ -361,7 +361,7 @@ export class SessionExecutionHost {
       historyMessage:(session,messageId,turnId)=>this.historyMessage(session,messageId,turnId),
       detail:(session,key)=>this.detail(session,key),artifact:(session,id)=>this.artifact(session,id),
       bind:this.capabilityClient?((session,operation,reference)=>this.capabilityClient!.bind({operationId:operation.id,sessionId:`concierge:${session.id}`,bindingGeneration:session.binding_generation??1,reference})):undefined,
-      fork:(_session,operation)=>{enqueueSessionInput(operation.id);},recover:(session,operation)=>this.recover(session,operation),
+      fork:(_session,operation)=>{enqueueSessionInput(operation.id);},recover:(session,operation,inspectErroredChatGpt)=>this.recover(session,operation,inspectErroredChatGpt),
       requeueProvenUnsentChatGpt:(session,operation)=>this.requeueProvenUnsentChatGpt(session,operation),
       recoverCustodySuccessor:async input=>{
         const retained=custodySuccessor(`report-back:${input.requestId}`);
@@ -2585,9 +2585,11 @@ export class SessionExecutionHost {
       throw new Error('The ChatGPT session changed during attachment-rejection inspection.');
     return {runId:run.runId,reason,attachmentHashes:admission.attachments.map(file=>file.sha256)};
   }
-  private async recover(session:SessionRow,operation:AcceptedSessionInput):Promise<RecoverOutcome> {
+  private async recover(session:SessionRow,operation:AcceptedSessionInput,inspectErroredChatGpt=false):Promise<RecoverOutcome> {
     if(operation.turn_id===null)return skipped('The original input has no turn.');
     let turn=db.query('SELECT * FROM turns WHERE id=? AND session_id=?').get(operation.turn_id,session.id) as any;
+    if(inspectErroredChatGpt&&session.provider_id==='chatgpt'&&turn?.status==='error')
+      return this.inspectErroredChatGptReceipt(session,operation,turn);
     if(!turn||turn.turn_kind!=='native'||!['interrupted','parked','delivery_parked','delivering'].includes(turn.status))
       return skipped(`The original turn is ${turn?.status??'missing'}, not an interrupted or parked native turn.`);
     if(turn.owner_instance_id) {
@@ -2666,6 +2668,41 @@ export class SessionExecutionHost {
       if(!finishDeliveredTurn(turn.id))throw new Error('Reconciled result could not settle its exact turn.');
     } catch(error) {relinquishTurnDelivery(turn.id,this.options.instanceId);throw error;}
     return {acted:true,reason:null,receiptState:proof?.state??null,runId:turn.native_run_id??null,delivered:true};
+  }
+  private async inspectErroredChatGptReceipt(session:SessionRow,operation:AcceptedSessionInput,turn:{
+    id:number;turn_kind:string;native_run_id:string|null;accepted_input_id:string|null;owner_instance_id:string|null;
+    stop_requested_at:string|null;
+  }):Promise<RecoverOutcome> {
+    if(!this.capabilityClient||turn.turn_kind!=='native'||!turn.native_run_id||turn.accepted_input_id!==operation.id
+      ||operation.session_id!==session.id||turn.owner_instance_id!==null||turn.stop_requested_at!==null)
+      return skipped('The errored turn has no eligible exact ChatGPT admission to inspect.');
+    const admission=(JSON.parse(operation.receipt_json??'{}').admission) as ChatGptAdmission|undefined;
+    if(admission?.provider!=='chatgpt'||admission.inputId!==operation.id||admission.runId!==turn.native_run_id
+      ||admission.bindingGeneration!==session.binding_generation
+      ||stablePayload(admission.nativeBinding)!==stablePayload(sessionMetadata(session).nativeBinding??null))
+      return skipped('The retained admission does not match the exact ChatGPT binding, input and run.');
+    const run={operationId:operation.id,sessionId:`concierge:${session.id}`,inputId:operation.id,runId:turn.native_run_id};
+    const receipt=await this.capabilityClient.reconcile(run);
+    if(receipt.runId!==run.runId)throw new Error('Reconciliation returned another provider effect.');
+    this.capabilityEvidence(operation,turn.id,{kind:'reconcile',run,receipt});
+    const current=getSessionById(session.id)!;
+    const unchanged=db.query(`SELECT 1 FROM turns WHERE id=? AND status='error' AND native_run_id=?
+      AND accepted_input_id=? AND owner_instance_id IS NULL AND stop_requested_at IS NULL
+      AND provider_input_acknowledged_at IS NULL AND provider_turn_id IS NULL AND outbound_text IS NULL`)
+      .get(turn.id,run.runId,operation.id);
+    const result=receipt.result;
+    const error=result?.error;
+    const provenUnsent=unchanged&&current.binding_generation===session.binding_generation
+      &&stablePayload(sessionMetadata(current).nativeBinding??null)===stablePayload(admission.nativeBinding)
+      &&receipt.state==='failed'&&receipt.acknowledgedAt===null&&result?.state==='failed'
+      &&result.turnId===null&&result.text===''&&stablePayload(receipt.nativeBinding)===stablePayload(admission.nativeBinding)
+      &&stablePayload(result.nativeBinding)===stablePayload(admission.nativeBinding);
+    let reason=`Thinkering's receipt for the original errored run is ${receipt.state}; the turn was left unchanged.`;
+    if(provenUnsent&&admission.attachments?.length&&typeof error==='string'&&error.startsWith('CHATGPT_ATTACHMENT_REJECTED:'))
+      reason='ChatGPT rejected the attachments before Send. The original asker can use --correction-of with changed attachment bytes and the exact original question and task.';
+    else if(provenUnsent&&(error==='CHATGPT_NOT_SENT'||error==='CHATGPT_SEND_FAILED'))
+      reason='The receipt proves Send never happened. The original asker can use chatgpt-recover for this same run.';
+    return {acted:true,reason,receiptState:receipt.state,runId:run.runId,delivered:false};
   }
   private claimResult(turn:{id:number;session_id:number;status?:string;owner_instance_id?:string|null},result:RunResult) {
     if(turn.status==='delivering')return claimOrphanedDelivery(turn.id,turn.owner_instance_id??null,this.options.instanceId);

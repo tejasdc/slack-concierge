@@ -13,11 +13,12 @@ process.env.CONCIERGE_CAPTURE_STATE_DIR=join(scratch,'capture');
 process.env.CONCIERGE_TEST_MODE='1';
 process.env.CONCIERGE_TEST_AUTHORIZATION=CHATGPT_TOOL_READ_ACCEPTANCE_TEST_AUTHORIZATION;
 
-const [{db,claimNextQueuedTurn,markTurnProviderAdmissionIntended,acknowledgeTurnProviderInput,finishTurn},{SessionOwner},
-  {SessionCommunicationCoordinator},{nativeRunId,retainSessionInput,enqueueSessionInput},
-  {admitChatGptObligation,migrateOpenLegacyChatGptAsks,recordChatGptAttemptResult},{SessionPeers}]=await Promise.all([
+const [{db,claimNextQueuedTurn,markTurnProviderAdmissionIntended,acknowledgeTurnProviderInput,finishTurn,failRunningTurnAndReleaseSession},{SessionOwner},
+  {SessionCommunicationCoordinator},{nativeRunId,retainSessionInput,enqueueSessionInput,recordSessionEvent},
+  {admitChatGptObligation,chatGptAnswerCommand,chatGptObligationForAttempt,migrateOpenLegacyChatGptAsks,recordChatGptAttemptResult},
+  {SessionPeers},{SessionExecutionHost},{SessionCapabilityClient},{ActiveTurnDispatchRegistry}]=await Promise.all([
   import('../src/state'),import('../src/session-owner'),import('../src/session-communication'),import('../src/session-inputs'),import('../src/chatgpt-obligations'),
-  import('../src/session-peers')]);
+  import('../src/session-peers'),import('../src/session-execution-host'),import('../src/session-capability-client'),import('../src/turn-dispatch-seams')]);
 
 const errors:unknown[]=[];
 const owner=new SessionOwner({available:()=>true,wake:()=>{},stop:async()=>false,steer:()=>false},scratch);
@@ -25,6 +26,7 @@ const owner=new SessionOwner({available:()=>true,wake:()=>{},stop:async()=>false
 const peers=new SessionPeers({self:'mac',clients:new Map(),owner,onError:error=>errors.push(error),isOwnerAlive:()=>true});
 const communication=new SessionCommunicationCoordinator({owner,peers,isOwnerAlive:()=>true,onError:error=>errors.push(error)});
 owner.communication=communication;
+let host:InstanceType<typeof SessionExecutionHost>|undefined;
 
 function run(expectedSession:number,excluded:number[]=[]){
   const claim=claimNextQueuedTurn('chatgpt-tool-read-acceptance',Date.now(),excluded);
@@ -221,11 +223,78 @@ try{
   assert.ok(deliveredRead?.readReceiptId,'a run whose task was delivered from a peer gets the read receipt');
   answer('confirm-delivered-tool-read',deliveredRun.source,deliveredAsk,deliveredEvent,deliveredRead.readReceiptId);
   assert.deepEqual(db.query('SELECT state FROM session_chatgpt_obligations WHERE obligation_id=?').get(deliveredAsk),{state:'resolved'});
+
+  const rejectedAsk='rejected-attachment-request',question='Review the attached evidence';
+  db.query('UPDATE session_inputs SET request_id=? WHERE id=?').run(unrelatedTask,active.inputId);
+  const rejectedInput=retainSessionInput({sessionId:chatgptId,scope:'fixture:rejected-attachment',actionId:'rejected-attachment',
+    kind:'request',origin:'agent',payload:{text:question},sourceInputId:active.inputId,sourceRunId:active.source.run_id,
+    requestId:rejectedAsk}).input;
+  const rejectedTurn=enqueueSessionInput(rejectedInput.id);
+  const claim=claimNextQueuedTurn('chatgpt-tool-read-acceptance',Date.now(),[askerId,nativeSessionId,deliveredId,unrelatedId]);
+  assert.ok(claim);
+  assert.equal(claim.turn_id,rejectedTurn.turn_id);
+  const runId=nativeRunId(claim.turn_id);
+  const reference={operationId:rejectedInput.id,sessionId:chatgpt.session.id,inputId:rejectedInput.id,runId};
+  const admission={provider:'chatgpt',inputId:rejectedInput.id,runId,bindingGeneration:1,nativeBinding:null,
+    attachments:[{id:'refused-file',name:'evidence.txt',contentType:'text/plain',sha256:'a'.repeat(64)}]};
+  db.query('UPDATE session_inputs SET receipt_json=? WHERE id=?').run(JSON.stringify({admission}),rejectedInput.id);
+  insertRequest(rejectedAsk,askerId,chatgptId,active.turnId,rejectedInput.id,'attachment-rejection');
+  admitChatGptObligation({requestId:rejectedAsk,task:otherTask,askerSessionId:askerId,question,targetSessionId:chatgpt.session.id,now:Date.now()});
+  const refusal='CHATGPT_ATTACHMENT_REJECTED: ChatGPT refused the attached packet before Send.';
+  const rejectedResult={sessionId:null,nativeBinding:null,turnId:null,text:'',state:'failed' as const,error:refusal};
+  const recordRejection=(eventId:string)=>recordSessionEvent({eventId,sessionId:chatgptId,inputId:rejectedInput.id,turnId:claim.turn_id,
+    kind:'capability',payload:{kind:'observe',run:reference,observation:{runId,complete:true,result:rejectedResult}}});
+  recordRejection('attachment-rejection-observation');
+  assert.equal(failRunningTurnAndReleaseSession(claim.turn_id,'chatgpt-tool-read-acceptance',refusal),true);
+  await communication.idle();
+  assert.equal(communication.inspect(rejectedAsk).outcome,null);
+  assert.match(chatGptAnswerCommand(chatGptObligationForAttempt(rejectedAsk)!),/--correction-of rejected-attachment-request/);
+
+  const capability=new SessionCapabilityClient({socketPath:join(scratch,'no-live-browser.sock')});
+  let receiptReads=0;
+  capability.reconcile=async ref=>{
+    assert.deepEqual(ref,reference);
+    receiptReads++;
+    return {runId,state:'failed',acknowledgedAt:null,nativeBinding:null,result:rejectedResult,error:null};
+  };
+  capability.createChatGptProvider=()=>{throw new Error('Existing-effect inspection must not create a send.');};
+  host=new SessionExecutionHost({instanceId:'chatgpt-tool-read-acceptance',registry:new ActiveTurnDispatchRegistry({onStarted:()=>{},onSettled:()=>{}}),
+    providers:{},capabilityClient:capability,defaultCwd:scratch,wake:()=>{},thesaurusContext:async()=>''});
+  owner.runtime.recover=host.owner.runtime.recover;
+  const reconciled=await communication.reconcileChatGptExistingEffect({source:active.source,action_id:'inspect-rejected-attachment',request_id:rejectedAsk});
+  assert.equal(reconciled.acted,true);
+  assert.match(reconciled.reason??'',/--correction-of/);
+  assert.equal(reconciled.answerDelivered,false);
+  assert.equal(receiptReads,1);
+  capability.reconcile=async()=>({runId,state:'uncertain',acknowledgedAt:null,nativeBinding:null,result:null,error:null});
+  const uncertain=await communication.reconcileChatGptExistingEffect({source:active.source,action_id:'inspect-uncertain-attachment',request_id:rejectedAsk});
+  assert.equal(uncertain.receiptState,'uncertain');
+  assert.doesNotMatch(uncertain.reason??'',/--correction-of|chatgpt-recover/);
+  const currentGuidance=()=>chatGptAnswerCommand(chatGptObligationForAttempt(rejectedAsk)!);
+  assert.doesNotMatch(currentGuidance(),/--correction-of|chatgpt-recover/);
+  const wrongBinding={sessionId:'other-conversation',accountScope:'other-account'};
+  capability.reconcile=async()=>({runId,state:'failed',acknowledgedAt:null,nativeBinding:wrongBinding,error:null,
+    result:{...rejectedResult,sessionId:wrongBinding.sessionId,nativeBinding:wrongBinding}});
+  const mismatched=await communication.reconcileChatGptExistingEffect({source:active.source,action_id:'inspect-mismatched-attachment',request_id:rejectedAsk});
+  assert.doesNotMatch(mismatched.reason??'',/--correction-of|chatgpt-recover/);
+  assert.doesNotMatch(currentGuidance(),/--correction-of|chatgpt-recover/);
+  recordRejection('attachment-rejection-observation-binding-control');
+  assert.match(currentGuidance(),/--correction-of rejected-attachment-request/);
+  db.query('UPDATE sessions SET binding_generation=binding_generation+1 WHERE id=?').run(chatgptId);
+  const changed=await communication.reconcileChatGptExistingEffect({source:active.source,action_id:'inspect-changed-binding',request_id:rejectedAsk});
+  assert.equal(changed.acted,false);
+  assert.doesNotMatch(currentGuidance(),/--correction-of|chatgpt-recover/);
+  assert.equal(communication.inspect(rejectedAsk).outcome,null);
+  assert.deepEqual(db.query('SELECT status,provider_input_acknowledged_at FROM turns WHERE id=?').get(claim.turn_id),
+    {status:'error',provider_input_acknowledged_at:null});
   console.log(JSON.stringify({fixture:'chatgpt-tool-read-acceptance',status:'passed',toolReadHandled:true,
     providerReturnStillUnacknowledged:true,nativeReturnPreserved:true,wrongActorEventAndBytesRefused:true,
-    peerAnswerHandledInRun:true,peerDeliveredTaskHandled:true,originalTaskCompleted:true,unrelatedObligationOpen:true,queuedReturnUnchanged:true}));
+    peerAnswerHandledInRun:true,peerDeliveredTaskHandled:true,originalTaskCompleted:true,unrelatedObligationOpen:true,queuedReturnUnchanged:true,
+    erroredAttachmentReceiptReported:true,admittedAttachmentCorrectionGuided:true,
+    ambiguousAndMismatchedReceiptsWithholdGuidance:true}));
 }finally{
   communication.stop();
+  await host?.stop();
   db.close();
   rmSync(scratch,{recursive:true,force:true});
 }

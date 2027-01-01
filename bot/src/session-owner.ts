@@ -530,7 +530,7 @@ export type SessionOwnerRuntime = {
   historyMessage?(session:SessionRow,messageId:string,turnId:string|null):Promise<ProviderHistoryMessage|null>;
   detail?(session:SessionRow,key:string):Promise<unknown>;
   artifact?(session:SessionRow,id:string):Promise<unknown>;
-  recover?(session:SessionRow,operation:AcceptedSessionInput):Promise<RecoverOutcome|void>;
+  recover?(session:SessionRow,operation:AcceptedSessionInput,inspectErroredChatGpt?:boolean):Promise<RecoverOutcome|void>;
   requeueProvenUnsentChatGpt?(session:SessionRow,operation:AcceptedSessionInput):Promise<{status:'requeued'|'already_queued'|'already_running';runId:string}>;
   recoverCustodySuccessor?(input:import('./codex-custody-successor').CustodySuccessorRequest):Promise<import('./codex-custody-successor').CustodySuccessorRow>;
   requeueProvenUnacknowledgedCodex?(session:SessionRow,operation:AcceptedSessionInput,input:{requestId:string;actionId:string;sourceInputId:string;sourceRunId:string;validateSource?:()=>void}):
@@ -4327,7 +4327,7 @@ ${input.text}`;
     const session=this.session(`concierge:${sessionId}`),operation=this.input(inputId);
     if(operation.session_id!==session.id||session.provider_id!=='chatgpt'||!this.runtime.recover)
       throw new SessionOwnerError('The original ChatGPT operation is unavailable for existing-effect reconciliation.',409,'CAPABILITY_UNAVAILABLE');
-    return (await this.runtime.recover(session,operation))??skipped('The runtime returned no reconciliation outcome.');
+    return (await this.runtime.recover(session,operation,true))??skipped('The runtime returned no reconciliation outcome.');
   }
   async requeueProvenUnacknowledgedCodex(sessionId:number,inputId:string,input:{requestId:string;actionId:string;sourceInputId:string;sourceRunId:string;validateSource?:()=>void}) {
     const session=this.session(`concierge:${sessionId}`),operation=this.input(inputId);
