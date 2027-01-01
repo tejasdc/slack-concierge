@@ -1416,7 +1416,12 @@ it receives no outbound session tool. The asking agent selects the exact task
 with `--for-task` when the source is a human input or holds several tasks. The
 return includes the exact `sessions answer` command and answer event ID. A
 failed or ambiguous attempt leaves the question open for exact receipt
-recovery. `sessions chatgpt-reconcile <original-request-id> <source-flags> --action-id A` is its read-only counterpart for a send that landed but stayed uncertain: any session with work authority from its live run re-checks the exact original run with Thinkering (it never sends or requeues), and the answer reaches the original asker once, not the caller. See [ChatGPT answer obligations](../architecture/CHATGPT-ANSWER-OBLIGATIONS.md).
+recovery. With `sessions chatgpt-reconcile <original-request-id> <source-flags> --action-id A`,
+any session with live work authority can re-check the exact original receipt through Thinkering.
+A recovered answer from an interrupted or parked turn returns once to the original asker.
+For an errored turn, the command reports the receipt and whether it proves attachment rejection
+or a retryable failure before Send. Reconciliation itself never sends or requeues work.
+See [ChatGPT answer obligations](../architecture/CHATGPT-ANSWER-OBLIGATIONS.md).
 Ordinary-language interpretation remains in the existing application
 instructions, with no second intent recognizer.
 

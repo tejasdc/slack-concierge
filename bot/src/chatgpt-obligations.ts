@@ -213,27 +213,34 @@ export function requireChatGptTaskResolved(task:ChatGptTask):void {
 
 export function chatGptAnswerCommand(row:ObligationRow):string {
   if(row.answer_event_id)return `sessions answer ${row.obligation_id} --answer-event ${row.answer_event_id} --handling used <source-flags> --action-id <stable-id>`;
-  if(row.state==='reconcile_receipt'&&row.active_request_id===row.obligation_id&&row.target_session_id.startsWith('concierge:')){
+  if(row.active_request_id===row.obligation_id&&row.target_session_id.startsWith('concierge:')){
     const request=db.query('SELECT target_session_id,target_input_id,outcome FROM session_communication_requests WHERE request_id=?')
       .get(row.obligation_id) as {target_session_id:number;target_input_id:string|null;outcome:string|null}|null;
     const target=request?getSessionById(request.target_session_id):null;
     const input=request?.target_input_id?getAcceptedSessionInput(request.target_input_id):null;
-    const turn=input?.turn_id?db.query('SELECT id,native_run_id,status,provider_input_acknowledged_at,provider_turn_id,outbound_text FROM turns WHERE id=?')
-      .get(input.turn_id) as {id:number;native_run_id:string|null;status:string;provider_input_acknowledged_at:string|null;provider_turn_id:string|null;outbound_text:string|null}|null:null;
-    if(request?.outcome==='failed'&&target?.provider_id==='chatgpt'&&row.target_session_id===`concierge:${target.id}`
-      &&input?.session_id===target.id&&turn?.status==='error'&&turn.native_run_id
+    const turn=input?.turn_id?db.query(`SELECT id,native_run_id,provider_input_acknowledged_at,provider_turn_id,outbound_text
+      FROM turns WHERE id=? AND session_id=? AND accepted_input_id=? AND turn_kind='native'
+        AND status='error' AND owner_instance_id IS NULL AND stop_requested_at IS NULL`)
+      .get(input.turn_id,input.session_id,input.id) as {id:number;native_run_id:string|null;provider_input_acknowledged_at:string|null;provider_turn_id:string|null;outbound_text:string|null}|null:null;
+    if(request&&chatGptAttachmentCorrectionPending(row,request.outcome)&&target?.provider_id==='chatgpt'&&row.target_session_id===`concierge:${target.id}`
+      &&input?.session_id===target.id&&turn?.native_run_id
       &&turn.provider_input_acknowledged_at===null&&turn.provider_turn_id===null&&turn.outbound_text===null){
       const evidence=db.query(`SELECT payload_json FROM session_owner_events WHERE turn_id=? AND input_id=? AND kind='capability'
-        AND json_extract(payload_json,'$.kind') IN ('start','reconcile')
-        AND json_extract(payload_json,'$.receipt.result.error') LIKE 'CHATGPT_ATTACHMENT_REJECTED:%'
+        AND (json_extract(payload_json,'$.receipt.result.error') LIKE 'CHATGPT_ATTACHMENT_REJECTED:%'
+          OR json_extract(payload_json,'$.observation.result.error') LIKE 'CHATGPT_ATTACHMENT_REJECTED:%')
         ORDER BY sequence DESC LIMIT 1`)
         .all(turn.id,input.id) as {payload_json:string}[];
-      const rejected=evidence.map(entry=>JSON.parse(entry.payload_json)).some(proof=>proof.run?.operationId===input.id
-        &&proof.run?.inputId===input.id&&proof.run?.runId===turn.native_run_id
-        &&proof.receipt?.runId===turn.native_run_id&&proof.receipt?.state==='failed'
-        &&proof.receipt?.acknowledgedAt===null&&proof.receipt?.result?.turnId===null
-        &&proof.receipt?.result?.text===''&&typeof proof.receipt?.result?.error==='string'
-        &&proof.receipt.result.error.startsWith('CHATGPT_ATTACHMENT_REJECTED:'));
+      const rejected=evidence.map(entry=>JSON.parse(entry.payload_json)).some(proof=>{
+        if(proof.run?.operationId!==input.id||proof.run?.inputId!==input.id
+          ||proof.run?.sessionId!==row.target_session_id||proof.run?.runId!==turn.native_run_id)return false;
+        const receipt=proof.receipt,observation=proof.observation;
+        const result=proof.kind==='observe'
+          ? observation?.runId===turn.native_run_id&&observation.complete===true&&observation.result
+          : ['start','reconcile'].includes(proof.kind)&&receipt?.runId===turn.native_run_id
+            &&receipt.state==='failed'&&receipt.acknowledgedAt===null&&receipt.result;
+        return result?.state==='failed'&&result.turnId===null&&result.text===''
+          &&typeof result.error==='string'&&result.error.startsWith('CHATGPT_ATTACHMENT_REJECTED:');
+      });
       if(rejected)return `The retained receipt for original run ${turn.native_run_id} records CHATGPT_ATTACHMENT_REJECTED before Send, with no acknowledgement or provider turn. Correct the file, preserve the exact question above, and run: sessions ask ${sessionAddress(target)} --for-task ${row.task_kind}:${row.task_id} --correction-of ${row.obligation_id} <source-flags> --action-id <stable-id> --summary "Correct the rejected ChatGPT attachment" --file <corrected-path> --text-file <file-containing-the-exact-original-question>. The owner rechecks the live receipt before admission.`;
     }
   }
