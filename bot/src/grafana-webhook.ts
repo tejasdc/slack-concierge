@@ -8,6 +8,7 @@ export const GRAFANA_EXTERNAL_CONDITIONS: ReadonlySet<string> = new Set(["Concie
 export const GRAFANA_CONDITIONS: Readonly<Record<string, string>> = {
   ThinkeringExternalUnavailable: "Thinkering HTTPS is unavailable or its external observations stopped.",
   ThinkeringBackupStale: "Thinkering backup success is stale or its evidence is unreadable.",
+  ThinkeringMacHistoryWatcherUnhealthy: "The continuous ItemOS history watcher on the awake Mac has stopped or its successful scans cannot be confirmed.",
   ThinkeringMacWebContentFootprintHigh: "Mac WebContent processes have a high measured physical-memory footprint.",
   ThinkeringMacWebContentFootprintUnavailable: "Mac WebContent physical-memory observations are missing or stale.",
   ThinkeringJournalTypingSlow: "Journal typing has a severe measured key delay.",
