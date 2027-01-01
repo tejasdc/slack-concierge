@@ -25,7 +25,7 @@ import {flushPendingProviderProgressEvents} from './session-projection';
 import {recordResultTurnOutcome,recordUnsaidTurnOutcome} from './session-turn-outcome';
 import {ActiveTurnDispatchRegistry,type TurnCancellationController} from './turn-dispatch-seams';
 import type {TurnSteeringController} from './steering';
-import {SessionOwner,type SessionOwnerRuntime} from './session-owner';
+import {SessionOwner,skipped,type RecoverOutcome,type SessionOwnerRuntime} from './session-owner';
 import type {AgentProvider} from './providers';
 import {antigravityExecutable} from './antigravity';
 import {runOutsideCodexTurn,type OutsideRun} from './outside-codex';
@@ -2585,17 +2585,18 @@ export class SessionExecutionHost {
       throw new Error('The ChatGPT session changed during attachment-rejection inspection.');
     return {runId:run.runId,reason,attachmentHashes:admission.attachments.map(file=>file.sha256)};
   }
-  private async recover(session:SessionRow,operation:AcceptedSessionInput) {
-    if(operation.turn_id===null)return;
+  private async recover(session:SessionRow,operation:AcceptedSessionInput):Promise<RecoverOutcome> {
+    if(operation.turn_id===null)return skipped('The original input has no turn.');
     let turn=db.query('SELECT * FROM turns WHERE id=? AND session_id=?').get(operation.turn_id,session.id) as any;
-    if(!turn||turn.turn_kind!=='native'||!['interrupted','parked','delivery_parked','delivering'].includes(turn.status))return;
+    if(!turn||turn.turn_kind!=='native'||!['interrupted','parked','delivery_parked','delivering'].includes(turn.status))
+      return skipped(`The original turn is ${turn?.status??'missing'}, not an interrupted or parked native turn.`);
     if(turn.owner_instance_id) {
       const identity=db.query('SELECT pid,boot_id AS bootId,process_start_ticks AS startTicks FROM process_instances WHERE instance_id=?').get(turn.owner_instance_id) as any;
-      if(identity&&isProcessIdentityAlive(identity))return;
+      if(identity&&isProcessIdentityAlive(identity))return skipped('The turn is still owned by a live process.');
     }
     if(turn.status==='delivering'&&turn.delivery_status==='delivered') {
       if(claimOrphanedDelivery(turn.id,turn.owner_instance_id,this.options.instanceId))finishDeliveredTurn(turn.id);
-      return;
+      return {acted:true,reason:null,receiptState:null,runId:turn.native_run_id??null,delivered:true};
     }
     if(operation.kind==='fork') {
       const pin=readNativeForkPin(operation);
@@ -2605,17 +2606,18 @@ export class SessionExecutionHost {
         ?(await runnerMachineCall<any>(retained.runner,'provider-fork.find',{provider:'codex',account:retained.account,sessionUUID:pin.parentSessionUUID,
           threadSource:pin.threadSource,location:retained.location},120_000))?.sessionUUIDs??[]
         :await (this.options.findForks?this.options.findForks(pin):(await import('./codex')).findCodexForksByThreadSource({sourceSessionUUID:pin.parentSessionUUID,threadSource:pin.threadSource,cwd:pin.cwd}));
-      if(matches.length!==1||matches[0]===pin.parentSessionUUID)return;
+      if(matches.length!==1||matches[0]===pin.parentSessionUUID)return skipped('The fork is not uniquely identified.');
       const result:RunResult={text:'Fork recovered from exact native provenance.',sessionUUID:matches[0]!,toolsUsed:[],providerTurnId:null};
       db.transaction(()=>{if(this.claimResult(turn,result))completeNativeFork(operation.id,this.options.instanceId,result);})();
-      return;
+      return {acted:true,reason:null,receiptState:null,runId:turn.native_run_id??null,delivered:true};
     }
     const saved=JSON.parse(operation.receipt_json??'{}');
     let result:RunResult|null=null,proof:ChatGptReceipt|null=null;
     if(turn.outbound_text!==null)result=readRetainedNativeResult(turn);
     else if(isWebChat(session.provider_id)&&this.capabilityClient&&saved.admission) {
       const admission=saved.admission as ChatGptAdmission;
-      if(admission.bindingGeneration!==session.binding_generation||admission.inputId!==operation.id||admission.runId!==turn.native_run_id)return;
+      if(admission.bindingGeneration!==session.binding_generation||admission.inputId!==operation.id||admission.runId!==turn.native_run_id)
+        return skipped('The retained admission does not match the exact session binding, input and run.');
       const run={operationId:operation.id,sessionId:`concierge:${session.id}`,inputId:operation.id,runId:turn.native_run_id};
       const receipt=await(session.provider_id==='gemini-web'?this.capabilityClient.reconcileGemini(run):this.capabilityClient.reconcile(run));
       if(receipt.runId!==run.runId)throw new Error('Reconciliation returned another provider effect.');
@@ -2624,21 +2626,23 @@ export class SessionExecutionHost {
       if(current.binding_generation!==session.binding_generation)throw new Error('Session binding changed during reconciliation.');
       const binding=sessionMetadata(current).nativeBinding??admission.nativeBinding;
       if(binding&&stablePayload(binding)!==stablePayload(receipt.nativeBinding))throw new Error('Reconciliation changed the exact native binding.');
-      if(!['completed','failed','canceled'].includes(receipt.state))return;
+      if(!['completed','failed','canceled'].includes(receipt.state))
+        return {acted:true,reason:`Thinkering's receipt for the original run is ${receipt.state}; nothing was delivered.`,receiptState:receipt.state,runId:run.runId,delivered:false};
       if(!receipt.result) {
-        if(receipt.state==='completed')return;
+        if(receipt.state==='completed')
+          return {acted:true,reason:'The receipt is completed but carries no answer text.',receiptState:receipt.state,runId:run.runId,delivered:false};
         db.transaction(()=>{
           if(!claimNativeResultReconciliation({turnId:turn.id,sessionId:session.id,ownerInstanceId:this.options.instanceId,agentText:null,outboundText:null,isOwnerAlive:isProcessIdentityAlive}))return;
           this.finishNativeFailure(operation,turn,null,receipt);
         })();
-        return;
+        return {acted:true,reason:`The receipt is ${receipt.state} without an answer; the original turn was settled as ${receipt.state}.`,receiptState:receipt.state,runId:run.runId,delivered:false};
       }
       if(receipt.result.state!==receipt.state)throw new Error('Reconciled result has conflicting terminal evidence.');
       if(receipt.result.sessionId!==receipt.nativeBinding?.sessionId)throw new Error('Reconciled output has no proven native conversation.');
       proof=receipt;
       result={text:receipt.result.text,sessionUUID:receipt.result.sessionId!,providerTurnId:receipt.result.turnId,toolsUsed:[]};
     }
-    if(!result)return;
+    if(!result)return skipped('The turn has no retained result and no reconcilable ChatGPT admission.');
     const claimed=db.transaction(()=>{
       const current=getSessionById(session.id)!;
       const latest=db.query('SELECT provider_turn_id FROM turns WHERE id=?').get(turn.id) as any;
@@ -2653,13 +2657,15 @@ export class SessionExecutionHost {
       }
       return true;
     })();
-    if(!claimed)return;
-    if(proof&&(proof.state==='failed'||proof.state==='canceled'))return;
+    if(!claimed)return skipped('Another process already claimed the reconciled result.');
+    if(proof&&(proof.state==='failed'||proof.state==='canceled'))
+      return {acted:true,reason:`The receipt is ${proof.state}; the original turn was settled as ${proof.state}.`,receiptState:proof.state,runId:turn.native_run_id??null,delivered:false};
     try {
       await this.deliverResult({...result,turnId:turn.id,sessionId:session.id,inputId:operation.id});
       markTurnResponseDelivered(turn.id);
       if(!finishDeliveredTurn(turn.id))throw new Error('Reconciled result could not settle its exact turn.');
     } catch(error) {relinquishTurnDelivery(turn.id,this.options.instanceId);throw error;}
+    return {acted:true,reason:null,receiptState:proof?.state??null,runId:turn.native_run_id??null,delivered:true};
   }
   private claimResult(turn:{id:number;session_id:number;status?:string;owner_instance_id?:string|null},result:RunResult) {
     if(turn.status==='delivering')return claimOrphanedDelivery(turn.id,turn.owner_instance_id??null,this.options.instanceId);

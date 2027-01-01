@@ -508,6 +508,11 @@ type SearchSource={source:CapabilitySource;meaning:boolean};
 type SearchMaterialization=SearchSource&{session:SessionRow};
 type SearchReadAnswer={response:{results:any[];coverage:any}|null;pending:SearchSource[];sources:SearchSource[];timing:ReturnType<typeof searchTiming>;worker_ms?:number};
 
+/** What an existing-effect reconciliation did: `acted` is false when the turn was not in a state
+ * it may touch, and `reason` then says why. It never describes a send. */
+export type RecoverOutcome={acted:boolean;reason:string|null;receiptState:string|null;runId:string|null;delivered:boolean};
+export const skipped=(reason:string):RecoverOutcome=>({acted:false,reason,receiptState:null,runId:null,delivered:false});
+
 export type SessionOwnerRuntime = {
   readJournalEntry?(rootId:string):Promise<unknown>;
   wake():void;
@@ -525,7 +530,7 @@ export type SessionOwnerRuntime = {
   historyMessage?(session:SessionRow,messageId:string,turnId:string|null):Promise<ProviderHistoryMessage|null>;
   detail?(session:SessionRow,key:string):Promise<unknown>;
   artifact?(session:SessionRow,id:string):Promise<unknown>;
-  recover?(session:SessionRow,operation:AcceptedSessionInput):Promise<void>;
+  recover?(session:SessionRow,operation:AcceptedSessionInput):Promise<RecoverOutcome|void>;
   requeueProvenUnsentChatGpt?(session:SessionRow,operation:AcceptedSessionInput):Promise<{status:'requeued'|'already_queued'|'already_running';runId:string}>;
   recoverCustodySuccessor?(input:import('./codex-custody-successor').CustodySuccessorRequest):Promise<import('./codex-custody-successor').CustodySuccessorRow>;
   requeueProvenUnacknowledgedCodex?(session:SessionRow,operation:AcceptedSessionInput,input:{requestId:string;actionId:string;sourceInputId:string;sourceRunId:string;validateSource?:()=>void}):
@@ -4315,6 +4320,14 @@ ${input.text}`;
     if(operation.session_id!==session.id||session.provider_id!=='chatgpt'||!this.runtime.requeueProvenUnsentChatGpt)
       throw new SessionOwnerError('The original ChatGPT operation is unavailable for exact recovery.',409,'CAPABILITY_UNAVAILABLE');
     return this.runtime.requeueProvenUnsentChatGpt(session,operation);
+  }
+  /** Read-only re-check of one exact original ChatGPT run through the same recover the human
+   * reconcile route uses. It calls Thinkering's capability reconcile only; it never sends or requeues. */
+  async reconcileExistingChatGpt(sessionId:number,inputId:string):Promise<RecoverOutcome> {
+    const session=this.session(`concierge:${sessionId}`),operation=this.input(inputId);
+    if(operation.session_id!==session.id||session.provider_id!=='chatgpt'||!this.runtime.recover)
+      throw new SessionOwnerError('The original ChatGPT operation is unavailable for existing-effect reconciliation.',409,'CAPABILITY_UNAVAILABLE');
+    return (await this.runtime.recover(session,operation))??skipped('The runtime returned no reconciliation outcome.');
   }
   async requeueProvenUnacknowledgedCodex(sessionId:number,inputId:string,input:{requestId:string;actionId:string;sourceInputId:string;sourceRunId:string;validateSource?:()=>void}) {
     const session=this.session(`concierge:${sessionId}`),operation=this.input(inputId);
