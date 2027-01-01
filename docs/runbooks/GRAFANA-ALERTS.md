@@ -24,6 +24,9 @@ alert. The old Slack design is historical reference only.
 - `AX41AppProcessorConfined` enters that same queue when the app and Concierge are held
   to fewer processor threads while work waits for CPU. The investigator reports the
   setting and its owner; changing processor allocation needs Tejas's approval.
+- `ThinkeringMacHistoryWatcherUnhealthy` enters that same Repair agent queue when
+  the continuous ItemOS history watcher on the awake Mac has stopped or its successful
+  scans cannot be confirmed.
 - `ThinkeringMacWebContentFootprintHigh` and
   `ThinkeringMacWebContentFootprintUnavailable` enter that same Repair agent queue.
   The first reports high measured Mac WebContent physical footprint; the second reports
