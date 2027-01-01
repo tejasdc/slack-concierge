@@ -1824,6 +1824,46 @@ export class SessionCommunicationCoordinator {
         this.wake();
         return receipt;
     }
+    /** Read-only re-check of the exact original ChatGPT run whose send landed but was left uncertain.
+     * Any session with work authority from its live run may ask: the answer goes to the original
+     * request's own destination through the existing restoration path, never to the caller. The owner
+     * only calls Thinkering's reconcile; nothing is sent or requeued. */
+    async reconcileChatGptExistingEffect(input:{source:CommunicationSource;action_id:string;request_id:string}) {
+        if(this.stopped)throw new Error('Session communication is not accepting requests.');
+        const authority=this.authority(this.fenced(this.actor(input.source))),actor=authority.actor;action(input.action_id);
+        if(authority.scope!=='work')throw new Error('ChatGPT reconciliation requires work authority from this exact live run.');
+        if(!actor.inputId)throw new Error('ChatGPT reconciliation needs the calling session’s exact accepted input and live run.');
+        const retainedAction={sessionId:actor.session,scope:`communication:${actor.inputId}`,actionId:input.action_id,
+            kind:'action' as const,origin:'agent' as const,payload:{kind:'chatgpt-existing-effect-reconcile',requestId:input.request_id},
+            sourceInputId:actor.inputId,sourceRunId:nativeRunId(actor.turn),requestId:input.request_id};
+        if(db.query('SELECT 1 FROM session_inputs WHERE scope=? AND action_id=?').get(retainedAction.scope,input.action_id)){
+            const previous=retainSessionInput(retainedAction);
+            if(!previous.duplicate)throw new Error('The reconcile action changed during duplicate lookup.');
+            return {...JSON.parse(previous.input.receipt_json??'{}'),duplicate:true};
+        }
+        const request=this.row(input.request_id);
+        const obligation=chatGptObligationForAttempt(input.request_id);
+        if(!request.target_input_id||!obligation||['resolved','withdrawn_by_tejas'].includes(obligation.state))
+            throw new Error('That request has no open ChatGPT answer obligation and retained original input to reconcile.');
+        if(getSessionById(request.target_session_id)?.provider_id!=='chatgpt')
+            throw new Error('The exact original request does not target a ChatGPT session.');
+        const outcome=await this.dependencies.owner.reconcileExistingChatGpt(request.target_session_id,request.target_input_id);
+        const restored=this.restoreChatGptAnswer(input.request_id);
+        const settled=this.row(input.request_id);
+        const receipt=db.transaction(()=>{
+            const saved=retainSessionInput(retainedAction);
+            if(saved.duplicate)return {...JSON.parse(saved.input.receipt_json??'{}'),duplicate:true};
+            const retained={requestId:input.request_id,obligationId:obligation.obligation_id,acted:outcome.acted,
+                receiptState:outcome.receiptState,runId:outcome.runId,answerDelivered:outcome.delivered||restored,
+                answerRestoredToAsker:restored,requestOutcome:settled.outcome,reason:outcome.reason,
+                note:'Read-only reconcile of the original run; no question was sent or requeued.'};
+            db.query('UPDATE session_inputs SET receipt_json=?,updated_at=CURRENT_TIMESTAMP WHERE id=?')
+                .run(JSON.stringify(retained),saved.input.id);
+            return {...retained,duplicate:false};
+        })();
+        this.wake();
+        return receipt;
+    }
     /** Recover only the exact service report-back bound to an open work request. Its target input
      * and action receipt stay separate from the already-acknowledged original work input. */
     async recoverCodexNeverAcknowledged(input:{source:CommunicationSource;action_id:string;request_id:string;custody_successor?:boolean}) {

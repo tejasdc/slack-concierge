@@ -82,6 +82,7 @@ router-actions.sh sessions outcome <done|response|needs_you|failed> <source-flag
 router-actions.sh sessions answer <original-chatgpt-request-id> <source-flags> --action-id A --answer-event <exact-event-id> --handling used|context_supplied|scoped|superseded [--read-receipt <receipt-id> (after sessions get)] [--follow-up-request <exact-request-id> (context_supplied)] [--successor-request <answered-request-id> --reason "<how it covers the original>" (superseded)] [--reason "<narrowed claim and missing context>" (scoped)]
 router-actions.sh sessions legacy-link <historical-chatgpt-request-id> <source-flags> --action-id A --for-task <kind>:<exact-id> --provider chatgpt|other --reason "<inspected target and task evidence>"
 router-actions.sh sessions chatgpt-recover <original-chatgpt-request-id> <source-flags> --action-id A  # requeue the same original run only with exact no-send proof from its browser receipt or a retained pre-browser input refusal
+router-actions.sh sessions chatgpt-reconcile <original-chatgpt-request-id> <source-flags> --action-id A  # read-only re-check of the exact original run whose send landed but stayed uncertain; never sends or requeues; the answer reaches the original asker once, not the caller
 router-actions.sh sessions codex-recover <original-request-id> [--custody-successor] <source-flags> --action-id A  # recover only the exact retained reminder; custody-successor preserves Astra Medium in a new native thread
 router-actions.sh sessions attention withdraw <session-address> <source-flags> --action-id A --need <exact open event ID> --reason "<why no answer is needed>"
 router-actions.sh sessions thread <inputId> <source-flags> --action-id A --thread <message-id> | --detach
@@ -242,6 +243,7 @@ export type SessionCommunicationRequest =
   | { operation: "answer"; body: { source: Source; action_id:string; obligation_id:string; answer_event_id:string; handling:'used'|'context_supplied'|'scoped'|'superseded'; reason?:string; follow_up_request_id?:string; successor_request_id?:string; read_receipt_id?:string } }
   | { operation: "legacy-link"; body: { source: Source; action_id:string; request_id:string; for_task:string; provider:'chatgpt'|'other'; reason:string } }
   | { operation: "chatgpt-recover"; body: { source: Source; action_id:string; request_id:string } }
+  | { operation: "chatgpt-reconcile"; body: { source: Source; action_id:string; request_id:string } }
   | { operation: "codex-recover"; body: { source: Source; action_id:string; request_id:string; custody_successor?:boolean } }
   | { operation: "attention-withdraw"; body: { source: Source; action_id:string; address:string; need_event_id:string; reason:string } }
   | { operation: "topics"; body: { source: Source; verb: string; action_id?: string; [key: string]: unknown } }
@@ -593,6 +595,19 @@ export function parseRouterSessionsArgs(argv: string[], environment: NodeJS.Proc
     }
     if(!flags.get('--action-id'))invalid('chatgpt-recover needs a stable --action-id.');
     return {operation:'chatgpt-recover',body:{source:sourceFrom(flags),action_id:flags.get('--action-id')!,request_id:requestId}};
+  }
+  if(first==='chatgpt-reconcile'){
+    const requestId=args.shift();
+    if(!requestId||requestId.startsWith('--'))invalid('chatgpt-reconcile needs the exact original request ID.');
+    const flags=new Map<string,string>();
+    while(args.length){
+      const flag=args.shift()!,value=args.shift();
+      if(!['--source-input','--source-run','--source-channel','--source-ts','--action-id'].includes(flag)
+        ||!value?.trim()||value.startsWith('--')||flags.has(flag))invalid(`Invalid or repeated chatgpt-reconcile option ${flag}.`);
+      flags.set(flag,value);
+    }
+    if(!flags.get('--action-id'))invalid('chatgpt-reconcile needs a stable --action-id.');
+    return {operation:'chatgpt-reconcile',body:{source:sourceFrom(flags),action_id:flags.get('--action-id')!,request_id:requestId}};
   }
   if(first==='codex-recover'){
     const requestId=args.shift();
