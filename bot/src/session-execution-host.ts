@@ -2695,9 +2695,10 @@ export class SessionExecutionHost {
     const provenUnsent=unchanged&&current.binding_generation===session.binding_generation
       &&stablePayload(sessionMetadata(current).nativeBinding??null)===stablePayload(admission.nativeBinding)
       &&receipt.state==='failed'&&receipt.acknowledgedAt===null&&result?.state==='failed'
-      &&result.turnId===null&&result.text===''&&stablePayload(receipt.nativeBinding)===stablePayload(admission.nativeBinding);
+      &&result.turnId===null&&result.text===''&&stablePayload(receipt.nativeBinding)===stablePayload(admission.nativeBinding)
+      &&stablePayload(result.nativeBinding)===stablePayload(admission.nativeBinding);
     let reason=`Thinkering's receipt for the original errored run is ${receipt.state}; the turn was left unchanged.`;
-    if(provenUnsent&&typeof error==='string'&&error.startsWith('CHATGPT_ATTACHMENT_REJECTED:'))
+    if(provenUnsent&&admission.attachments?.length&&typeof error==='string'&&error.startsWith('CHATGPT_ATTACHMENT_REJECTED:'))
       reason='ChatGPT rejected the attachments before Send. The original asker can use --correction-of with changed attachment bytes and the exact original question and task.';
     else if(provenUnsent&&(error==='CHATGPT_NOT_SENT'||error==='CHATGPT_SEND_FAILED'))
       reason='The receipt proves Send never happened. The original asker can use chatgpt-recover for this same run.';
