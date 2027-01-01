@@ -4,8 +4,8 @@ import { forkSession, getSessionMessages, type GetSessionMessagesOptions, type S
 import { Database } from "bun:sqlite";
 import {createHash,randomUUID} from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import {mkdir,open as openFile,readFile,rename,rm,stat,utimes,writeFile} from "node:fs/promises";
-import { homedir } from "node:os";
+import {mkdir,mkdtemp,open as openFile,readdir,readFile,rename,rm,stat,utimes,writeFile} from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { claudeQueuedMessages, withQueuedMessages } from "./claude-queued-messages";
 import { CLAUDE_HISTORY_FORMAT } from "./provider-history-format";
@@ -550,6 +550,29 @@ const activeImportChildren = new Set<ReturnType<typeof Bun.spawn>>();
 const pendingRefresh = new Map<string, ReturnType<typeof setTimeout>>();
 const observedVersions = new Map<string, string>();
 const retryImportAt = new Map<string, number>();
+/** Consecutive failed imports per conversation, for the doubling retry delay. */
+const failedImports = new Map<string, number>();
+const IMPORT_SCRATCH_PREFIX = "claude-history-import-";
+/**
+ * Each import run gets its own temporary folder, passed as the worker's TMPDIR and removed here
+ * after the worker exits however it exits. A worker stopped at its 120 s limit never reached its
+ * own cleanup, so every timed-out import of one large conversation left a 300-460 MB prefix copy
+ * in /tmp: eight of them, 2.8 GB, on a 99%-full root on 2027-01-01. A folder left by an owner that
+ * died mid-import is removed at the next import once it is older than any import can run.
+ */
+let staleScratchSwept = false;
+async function sweepStaleImportScratch() {
+  if (staleScratchSwept) return;
+  staleScratchSwept = true;
+  const root = tmpdir(), now = Date.now();
+  for (const name of await readdir(root).catch(() => [] as string[])) {
+    if (!name.startsWith(IMPORT_SCRATCH_PREFIX)) continue;
+    const path = join(root, name);
+    const info = await stat(path).catch(() => null);
+    if (info?.isDirectory() && now - info.mtimeMs > 10 * 60_000)
+      await rm(path, { recursive: true, force: true }).catch(error => log("warn", "provider_history_scratch_sweep_failed", { path, ...errorFields(error) }));
+  }
+}
 const queuedVerifications = new Map<string,Promise<void>>();
 let importLane = Promise.resolve();
 process.on("exit", () => { for (const child of activeImportChildren) child.kill();
@@ -738,11 +761,13 @@ function queueCanonicalImport(sessionUuid: string, cwd: string, sourcePath: stri
     const cutoff = ownerSessionId ? (ownerDb.query("SELECT MAX(sequence) AS n FROM session_owner_events WHERE session_id=?")
       .get(ownerSessionId) as { n: number | null }).n || 0 : 0;
     const worker = historyWorkerPath();
+    await sweepStaleImportScratch();
+    const scratch = await mkdtemp(join(tmpdir(), IMPORT_SCRATCH_PREFIX));
     const command = process.platform === "linux"
       ? ["setpriv", "--pdeathsig", "KILL", process.execPath, "run", worker, sessionUuid, cwd, sourcePath, cachePath(sessionUuid), String(cutoff)]
       : [process.execPath, "run", worker, sessionUuid, cwd, sourcePath, cachePath(sessionUuid), String(cutoff)];
     const child = Bun.spawn(command, { stdout: "ignore", stderr: "ignore",
-      env: { HOME: process.env.HOME || homedir(),
+      env: { HOME: process.env.HOME || homedir(), TMPDIR: scratch,
         ...(sourceConfigDir?{CLAUDE_CONFIG_DIR:sourceConfigDir}:process.env.CLAUDE_CONFIG_DIR ? { CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR } : {}) } });
     activeImportChildren.add(child);
     const timeout = setTimeout(() => child.kill(), 120_000);
@@ -750,15 +775,27 @@ function queueCanonicalImport(sessionUuid: string, cwd: string, sourcePath: stri
       const code = await child.exited;
       succeeded = code === 0;
       log(code === 0 ? "info" : "warn", code === 0 ? "provider_history_imported" : "provider_history_import_failed",
-        { session_uuid: sessionUuid, exit_code: code });
-    } finally { clearTimeout(timeout); activeImportChildren.delete(child); }
+        { session_uuid: sessionUuid, exit_code: code, ...(code === 0 ? {} : { consecutive_failures: (failedImports.get(sessionUuid) ?? 0) + 1 }) });
+    } finally {
+      clearTimeout(timeout); activeImportChildren.delete(child);
+      await rm(scratch, { recursive: true, force: true }).catch(error => log("warn", "provider_history_scratch_cleanup_failed", { session_uuid: sessionUuid, ...errorFields(error) }));
+    }
   }).catch(error => log("warn", "provider_history_import_failed", {
     session_uuid: sessionUuid, reason: error instanceof Error ? error.name : "unknown" }));
   queuedImports.set(sessionUuid, work);
   importLane = work.then(() => {});
   void work.finally(async () => {
     queuedImports.delete(sessionUuid);
-    if (!succeeded) { retryImportAt.set(sessionUuid, Date.now() + 30_000); return; }
+    // A conversation whose import keeps failing (one large transcript timed out five times in three
+    // hours, rewriting 300-460 MB each time) is retried after 30 s, then twice as long each time, up
+    // to an hour; its next success resets the delay.
+    if (!succeeded) {
+      const failures = (failedImports.get(sessionUuid) ?? 0) + 1;
+      failedImports.set(sessionUuid, failures);
+      retryImportAt.set(sessionUuid, Date.now() + Math.min(30_000 * 2 ** (failures - 1), 60 * 60_000));
+      return;
+    }
+    failedImports.delete(sessionUuid);
     retryImportAt.delete(sessionUuid);
     // A later read decides whether any source change lacks a retained owner event.
     // Rebuilding merely because a live provider appended bytes would replay the
