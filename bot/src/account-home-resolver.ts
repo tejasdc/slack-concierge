@@ -151,6 +151,7 @@ function resolveAll(provider: ResolverProvider): Enumerated {
   // as "no safe launch home". The dedup is only about suppressing the LIVE ROOT as a
   // second candidate when a per-account folder already carries the same label — the
   // F3 live-root-mirror case, where the two point at the same account.
+  if (provider === "codex") collapseSameCodexAccount(perAccount);
   const labelsInPerAccount = new Set(perAccount.map(entry => entry.label));
   const labelCounts = new Map<string, number>();
   for (const entry of perAccount) labelCounts.set(entry.label, (labelCounts.get(entry.label) ?? 0) + 1);
@@ -175,6 +176,43 @@ function resolveAll(provider: ResolverProvider): Enumerated {
 }
 
 type RawHomeInfo = { label: string; accountId: string | null };
+
+/**
+ * Two Codex folders holding the SAME account (same label and same OpenAI account id) are one
+ * account, not an ambiguity: the folder whose sign-in Codex refreshed last is its home. A label
+ * shared by different account ids stays ambiguous. On 2027-01-01 the live-root heal had copied
+ * tejas@chann.app into its plain-named folder while an account switch had parked the same login
+ * in its hashed folder; the forecast kept choosing that account and the runner refused every
+ * switch to it, so every new Codex session failed before doing anything.
+ */
+const reportedCodexDuplicates = new Set<string>();
+function collapseSameCodexAccount(perAccount: Array<{ home: string; label: string; accountId: string | null }>): void {
+  const groups = new Map<string, typeof perAccount>();
+  for (const entry of perAccount) {
+    if (!entry.accountId) continue;
+    const key = `${entry.label}\u0000${entry.accountId}`;
+    groups.set(key, [...(groups.get(key) ?? []), entry]);
+  }
+  for (const group of groups.values()) {
+    if (group.length < 2) continue;
+    const ranked = [...group].sort((a, b) => codexSignInFreshness(b.home) - codexSignInFreshness(a.home) || a.home.localeCompare(b.home));
+    const keep = ranked[0]!;
+    for (const entry of ranked.slice(1)) perAccount.splice(perAccount.indexOf(entry), 1);
+    const signature = ranked.map(entry => entry.home).join("|") + `>${keep.home}`;
+    if (!reportedCodexDuplicates.has(signature)) {
+      reportedCodexDuplicates.add(signature);
+      log("warn", "codex_account_duplicate_homes_collapsed", { label: keep.label, kept: keep.home, set_aside: ranked.slice(1).map(entry => entry.home) });
+    }
+  }
+}
+
+/** When Codex last refreshed this folder's sign-in: its recorded refresh time, else the file time. */
+export function codexSignInFreshness(home: string): number {
+  const authPath = join(home, "auth.json");
+  const recorded = Date.parse(readJsonFile(authPath)?.last_refresh ?? "");
+  if (Number.isFinite(recorded)) return recorded;
+  try { return statSync(authPath).mtimeMs; } catch { return 0; }
+}
 
 function readHome(provider: ResolverProvider, home: string): RawHomeInfo | null {
   return provider === "codex" ? readCodexHome(home) : readClaudeHome(home);

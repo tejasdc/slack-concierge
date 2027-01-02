@@ -616,7 +616,9 @@ a failed providers read.
 for Claude, his choice, and when that account is at its limit, where new work runs until its
 reset. The Codex login in use (the agents' own home) is listed as its own row marked in use. A
 Codex sign-in is filed into the account's existing home, found by the account its login names,
-so signing the same account in twice never lists it twice. A Codex switch whose restart fails
+so signing the same account in twice never lists it twice. An account switch files the outgoing
+login the same way, and two folders that still hold the same account id count as one account,
+whose home is the folder with the latest refreshed sign-in. A Codex switch whose restart fails
 says so ("could not be restarted"), naming an App Server started outside its manager, instead of
 blaming the account's sign-in; from Oct 4 to Oct 7 an unmanaged listener made every Codex switch
 fail that way, repaired per the App Server runbook.
@@ -767,8 +769,11 @@ from the chosen account's own home on the execution host. Codex uses the shared
 App Server and moves that login through the existing guarded switch at an idle
 boundary. If the switch must wait for active work, an unnamed opening can start
 on the active login when its fresh reading confirms included room in every
-applicable window. Concierge confirms that login with the App Server before
-submitting the turn. An opening that needs an unavailable login remains queued
+applicable window. The same holds when the switch fails outright: the
+opening starts on the login in use (or waits in the queue), and the refused
+account is not chosen again for 15 minutes; only a named opening fails on it
+(2027-01-01, when every new Codex session died on a refused switch). Concierge
+confirms that login with the App Server before submitting the turn. An opening that needs an unavailable login remains queued
 while a safe switch is pending. An unresolved switch holds admission until the
 existing recovery procedure resolves it.
 
