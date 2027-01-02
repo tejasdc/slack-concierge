@@ -950,6 +950,20 @@ replacement action or invoke `work recover` to bypass uncertain effects.
 
 ## Agent session communication
 
+### Delegating under an open request
+
+`sessions ask … --under-request <request-id>` sends work under one exact open work
+request the asking session holds, whether it arrived from a session here or from a
+peer instance. The new request's human source is that request's own, not the message
+that started the current run, so a coordinator can hand a step of an older task to
+another session after the turn that received the task has ended. The owner refuses
+the ask unless the named request is open, asks for work, targets this session and was
+already handed to one of its runs; it re-checks before recording and before a peer
+send. It cannot be combined with `--requested-effect informational`. Without the
+option, a run keeps the normal rule: its own work message, else the one open work
+grant it holds (or the one matching the waking thread). Added 2027-01-01 after a
+phone OS signing handoff picked up unrelated captures as its source three times.
+
 A new Claude or Codex request can name its opening account with
 `sessions ask --provider <alias> --account <email>` or
 `sessions implement --account <email>`. The implementation command still defaults
