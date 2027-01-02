@@ -2784,6 +2784,8 @@ export class SessionCommunicationCoordinator {
         // unmarked requests from the lab coordinator arrived information-only and three agents
         // declined to build what Tejas had asked for (2026-10-08).
         if(input.requestedEffect===undefined)input={...input,requestedEffect:writing||!this.receivesWork(input)?'informational':sender.scope};
+        if(input.under_request!==undefined&&input.requestedEffect!=='work')
+            throw new Error('--under-request delegates work, and this target only takes questions (ChatGPT, consultation-only or a writing session).');
         // Work an agent found on its own (a watch or timer woke it; no message of his and no Inbox
         // dispatch is behind this run) waits for his accept unless the agent is certain it is his
         // [decision: agent-found-work-waits-for-his-accept]. The report command turns it into a
