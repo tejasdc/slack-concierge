@@ -2449,7 +2449,7 @@ export class SessionPeers {
       } else {
         if(typeof input.address!=='string')throw new SessionOwnerError('Choose an exact session address or a provider for a new session.');
         const target=resolveSessionAddress(input.address);
-        owner.assertNewChatgptInput(target);
+        owner.assertNewSessionInput(target);
         if(sessionMetadata(target).interactionPolicy==='consultation-only'&&effect==='work')throw new SessionOwnerError('This session accepts consultation only — information, no actions.',409);
         if(!owner.canSend(target))throw new SessionOwnerError('The exact session is not currently messageable.',409,'CAPABILITY_UNAVAILABLE');
         owner.attachments(attachments);

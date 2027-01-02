@@ -13,6 +13,18 @@ failure without substituting a different provider.
 
 ## Codex model and effort on native starts
 
+When Codex has definitively withdrawn an exact native binding, Concierge refuses
+new addressed requests and direct sends before retaining them. It names the
+unavailable model and points to **Model for next turn** in the session details
+in thnkr.ing. An explicit selection there keeps the same conversation and lets
+callers make a fresh request. The model catalogue records confirmed unavailable
+bindings separately from models superseded in the picker. Superseded models
+such as GPT-5.6 Luna can still be usable on existing conversations.
+
+The refusal applies to new execution, including a new native side question.
+Existing action receipts, history, Stop, recovery of accepted work and
+consultations through verified historical boundaries keep their own contracts.
+
 The bound session model is sent when the App Server thread starts or resumes. Reasoning effort is
 per turn: Concierge sends the retained requested value as `turn/start.effort`; it does not send an
 unsupported effort field on `thread/start` or `thread/resume`. A service-authored continuation can

@@ -59,7 +59,7 @@ import {retainedArchiveSearchSource} from './archive-search-source';
 import {observeArchiveImportFailure,observeGeminiImport,observeGeminiSearch,type ImportFailure} from './archive-import-observation';
 import {geminiDialogue,geminiReconstructionUnavailable,hasGeminiReconstructionProof} from './gemini-source-reconstruction';
 import {presentSessionForPeer} from './peer-identity';
-import {providerDisplayName,CHATGPT_THINKING_LEVELS,DEFAULT_HIS_CHATGPT_THINKING,HIS_CHATGPT_PREFIX,chatgptSessionModel,isRetiredChatgptGpt,CHATGPT_GPT_RETIREMENT,parseProviderSelector,normalizeReasoningEffort,configuredProviderDefault,resolveProviderDefault,resolveProviderAlias,resolveProviderSelector,modelCatalogue,providerSelectorCatalogue,REASONING_EFFORTS,PROVIDER_ALIASES,AUTOMATIC_PROVIDER_ALIASES} from './aliases';
+import {providerDisplayName,CHATGPT_THINKING_LEVELS,DEFAULT_HIS_CHATGPT_THINKING,HIS_CHATGPT_PREFIX,chatgptSessionModel,isRetiredChatgptGpt,CHATGPT_GPT_RETIREMENT,isUnavailableCodexBinding,modelDisplayName,parseProviderSelector,normalizeReasoningEffort,configuredProviderDefault,resolveProviderDefault,resolveProviderAlias,resolveProviderSelector,modelCatalogue,providerSelectorCatalogue,REASONING_EFFORTS,PROVIDER_ALIASES,AUTOMATIC_PROVIDER_ALIASES} from './aliases';
 import {releaseHistory,pendingUpdateSummary} from './release-history';
 import {automaticDeploymentStartsAtMs,getActiveDeploymentRun,getDeploymentDesiredState,getDeploymentRepairIncidentForRun,getLastKnownGoodRelease,type DeploymentRunRow} from './deployment-state';
 import {turnBackgroundWait} from './background-waits';
@@ -1461,9 +1461,15 @@ export class SessionOwner {
    * for every request it routes; building the whole view for that also built the Inbox's
    * attention and questions, and was the owner's largest steady cost (2026-10-07 profile).
    */
-  assertNewChatgptInput(session:SessionRow) {
+  private unavailableCodexBindingReason(session:SessionRow,meta=sessionMetadata(session)):string|null {
+    if(session.provider_id!=='codex'||(meta.origin==='imported'&&!meta.nativeBinding)||!isUnavailableCodexBinding(meta.model))return null;
+    return `Codex no longer accepts ${modelDisplayName(meta.model)}. To continue this conversation, choose an offered model under Model for next turn in thnkr.ing, then make a new request.`;
+  }
+  assertNewSessionInput(session:SessionRow) {
     if(session.provider_id==='chatgpt'&&isRetiredChatgptGpt(sessionMetadata(session).model))
       throw new SessionOwnerError(CHATGPT_GPT_RETIREMENT,409,'CHATGPT_GPT_RETIRED');
+    const reason=this.unavailableCodexBindingReason(session);
+    if(reason)throw new SessionOwnerError(reason,409,'CODEX_MODEL_UNAVAILABLE');
   }
   canSend(session:SessionRow) {
     const meta=sessionMetadata(session);
@@ -1472,7 +1478,7 @@ export class SessionOwner {
   canReceiveAgentWork(session:SessionRow) {return this.canSend(session)&&this.nativeHome(session).known;}
   canSendReason(session:SessionRow):string|null {
     const meta=sessionMetadata(session),home=this.nativeHome(session,meta);
-    return !home.known?home.reason:!this.providerReachable(session,meta)?'Provider unavailable.':null;
+    return !home.known?home.reason:!this.providerReachable(session,meta)?'Provider unavailable.':this.unavailableCodexBindingReason(session,meta);
   }
   async prepareSessionProjectLocation(session:SessionRow,requested:string) {
     const metadata=sessionMetadata(session);
@@ -1542,6 +1548,7 @@ export class SessionOwner {
     const consultationReadiness=origin==='imported'&&!geminiArchive?this.consultationReadiness(meta):{ready:false,reason:null};
     const consult=!meta.canvasObservation&&origin==='imported'&&!isWebChat(session.provider_id)&&providerCaps.consultation===true&&consultationReadiness.ready&&this.runtime.available(session.provider_id)&&session.status!=='archived'&&!meta.suspended;
     const inputRefused=meta.canvasObservation?null:inputRefusalStreak(db,session.id);
+    const unavailableBinding=this.unavailableCodexBindingReason(session,meta);
     const consultationRefusal=geminiArchive
       ? hasGeminiReconstructionProof(meta.source,{sourceId:meta.source.id,sourceVersion:meta.source.version,branch:meta.source.branch})
         ? 'Gemini Takeout evidence can provide context for a new coding session.'
@@ -1576,7 +1583,7 @@ export class SessionOwner {
       hold:signInHoldView(db,session.id,session.provider_id,Date.now()),
       ...keepWorkingView(db,session.id),
       // The agent-facing signal. capabilities.send stays "he can send here": thnkr.ing's composer goes read-only on false.
-      messageableForAgents:!inputRefused&&home.known,
+      messageableForAgents:!unavailableBinding&&!inputRefused&&home.known,
       inputRefused:inputRefused?{since:inputRefused.since,count:inputRefused.count,lastTurnId:inputRefused.lastTurnId,reason:inputRefused.reason}:null,
       savedWork:(()=>{const saved=savedSessionTurn(session.id);return saved?{kind:saved.saved_kind,quietOnly:saved.saved_quiet_only===1,
         startsAt:savedStartAt(saved),
@@ -1590,7 +1597,7 @@ export class SessionOwner {
       continuedAs:origin==='imported'?(()=>{const row=db.query("SELECT receipt_json FROM session_inputs WHERE session_id=? AND kind='resurrect' AND receipt_json IS NOT NULL ORDER BY created_at DESC LIMIT 1").get(session.id) as {receipt_json:string}|null;return row?JSON.parse(row.receipt_json)?.result?.sessionId??null:null;})():null,
       fidelity:{mode:origin==='native'?'native':'evidence',dialogue:geminiArchive?'partial':'preserved',branch:geminiArchive?'unknown':'verified',compaction:origin==='native'?'native':'historical-expansion',tools:origin==='native'?'native':'missing',attachments:'unknown',environment:'current',omissions:meta.source?.provider==='gemini'?meta.source.omissions:[]},
       interactionPolicy:policy??'standard',consultationSource:meta.source?.consultation??null,canvasObservation:meta.canvasObservation?{boardId:meta.canvasBoardId??''}:null,policyLabel:meta.canvasObservation?'Canvas voice record — observed speech and action outcomes; no provider turns':consultationOnly?'Consultation only — information, no actions':null,
-      capabilities:{send:this.canSend(session),resume:!meta.canvasObservation&&origin==='imported'&&catalogueKind==='historical-evidence'&&['claude-code','codex'].includes(session.provider_id)&&typeof meta.source?.nativeId==='string'&&/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(meta.source.nativeId),stop:!meta.canvasObservation&&!!active&&modelExecution&&providerCaps.stop!==false&&!isWebChat(session.provider_id),steer:!meta.outside&&!meta.canvasObservation&&available&&home.known&&!external&&modelExecution&&session.status!=='archived'&&!meta.suspended&&providerCaps.steer!==false&&!isWebChat(session.provider_id),fork:!meta.canvasObservation&&available&&home.known&&session.status!=='archived'&&!meta.suspended&&!!session.agent_session_uuid&&!!this.runtime.fork&&!consultationOnly&&providerCaps.fork===true,consult,recover:!meta.canvasObservation&&!external&&!!this.runtime.recover&&providerCaps.recover!==false&&execution==='uncertain',models:!meta.canvasObservation&&available&&home.known&&session.status!=='archived'?providerCaps.models??[]:[],attachments:!meta.canvasObservation&&available&&home.known&&session.status!=='archived'?providerCaps.attachments??[]:[],reason:meta.canvasObservation?'Canvas speech and action observations only.':consultationRefusal??(!home.known?home.reason:!available?(origin==='imported'?(consult?'Takes no work: a conversation from outside Concierge. It answers questions through a consultation copy; ask it with --requested-effect informational.':'Archive evidence is read-only.'):'Provider unavailable.'):providerCaps.reason??(consultationOnly?'Consultation permits information only; native fork is unavailable.':answersQuestionsOnly(session,meta)))}};
+      capabilities:{send:!unavailableBinding&&this.canSend(session),resume:!meta.canvasObservation&&origin==='imported'&&catalogueKind==='historical-evidence'&&['claude-code','codex'].includes(session.provider_id)&&typeof meta.source?.nativeId==='string'&&/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(meta.source.nativeId),stop:!meta.canvasObservation&&!!active&&modelExecution&&providerCaps.stop!==false&&!isWebChat(session.provider_id),steer:!meta.outside&&!meta.canvasObservation&&available&&home.known&&!external&&modelExecution&&session.status!=='archived'&&!meta.suspended&&providerCaps.steer!==false&&!isWebChat(session.provider_id),fork:!meta.canvasObservation&&available&&home.known&&session.status!=='archived'&&!meta.suspended&&!!session.agent_session_uuid&&!!this.runtime.fork&&!consultationOnly&&providerCaps.fork===true,consult,recover:!meta.canvasObservation&&!external&&!!this.runtime.recover&&providerCaps.recover!==false&&execution==='uncertain',models:!meta.canvasObservation&&available&&home.known&&session.status!=='archived'?providerCaps.models??[]:[],attachments:!meta.canvasObservation&&available&&home.known&&session.status!=='archived'?providerCaps.attachments??[]:[],reason:meta.canvasObservation?'Canvas speech and action observations only.':consultationRefusal??unavailableBinding??(!home.known?home.reason:!available?(origin==='imported'?(consult?'Takes no work: a conversation from outside Concierge. It answers questions through a consultation copy; ask it with --requested-effect informational.':'Archive evidence is read-only.'):'Provider unavailable.'):providerCaps.reason??(consultationOnly?'Consultation permits information only; native fork is unavailable.':answersQuestionsOnly(session,meta)))}};
   }
   /**
    * Re-homes a session in another folder. Every turn reads the session's folder when it starts, so
@@ -3357,7 +3364,7 @@ export class SessionOwner {
         &&!(input.delivery===undefined&&stablePayload(automatic)===stablePayload(input))))throw new SessionOwnerError('Idempotency conflict.',409);
       this.recoverAcceptedInput(prior);
       return {operation:this.receipt(getAcceptedSessionInput(prior.id)!)};}
-    this.assertNewChatgptInput(session);
+    this.assertNewSessionInput(session);
     this.validateAttachments(session,input.attachments);
     if(input.steerChosen===true) {
       const active=db.query("SELECT id,native_run_id,stop_requested_at FROM turns WHERE session_id=? AND status='running'").get(session.id) as {id:number;native_run_id:string;stop_requested_at:string|null}|null;
@@ -3633,7 +3640,7 @@ export class SessionOwner {
   admit(input:OwnerAdmission) {
     const target=getSessionById(input.sessionId);
     if(!target||sessionMetadata(target).canvasObservation)throw new SessionOwnerError('This canvas record accepts only on-device speech and observed action results.',409,'CANVAS_OBSERVATION_ONLY');
-    if(!getAcceptedSessionInput(input.inputId))this.assertNewChatgptInput(target);
+    if(!getAcceptedSessionInput(input.inputId))this.assertNewSessionInput(target);
     if(input.threadReplyNotRequired&&input.origin!=='service')throw new SessionOwnerError('Only a service input can waive its own thread reply.',400,'SERVICE_INPUT_REQUIRED');
     // A returned answer can carry the files it answered with. They are retained custody the
     // owner verifies here; the execution host writes them beside the turn like any attachment.
@@ -4267,13 +4274,18 @@ ${input.text}`;
     try {
       // Under the gateway's 120 s command deadline; a longer answer is collected by asking again with the same id.
       // The wait is for the throwaway copy, not the owner: it is recorded as awaited, never as owner slowness.
-      return await awaitingOutside(()=>askAsideOnce(`${session.id}:${input.asideId}`,()=>({provider:session.provider_id,
-        sessionUuid:session.agent_session_uuid!,cwd,model:meta.model??null,
-        boundary:(db.query(`SELECT provider_turn_id FROM turns WHERE session_id=? AND status='done'
-          AND provider_turn_id IS NOT NULL ORDER BY id DESC LIMIT 1`).get(session.id) as {provider_turn_id:string}|null)?.provider_turn_id??null,
-        passage,question,earlier,
-        ...(runner?{runner,account:meta.providerAccount??meta.claudeAccount??null,project:location?.project??null,projectPath:location?.path??''}:{})}),90_000));
+      return await awaitingOutside(()=>askAsideOnce(`${session.id}:${input.asideId}`,()=>{
+        const current=getSessionById(session.id)!;
+        this.assertNewSessionInput(current);
+        return {provider:session.provider_id,
+            sessionUuid:session.agent_session_uuid!,cwd,model:sessionMetadata(current).model??null,
+          boundary:(db.query(`SELECT provider_turn_id FROM turns WHERE session_id=? AND status='done'
+            AND provider_turn_id IS NOT NULL ORDER BY id DESC LIMIT 1`).get(session.id) as {provider_turn_id:string}|null)?.provider_turn_id??null,
+          passage,question,earlier,
+          ...(runner?{runner,account:meta.providerAccount??meta.claudeAccount??null,project:location?.project??null,projectPath:location?.path??''}:{})};
+      },90_000));
     } catch(error) {
+      if(error instanceof SessionOwnerError)throw error;
       throw new SessionOwnerError(error instanceof Error?error.message:String(error),502,'ASIDE_FAILED');
     }
   }

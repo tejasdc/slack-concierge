@@ -3022,7 +3022,7 @@ export class SessionCommunicationCoordinator {
         if(needsTranscriptReview)throw new Error(TRANSCRIPT_REVIEW_REQUIRED);
         let target = input.provider?null:this.address(input.address!);
         const targetSession=target?getSessionById(target.session)!:null;
-        if(targetSession)this.dependencies.owner!.assertNewChatgptInput(targetSession);
+        if(targetSession)this.dependencies.owner!.assertNewSessionInput(targetSession);
         let correctionProof:{runId:string;reason:string;attachmentHashes:string[]}|null=null;
         if(input.correction_of){
             if(input.recovery_of||input.provider||!targetSession||targetSession.provider_id!=='chatgpt'
@@ -3107,6 +3107,7 @@ export class SessionCommunicationCoordinator {
         const id = randomUUID();
         const now = this.now();
         db.transaction(() => {
+            if(targetSession&&!consultation)this.dependencies.owner!.assertNewSessionInput(getSessionById(targetSession.id)!);
             if(input.requestedEffect==='work'){
                 const current=this.authority(live,input.under_request);
                 if(current.scope!=='work'||current.authorityInputId!==sender.authorityInputId)
@@ -3272,7 +3273,7 @@ export class SessionCommunicationCoordinator {
         }
         const target=getSessionById(input.target.local!);
         if(!target||!this.dependencies.owner.canReceiveAgentWork(target))throw new Error(target?this.dependencies.owner.canSendReason(target)??'That session cannot take a message right now.':'That session cannot take a message right now.');
-        this.dependencies.owner.assertNewChatgptInput(target);
+        this.dependencies.owner.assertNewSessionInput(target);
         const id=randomUUID(),now=this.now();
         const address=sessionAddress(target);
         const firstInput={text:forwardedReplyFraming(id,input.text,origin,input.target.topicId,input.inputId,input.target.messageThreadRootId,input.target.messageThreadRequestId),...(attachments.length?{attachments}:{})};
@@ -3331,7 +3332,7 @@ export class SessionCommunicationCoordinator {
         const target=input.follower.local!==null?getSessionById(input.follower.local):null;
         const refusal=!target?'unknown_session':!this.dependencies.owner.canReceiveAgentWork(target)?(this.dependencies.owner.canSendReason(target)??'cannot_take_work'):null;
         if(refusal){log('info','thread_follower_skipped',{input_id:input.inputId,follower:input.follower.sessionId,reason:String(refusal).slice(0,200)});return null;}
-        try{this.dependencies.owner.assertNewChatgptInput(target!);}
+        try{this.dependencies.owner.assertNewSessionInput(target!);}
         catch(error){log('info','thread_follower_skipped',{input_id:input.inputId,follower:input.follower.sessionId,reason:String((error as Error)?.message??error).slice(0,200)});return null;}
         const id=randomUUID(),now=this.now();
         const address=sessionAddress(target!);
