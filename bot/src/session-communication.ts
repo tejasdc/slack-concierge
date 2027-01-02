@@ -364,9 +364,26 @@ export class SessionCommunicationCoordinator {
      * work request). A run holding only questions stays information-only, which is what keeps a
      * question from being turned into a work order further down the chain.
      */
-    private authority(actor: Actor): {actor: Actor; scope: 'informational' | 'work'; authorityInputId?: string} {
+    private authority(actor: Actor, underRequest?: string): {actor: Actor; scope: 'informational' | 'work'; authorityInputId?: string} {
         if (!actor.inputId) return {actor, scope: 'work'};
         const scope = (input: AcceptedSessionInput) => sessionInputProvenance(input)?.effectScope === 'informational' ? 'informational' : 'work';
+        // An explicit --under-request names which open work request this ask serves. Without it a
+        // run opened by one work message always carried that message's human, and a session holding
+        // several open tasks could never delegate under the others once their turns had ended
+        // (2027-01-01: the phone OS signing handoff picked up unrelated captures three times).
+        if (underRequest !== undefined) {
+            if (typeof underRequest !== 'string' || !underRequest.trim()) throw new Error('--under-request names one exact open request ID.');
+            const held = db.query(`SELECT target_input_id FROM session_communication_requests
+                WHERE request_id=? AND target_session_id=? AND outcome IS NULL AND target_input_id IS NOT NULL
+                  AND json_extract(payload_json,'$.requestedEffect')='work'
+                UNION ALL SELECT target_input_id FROM session_peer_deliveries
+                WHERE request_id=? AND target_session_id=? AND closed_at_ms IS NULL AND requested_effect='work' LIMIT 1`)
+                .get(underRequest, actor.session, underRequest, actor.session) as {target_input_id: string} | null;
+            const grant = held ? getAcceptedSessionInput(held.target_input_id) : null;
+            if (!grant || grant.session_id !== actor.session || !handedToARun(grant.id) || scope(grant) !== 'work')
+                throw new Error(`--under-request ${underRequest} is not an open work request this session holds; sessions obligations lists the ones it does.`);
+            return {actor, scope: 'work', authorityInputId: grant.id};
+        }
         if (scope(getAcceptedSessionInput(actor.inputId)!) === 'work') return {actor, scope: 'work'};
         const openWorkInput=(input:AcceptedSessionInput)=>!!db.query(`SELECT 1 FROM session_communication_requests
             WHERE target_input_id=? AND target_session_id=? AND outcome IS NULL
@@ -2572,6 +2589,8 @@ export class SessionCommunicationCoordinator {
         whole_record_why?:string;
         /** Exact work task that needs this ChatGPT answer when this run holds several tasks. */
         for_task?:string;
+        /** Exact open work request this session holds, whose human this ask delegates under. */
+        under_request?:string;
         /** The original source pair of a frozen ask whose run has ended; `source` is the live run resuming it. */
         resume_source?: {input_id?: string; run_id?: string};
         /** Exact original obligation for a missing-context follow-up, never an ambiguous-send retry. */
@@ -2614,7 +2633,8 @@ export class SessionCommunicationCoordinator {
         const live = this.fenced(this.actor(input.source));
         // Authority and liveness always come from the live run; a resumed ask borrows only the
         // original source identity, so an informational run cannot revive an old input's work grant.
-        const sender = this.authority(live);
+        const sender = this.authority(live, input.under_request);
+        if(input.under_request!==undefined&&input.requestedEffect==='informational')throw new Error('--under-request delegates work; drop --requested-effect informational.');
         const actor = input.resume_source ? this.resumedActor(live, input.resume_source) : sender.actor;
         action(input.action_id);
         if(input.responseMode!==undefined&&input.responseMode!=='context')throw new Error('Unknown response mode.');
@@ -2914,7 +2934,7 @@ export class SessionCommunicationCoordinator {
                 input={...input,text:history?.text?`${history.text}\n\n${requestWords}`:requestWords};
             }
             if(input.requestedEffect==='work'){
-                const current=this.authority(live);
+                const current=this.authority(live,input.under_request);
                 if(current.scope!=='work'||current.authorityInputId!==sender.authorityInputId)
                     throw new Error('The work request that authorized this ask is no longer open.');
             }
@@ -3086,7 +3106,7 @@ export class SessionCommunicationCoordinator {
         const now = this.now();
         db.transaction(() => {
             if(input.requestedEffect==='work'){
-                const current=this.authority(live);
+                const current=this.authority(live,input.under_request);
                 if(current.scope!=='work'||current.authorityInputId!==sender.authorityInputId)
                     throw new Error('The work request that authorized this ask is no longer open.');
             }
