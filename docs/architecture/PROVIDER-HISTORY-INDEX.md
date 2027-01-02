@@ -37,6 +37,11 @@ cannot strand shutdown before request closure or the final custody flush.
 
 The history child explicitly sets `CONCIERGE_READ_WORKER=1`: ledger access opens a
 physically read-only connection, enables query-only mode and skips schema writes.
+That folder is created under `/build/concierge-history-import` (or `CONCIERGE_HISTORY_SCRATCH_DIR`)
+when that path is on a separately mounted disk with at least 1 GiB free beyond the transcript's size,
+and under the root temporary folder otherwise. Only one process imports a conversation at a time:
+a claim file beside its history cache names the claiming pid, and a claim whose pid is gone or that
+is older than ten minutes is taken over; a held claim defers the import 30 s without counting a failure.
 Each import child runs with its own temporary folder as TMPDIR, which the owner removes after the
 child exits however it exits (a child stopped at its 120 s limit used to leave its 300-460 MB segment
 copy behind); folders older than ten minutes left by a dead owner are swept at the next import, and a

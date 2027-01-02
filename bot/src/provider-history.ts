@@ -4,7 +4,7 @@ import { forkSession, getSessionMessages, type GetSessionMessagesOptions, type S
 import { Database } from "bun:sqlite";
 import {createHash,randomUUID} from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import {mkdir,mkdtemp,open as openFile,readdir,readFile,rename,rm,stat,utimes,writeFile} from "node:fs/promises";
+import {mkdir,mkdtemp,open as openFile,readdir,readFile,rename,rm,stat,statfs,unlink,utimes,writeFile} from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { claudeQueuedMessages, withQueuedMessages } from "./claude-queued-messages";
@@ -564,14 +564,60 @@ let staleScratchSwept = false;
 async function sweepStaleImportScratch() {
   if (staleScratchSwept) return;
   staleScratchSwept = true;
-  const root = tmpdir(), now = Date.now();
-  for (const name of await readdir(root).catch(() => [] as string[])) {
-    if (!name.startsWith(IMPORT_SCRATCH_PREFIX)) continue;
-    const path = join(root, name);
-    const info = await stat(path).catch(() => null);
-    if (info?.isDirectory() && now - info.mtimeMs > 10 * 60_000)
-      await rm(path, { recursive: true, force: true }).catch(error => log("warn", "provider_history_scratch_sweep_failed", { path, ...errorFields(error) }));
+  const now = Date.now();
+  for (const root of new Set([tmpdir(), ...OFF_ROOT_SCRATCH])) {
+    for (const name of await readdir(root).catch(() => [] as string[])) {
+      if (!name.startsWith(IMPORT_SCRATCH_PREFIX)) continue;
+      const path = join(root, name);
+      const info = await stat(path).catch(() => null);
+      if (info?.isDirectory() && now - info.mtimeMs > 10 * 60_000)
+        await rm(path, { recursive: true, force: true }).catch(error => log("warn", "provider_history_scratch_sweep_failed", { path, ...errorFields(error) }));
+    }
   }
+}
+/**
+ * Where an import's prefix copy is written. A separately mounted scratch disk comes first: the
+ * 300-600 MB copies on the 98%-full root swung its free space by more than 1 GB (2027-01-02), and
+ * the server's /build disk is the documented place for reproducible scratch (remote-box
+ * docs/disk-layout.md). It is used only while it keeps at least 1 GiB free beyond the transcript,
+ * so the copy can never exhaust it; otherwise the root temporary folder is used as before.
+ */
+const OFF_ROOT_SCRATCH = [process.env.CONCIERGE_HISTORY_SCRATCH_DIR, "/build/concierge-history-import"].filter((path): path is string => !!path);
+async function importScratchRoot(sourceBytes: number): Promise<string> {
+  const rootDevice = (await stat(tmpdir()).catch(() => null))?.dev;
+  for (const candidate of OFF_ROOT_SCRATCH) {
+    const mount = (await stat(dirname(candidate)).catch(() => null));
+    if (!mount?.isDirectory() || mount.dev === rootDevice) continue;
+    const space = await statfs(dirname(candidate)).catch(() => null);
+    if (!space || space.bavail * space.bsize < sourceBytes + 1024 ** 3) continue;
+    try { await mkdir(candidate, { recursive: true, mode: 0o700 }); return candidate; } catch { continue; }
+  }
+  return tmpdir();
+}
+/**
+ * Only one process imports a conversation at a time. The queue is per process and two history
+ * page workers each keep one, so a slow transcript (e98b4d76) was imported twice at once with two
+ * 600 MB copies (2027-01-02). The claim is a file beside the conversation's history cache holding
+ * the claiming pid; a claim whose process is gone, or older than any import can run, is taken over.
+ */
+async function claimImport(sessionUuid: string): Promise<(() => Promise<void>) | null> {
+  const path = `${cachePath(sessionUuid)}.import-claim`;
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const handle = await openFile(path, "wx", 0o600);
+      await handle.writeFile(JSON.stringify({ pid: process.pid, at: Date.now() }));
+      await handle.close();
+      return async () => { await unlink(path).catch(() => {}); };
+    } catch (error: any) {
+      if (error?.code !== "EEXIST") throw error;
+      const held = await readFile(path, "utf8").then(text => JSON.parse(text)).catch(() => null);
+      const alive = Number.isSafeInteger(held?.pid) && (() => { try { process.kill(held.pid, 0); return true; } catch { return false; } })();
+      if (alive && Date.now() - Number(held?.at) < 10 * 60_000) return null;
+      await unlink(path).catch(() => {});
+    }
+  }
+  return null;
 }
 const queuedVerifications = new Map<string,Promise<void>>();
 let importLane = Promise.resolve();
@@ -756,13 +802,16 @@ function queueHistoryVerification(sessionUuid:string,ownerSessionId:number) {
 
 function queueCanonicalImport(sessionUuid: string, cwd: string, sourcePath: string, ownerSessionId?: number,sourceConfigDir?:string) {
   if (queuedImports.has(sessionUuid) || Date.now() < (retryImportAt.get(sessionUuid) || 0)) return;
-  let succeeded = false;
+  let succeeded = false, heldElsewhere = false;
   const work = importLane.then(async () => {
     const cutoff = ownerSessionId ? (ownerDb.query("SELECT MAX(sequence) AS n FROM session_owner_events WHERE session_id=?")
       .get(ownerSessionId) as { n: number | null }).n || 0 : 0;
     const worker = historyWorkerPath();
     await sweepStaleImportScratch();
-    const scratch = await mkdtemp(join(tmpdir(), IMPORT_SCRATCH_PREFIX));
+    const release = await claimImport(sessionUuid);
+    if (!release) { heldElsewhere = true; return; }
+    const sourceBytes = (await stat(sourcePath).catch(() => null))?.size ?? 0;
+    const scratch = await mkdtemp(join(await importScratchRoot(sourceBytes), IMPORT_SCRATCH_PREFIX)).catch(async error => { await release(); throw error; });
     const command = process.platform === "linux"
       ? ["setpriv", "--pdeathsig", "KILL", process.execPath, "run", worker, sessionUuid, cwd, sourcePath, cachePath(sessionUuid), String(cutoff)]
       : [process.execPath, "run", worker, sessionUuid, cwd, sourcePath, cachePath(sessionUuid), String(cutoff)];
@@ -779,6 +828,7 @@ function queueCanonicalImport(sessionUuid: string, cwd: string, sourcePath: stri
     } finally {
       clearTimeout(timeout); activeImportChildren.delete(child);
       await rm(scratch, { recursive: true, force: true }).catch(error => log("warn", "provider_history_scratch_cleanup_failed", { session_uuid: sessionUuid, ...errorFields(error) }));
+      await release();
     }
   }).catch(error => log("warn", "provider_history_import_failed", {
     session_uuid: sessionUuid, reason: error instanceof Error ? error.name : "unknown" }));
@@ -786,6 +836,8 @@ function queueCanonicalImport(sessionUuid: string, cwd: string, sourcePath: stri
   importLane = work.then(() => {});
   void work.finally(async () => {
     queuedImports.delete(sessionUuid);
+    // Another process holds this conversation's import: ask again shortly, without counting a failure.
+    if (heldElsewhere) { retryImportAt.set(sessionUuid, Date.now() + 30_000); return; }
     // A conversation whose import keeps failing (one large transcript timed out five times in three
     // hours, rewriting 300-460 MB each time) is retried after 30 s, then twice as long each time, up
     // to an hour; its next success resets the delay.
