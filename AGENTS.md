@@ -100,6 +100,8 @@ wording and Tejas's quoted reasons as dated evidence, not current operating auth
 - Exact ChatGPT answer handling after a supported tool read preserves provider-return evidence; see [answer obligations](docs/architecture/CHATGPT-ANSWER-OBLIGATIONS.md#explicit-confirmation-after-a-supported-tool-read).
 - An unnamed opening can use the verified active Codex login when a forecast
   switch must wait for other work. See [new request account choice](docs/architecture/PROVIDER-USAGE.md#new-request-account-choice).
+- New sends to a known unavailable Codex binding are refused before admission.
+  See [Codex model bindings](docs/architecture/PROVIDER-SESSIONS.md#codex-model-and-effort-on-native-starts).
 - A new native conversation answers complete empty history only while its retained creation has no first input, turns or provider binding; see [history index](docs/architecture/PROVIDER-HISTORY-INDEX.md).
 - Marked messages held by per-session Pause retain their original admission identity;
   see [session recovery](docs/architecture/SESSION-OWNER.md#identity-and-admission).

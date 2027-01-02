@@ -168,6 +168,15 @@ const RETIRED_MODEL_LABELS: Record<string, string> = {
   "gpt-5.6-terra": "GPT-5.6 Terra",
 };
 
+// Keep this independent of picker retirement: Codex still accepts several superseded IDs.
+const UNAVAILABLE_CODEX_BINDINGS = new Set([
+  "gpt-5.6-sol", // Codex permanently rejected an existing binding on 2027-01-02.
+]);
+
+export function isUnavailableCodexBinding(model: string | null | undefined): boolean {
+  return !!model && UNAVAILABLE_CODEX_BINDINGS.has(model);
+}
+
 /** What he reads for a model id, including one no longer offered. Unknown ids keep their id. */
 export function modelDisplayName(model: string | null | undefined): string {
   if (!model) return "";

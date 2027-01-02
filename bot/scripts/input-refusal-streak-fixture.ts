@@ -8,6 +8,7 @@ import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {INPUT_REFUSAL_STREAK_TEST_AUTHORIZATION} from '../src/test-authorizations';
+import {modelCatalogue} from '../src/aliases';
 
 const scratch=mkdtempSync(join(tmpdir(),'concierge-input-refusal-'));
 process.env.CONCIERGE_STATE_DIR=scratch;
@@ -16,11 +17,12 @@ process.env.CONCIERGE_TEST_MODE='1';
 process.env.CONCIERGE_TEST_AUTHORIZATION=INPUT_REFUSAL_STREAK_TEST_AUTHORIZATION;
 
 const [{db,claimNextQueuedTurn,markTurnProviderAdmissionIntended,acknowledgeTurnProviderInput,getSessionById},
-  {SessionOwner,sessionAddress},{SessionCommunicationCoordinator},{createNativeSession,nativeRunId},{inputRefusalStreak}]=await Promise.all([
+  {SessionOwner,sessionAddress},{SessionCommunicationCoordinator},{createNativeSession,nativeRunId,updateSessionMetadata},{inputRefusalStreak}]=await Promise.all([
   import('../src/state'),import('../src/session-owner'),import('../src/session-communication'),import('../src/session-inputs'),import('../src/request-standing')]);
 
 const errors:unknown[]=[];
-const owner=new SessionOwner({available:()=>true,wake:()=>{},stop:async()=>false,steer:()=>false},scratch);
+const owner=new SessionOwner({available:()=>true,wake:()=>{},stop:async()=>false,steer:()=>false,
+  capabilities:()=>({models:modelCatalogue('codex').map(model=>model.id)})},scratch);
 const communication=new SessionCommunicationCoordinator({owner,isOwnerAlive:()=>true,onError:error=>errors.push(error)});
 owner.communication=communication;
 
@@ -104,6 +106,34 @@ try{
   // A longer streak counts its full length.
   const long=make('thirteen refusals');for(let i=0;i<13;i++)turn(long.id,'refused');
   assert.equal(view(long.id).inputRefused.count,13);
+
+  // An exact model refused by Codex takes no new turn. A superseded but supported model still does.
+  const unavailable=createNativeSession('codex',{title:'Retained Codex binding',purpose:'chat',origin:'native',
+    model:'gpt-5.6-sol',explicitThinkingModelChoice:'gpt-5.6-sol'});
+  const bindingAddress=sessionAddress(unavailable),sessionId=`concierge:${unavailable.id}`;
+  const newAsk={source,action_id:'ask-unavailable-binding',address:bindingAddress,
+    text:'New informational question',summary:'Check model admission',requestedEffect:'informational' as const};
+  const newMessage={clientActionId:randomUUID(),text:'New direct message'};
+  const counts=()=>db.query(`SELECT (SELECT count(*) FROM session_communication_requests) AS requests,
+    (SELECT count(*) FROM session_inputs) AS inputs,(SELECT count(*) FROM turns) AS turns`).get();
+  const beforeUnavailable=counts();
+  assert.equal(view(unavailable.id).capabilities.send,false);
+  assert.equal(view(unavailable.id).messageableForAgents,false);
+  assert.match(view(unavailable.id).capabilities.reason,/GPT-5.6 Sol.*Model for next turn/);
+  assert.equal(owner.canSend(unavailable),true,'accepted inputs keep their dispatch predicate');
+  await assert.rejects(()=>communication.ask(newAsk),{code:'CODEX_MODEL_UNAVAILABLE'});
+  assert.throws(()=>owner.submit(sessionId,newMessage),{code:'CODEX_MODEL_UNAVAILABLE'});
+  assert.deepEqual(counts(),beforeUnavailable,'refusal leaves no request, input or turn');
+  assert.equal(view(unavailable.id).model,'gpt-5.6-sol','refusal preserves the chosen model');
+  owner.action(sessionId,{clientActionId:randomUUID(),action:{kind:'model',value:'gpt-6.2-sol'}});
+  assert.equal(view(unavailable.id).capabilities.send,true);
+  const admitted=await communication.ask(newAsk) as {request_id:string};
+  updateSessionMetadata(unavailable.id,{model:'gpt-5.6-sol'});
+  assert.equal((await communication.ask(newAsk) as {request_id:string}).request_id,admitted.request_id,
+    'accepted idempotent retries still return the original receipt');
+  const supported=createNativeSession('codex',{title:'Older offered model',purpose:'chat',origin:'native',model:'gpt-5.6-luna'});
+  assert.equal(view(supported.id).capabilities.send,true);
+  assert.ok((await communication.ask({...newAsk,address:sessionAddress(supported),action_id:'ask-older-offered'}) as {request_id:string}).request_id);
 
   assert.deepEqual(errors,[]);
   console.log('input refusal streak fixture: three unacknowledged turns refuse agent asks and show why; his message and one acknowledged turn behave');
