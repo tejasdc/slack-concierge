@@ -524,7 +524,12 @@ async function restartCodexForAccount(accountLabel: string) {
   const codex = process.env.CONCIERGE_CODEX_EXECUTABLE?.trim() || "/root/.codex/packages/standalone/current/codex";
   const activeAuth = join(liveRoot("codex"), "auth.json"), targetAuth = join(targetHome, "auth.json");
   const activeBackup = `${activeAuth}.switch-${randomUUID()}`, targetBackup = `${targetAuth}.switch-${randomUUID()}`;
-  const outgoingHome = current ? join(accountRoot("codex"), safeAccountFolder(current.label, current.id)) : null;
+  // The outgoing login goes back into the folder that already holds that account, as a new sign-in
+  // does (fileCodexSignIn); a fresh hashed folder beside it made the account resolve twice (2027-01-01).
+  const outgoingHome = current
+    ? runnerAccountHomes("codex").find(candidate => codexCredentialId(candidate.home) === current.id)?.home
+      ?? join(accountRoot("codex"), safeAccountFolder(current.label, current.id))
+    : null;
   if (outgoingHome && targetHome === outgoingHome) throw new Error("The requested account is already the runner's active account.");
   if (outgoingHome) mkdirSync(outgoingHome, { recursive: true, mode: 0o700 });
   holdCodexDaemonAutoStart(true);

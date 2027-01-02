@@ -121,11 +121,6 @@ try {
   holdCodexAdmission(switchHolder, false);
   finish(uncertain);
 
-  switchAccount = async () => ({status: 'failed', detail: 'The switch failed.', activation: {status: 'failed', detail: 'Failure'}});
-  const failed = claim('Failed switch cannot use the old account');
-  await assert.rejects(prepare(failed), /switch failed/);
-  finish(failed);
-
   const stopped = claim('Stop arrives while the switch is being assessed');
   switchAccount = async () => {
     db.query('UPDATE turns SET stop_requested_at=CURRENT_TIMESTAMP WHERE id=?').run(stopped.selected.turn_id);
@@ -134,6 +129,23 @@ try {
   assert.equal(await prepare(stopped), 'stopped');
   assert.deepEqual(db.query('SELECT status,provider_admission_intended_at FROM turns WHERE id=?')
     .get(stopped.selected.turn_id), {status: 'cancelled', provider_admission_intended_at: null});
+  switchAccount = async () => ({status: 'failed', detail: 'The switch failed.', activation: {status: 'failed', detail: 'Failure'}});
+  // 2027-01-01: the runner refused every switch to the forecast's account and each new Codex
+  // session failed before starting. A terminal failed switch leaves the previous login in place,
+  // so an unnamed opening starts there and the refused account is skipped while it cools down.
+  const failed = claim('Failed switch starts on the account in use');
+  const before = switches.length;
+  assert.deepEqual(await prepare(failed), {account: active, home: null});
+  assert.equal(switches.length, before + 1);
+  finish(failed);
+  const afterRefusal = claim('A refused account is not tried again at once');
+  assert.deepEqual(await prepare(afterRefusal), {account: active, home: null});
+  assert.equal(switches.length, before + 1);
+  finish(afterRefusal);
+  const namedFailed = claim('A named account stays strict after a failed switch');
+  await assert.rejects(prepare(namedFailed, preferred), /could not verify|switch failed/);
+  finish(namedFailed);
+
   console.log('Codex opening-account acceptance passed.');
 } finally {
   db.close();

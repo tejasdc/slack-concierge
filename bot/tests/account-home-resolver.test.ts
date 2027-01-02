@@ -152,6 +152,29 @@ describe("resolveAccountHome — Codex", () => {
     expect(result.record.liveRootMirror).toBe(true);
     expect(result.record.canonicalHome).toBe(join(scratchHome, ".codex-accounts", "chann"));
   });
+
+  // 2027-01-01: the same login sat in two folders and every switch to it was refused.
+  test("two folders holding the SAME Codex account → one home, the latest refreshed sign-in", () => {
+    const plain = join(scratchHome, ".codex-accounts", "tejas-chann-app");
+    const hashed = join(scratchHome, ".codex-accounts", "tejas-chann-app-f28c15b8395f");
+    writeCodexHome(plain, "tejas@chann.app", "acct-chann");
+    writeCodexHome(hashed, "tejas@chann.app", "acct-chann");
+    for (const [home, at] of [[plain, "2026-12-31T08:08:45Z"], [hashed, "2026-12-23T09:25:04Z"]] as const) {
+      const auth = JSON.parse(readFileSync(join(home, "auth.json"), "utf8"));
+      writeFileSync(join(home, "auth.json"), JSON.stringify({ ...auth, last_refresh: at }));
+    }
+    const result = resolveAccountHome("codex", "tejas@chann.app");
+    expect(result.kind).toBe("resolved");
+    if (result.kind !== "resolved") return;
+    expect(result.record.canonicalHome).toBe(plain);
+    expect(listAccounts("codex").filter(record => record.label === "tejas@chann.app")).toHaveLength(1);
+  });
+
+  test("one label held by DIFFERENT Codex accounts stays ambiguous", () => {
+    writeCodexHome(join(scratchHome, ".codex-accounts", "a"), "tejas@chann.app", "acct-one");
+    writeCodexHome(join(scratchHome, ".codex-accounts", "b"), "tejas@chann.app", "acct-two");
+    expect(resolveAccountHome("codex", "tejas@chann.app").kind).toBe("ambiguous");
+  });
 });
 
 // 2026-11-20 — on the Mac Claude Code keeps each folder's login in the Keychain and writes no

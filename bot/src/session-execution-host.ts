@@ -1833,9 +1833,28 @@ export class SessionExecutionHost {
       if(stop())return 'stopped';
       if(switched.status==='completed')return binding;
       if(switched.activation?.status==='deferred')return startOnActiveAccountOrDefer();
+      if(named===null){
+        // The forecast's preferred account is only a preference. A switch that failed (or is
+        // still unconfirmed, which holds admission and so defers) must never fail the request
+        // before any work starts: on Jan 1 2027 every new Codex session died at once because the
+        // runner refused tejas@chann.app while the forecast kept choosing it.
+        // Past the deferred branch, a failed answer is terminal on both paths (the local one
+        // reports it without an activation field).
+        recordCodexMoveRefused(target.label);recordCodexMoveFailed(target.label);
+        log('warn','codex_opening_switch_fell_back',{turn_id:turnId,runner,preferred_account:target.label,
+          activation:switched.activation?.status??null,detail:switched.detail??null});
+        return startOnActiveAccountOrDefer();
+      }
       throw new Error(switched.detail??`Codex could not confirm the switch to ${target.label}.`);
     } catch (error) {
       if(stop())return 'stopped';
+      if(named===null){
+        // A switch that threw proves nothing about the login in use, so the opening waits in
+        // the queue (admission holds still apply) instead of failing before any work.
+        recordCodexMoveFailed(target.label);
+        log('warn','codex_opening_switch_threw',{turn_id:turnId,runner,preferred_account:target.label,...errorFields(error)});
+        return defer();
+      }
       throw error;
     }
   }
