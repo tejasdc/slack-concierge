@@ -4,6 +4,24 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { readTapbacks } from '../src/messages-tapbacks';
+import { readCarrierCounts } from '../src/messages-carrier-counts';
+
+const carrierSource = new Database(':memory:');
+try {
+  // Deliberately omit all private columns and use a case-insensitive service column.
+  carrierSource.exec(`
+    CREATE TABLE message(service TEXT COLLATE NOCASE, is_from_me);
+    INSERT INTO message VALUES ('SMS', 0), ('SMS', 0), ('RCS', 1),
+      ('sms', 1), ('RCS ', 0), ('SMS' || char(0), 1), ('iMessage', 1),
+      ('RCS', '0'), ('RCS', 0.0), ('SMS', 2), ('SMS', NULL);
+  `);
+  assert.deepEqual(readCarrierCounts(carrierSource), {
+    SMS: { incoming: 2, outgoing: 0 },
+    RCS: { incoming: 0, outgoing: 1 },
+  });
+} finally {
+  carrierSource.close();
+}
 
 {
   using db = new Database(':memory:');
@@ -78,14 +96,25 @@ try {
     assert.match(result.stderr.toString(), /MESSAGES_TAPBACKS_UNAVAILABLE/);
   }
   assert.equal(run('messages', '--days', '1').stdout.toString().trim(), 'fixture transcript');
+  const unavailable = run('messages-carrier-counts');
+  assert.equal(unavailable.exitCode, 2);
+  assert.equal(unavailable.stdout.toString(), '');
+  assert.match(unavailable.stderr.toString(), /MESSAGES_CARRIER_COUNTS_UNAVAILABLE/);
+  const extra = run('messages-carrier-counts', '--days', '1');
+  assert.equal(extra.exitCode, 2);
+  assert.equal(extra.stdout.toString(), '');
+  assert.match(extra.stderr.toString(), /MESSAGES_CARRIER_COUNTS_TAKES_NO_ARGUMENTS/);
   writeFileSync(reader, `
-    if (process.argv.includes('--help')) console.log('messages --tapbacks --chat-guid <guid>');
+    if (process.argv.includes('--help')) console.log('messages --tapbacks --chat-guid <guid>\\nmessages-carrier-counts (no arguments)');
     else console.log(JSON.stringify(process.argv.slice(2)));
   `);
   const exactWindow = ['--chat-guid', 'any;-;fixture', '--from', '2026-12-01', '--before', '2026-12-02'];
   const result = run('messages-tapbacks', ...exactWindow);
   assert.equal(result.exitCode, 0);
   assert.deepEqual(JSON.parse(result.stdout.toString()), ['--tapbacks', ...exactWindow]);
+  const carrier = run('messages-carrier-counts');
+  assert.equal(carrier.exitCode, 0);
+  assert.deepEqual(JSON.parse(carrier.stdout.toString()), ['--carrier-counts']);
 } finally {
   rmSync(helpers, { recursive: true, force: true });
 }

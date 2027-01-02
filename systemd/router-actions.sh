@@ -150,6 +150,21 @@ case "${1:-}" in
     shift
     exec bun run "$BOT_DIR/scripts/router-agent-report.$ROUTER_SUFFIX" "$@"
     ;;
+  messages-carrier-counts)
+    shift
+    if (( $# != 0 )); then
+      printf '%s\n' '{"error":"MESSAGES_CARRIER_COUNTS_TAKES_NO_ARGUMENTS"}' >&2
+      exit 2
+    fi
+    message_reader="$BOT_DIR/scripts/messages-read.$ROUTER_SUFFIX"
+    # A pinned older reader could interpret an unknown option as a transcript read.
+    if ! message_help=$(bun run "$message_reader" --help 2>/dev/null) ||
+      [[ "$message_help" != *'messages-carrier-counts (no arguments)'* ]]; then
+      printf '%s\n' '{"error":"MESSAGES_CARRIER_COUNTS_UNAVAILABLE"}' >&2
+      exit 2
+    fi
+    exec bun run "$message_reader" --carrier-counts
+    ;;
   messages|messages-tapbacks)
     # His texts on the Mac, with login codes, reset texts and sign-in links withheld; agents may
     # not open the Messages database themselves.
@@ -185,7 +200,7 @@ case "${1:-}" in
     exit 2
     ;;
   *)
-    echo "usage: $0 {wait|post|resume|upload|audit|thread-of|resolve-upload|permalink|trigger|threads|sessions|external|projects|requirements|react|todo-add|test-capture|report|messages|messages-tapbacks|accounts|channel-id|channels-list|help} <args>" >&2
+    echo "usage: $0 {wait|post|resume|upload|audit|thread-of|resolve-upload|permalink|trigger|threads|sessions|external|projects|requirements|react|todo-add|test-capture|report|messages|messages-tapbacks|messages-carrier-counts|accounts|channel-id|channels-list|help} <args>" >&2
     exit 2
     ;;
 esac
