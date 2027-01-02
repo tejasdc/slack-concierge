@@ -172,7 +172,8 @@ import type {RunResult} from './codex';
 import {sessionInputEnvelope,sessionInputIdentityContext,sessionInputInstructions,sessionTurnContext} from './session-input-context';
 import {passiveContextFor,passiveContextPrompt,passiveContextAttachments} from './session-passive-context';
 import {thinkAloudInstructions} from './think-aloud-instructions';
-import {INBOX_INSTRUCTIONS,markResultAnsweredByPost,minutesText,pebbleArrivalWaitMs,relayUnpostedAnswer} from './session-inbox';
+import {INBOX_INSTRUCTIONS,markResultAnsweredByPost,minutesText,relayUnpostedAnswer} from './session-inbox';
+import {pebbleArrivalPrompt} from './pebble-arrival';
 import {shareArrivalWaitMs} from './inbox-producer-sources';
 import {readClaudeCachedMessage,readCodexHistoryMessage,readClaudeHistory,readCodexHistory} from './provider-history';
 import {ProviderHistoryPageClient} from './provider-history-page-client';
@@ -1319,11 +1320,11 @@ export class SessionExecutionHost {
     // input carries only its own facts. They used to prefix every input: 3,802 characters, 1,029
     // copies in one conversation (September 23, 2026).
     if(sessionMetadata(getSessionById(input.session_id)!).inbox&&payload.capture) {
-      const wait=pebbleArrivalWaitMs(payload.capture.source,input.created_at);
+      const pebbleLine=pebbleArrivalPrompt(payload.capture.source,input.created_at);
       // A late share names only the two recorded times: nothing retained says whether the phone,
       // the network or an earlier failed upload held it, so the router must not guess.
       const shareWait=shareArrivalWaitMs(payload.capture.source,input.created_at);
-      const arrival=wait!==null?`Arrived late: this note reached the server ${minutesText(wait)} after he recorded it. The wait happened before his phone sent it, not in the Inbox; he cannot tell that from his side.\n`
+      const arrival=pebbleLine?pebbleLine
         :shareWait!==null?`Arrived late: this share reached the server ${minutesText(shareWait)} after his iPhone recorded it (see recordedAt). Where it waited is not recorded; do not attribute it to his phone, the network or the Inbox. Tell him it arrived late when you answer it.\n`:'';
       prompt=`Retained captureId: ${payload.capture.id}\nSource: ${JSON.stringify(payload.capture.source)}\n${arrival}\n`+prompt;
     }

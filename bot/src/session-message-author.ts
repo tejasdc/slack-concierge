@@ -5,7 +5,7 @@ import type {MessageAuthor} from './provider-history';
 import {peerRequestMessage,receiveSessionFromPeer} from './peer-identity';
 import {SERVICE_NOTICE_SCOPE,noticeTime} from './provider-free-notice';
 import {routedMaterialSource} from './session-routed-material';
-import {minutesText,pebbleArrivalWaitMs} from './session-inbox';
+import {pebbleDoor} from './pebble-arrival';
 import {passiveContributorAuthor} from './inbox-attribution-read';
 import {FIXED_PRODUCER_DOORS,readerCaptureVia,shareDeliveryDoor,type InboxProducerKind} from './inbox-producer-sources';
 
@@ -169,8 +169,7 @@ export function doorOf(input:AcceptedSessionInput):string|null {
   if(source?.kind==='pebble'){
     // A note his phone sent late says so beside his name, so a burst of old notes reads as the
     // phone catching up rather than as the Inbox sitting on them.
-    const wait=pebbleArrivalWaitMs(source,input.created_at);
-    return wait===null?'Pebble':`Pebble · recorded ${noticeTime(db,Date.parse(source.recordedAt))}, reached the server ${minutesText(wait)} later`;
+    return pebbleDoor(source,input.created_at,ms=>noticeTime(db,ms));
   }
   const readerDoor=readerCaptureVia(source);
   if(readerDoor)return shareDeliveryDoor(readerDoor,source,input.created_at,ms=>noticeTime(db,ms));

@@ -27,6 +27,7 @@ import {
   type GitHubDeploymentPush,
 } from "./github-deployment-webhook";
 import { correctPebbleText } from "./pebble-correction";
+import { ringTimeCanBePressTime, SLOW_PEBBLE_ARRIVAL_MS } from "./pebble-arrival";
 
 const DEFAULT_CONFIG_PATH = "/etc/concierge/capture-routes.toml";
 const MAX_SLACK_MESSAGE_CHARACTERS = 40_000;
@@ -102,6 +103,8 @@ export interface TextCapture {
   holdForReview?: boolean;
   sourceTrigger: string | null;
   sourceWebhookVersion: string | null;
+  /** The ring sent a timestamp that cannot be when he pressed the button (pebble-arrival.ts). */
+  spokenTimeUnknown?: true;
   /** An agent testing this path, named by its own accepted input and run; recorded as that agent. */
   agentSource?: { inputId: string; runId: string };
 }
@@ -452,7 +455,7 @@ async function parsePebbleIndex(request: Request, route: CaptureRouteConfig, bod
   }
   const text = formText(form, "transcription", true);
   const recordedAtText = formText(form, "recordedAt", true);
-  logPebbleCaptureShape(request, form, text, Number(recordedAtText));
+  const spokenTimeUnknown = logPebbleCaptureShape(request, form, text, Number(recordedAtText));
   const recordedAtMs = Number(recordedAtText);
   if (!Number.isSafeInteger(recordedAtMs) || recordedAtMs <= 0 || Number.isNaN(new Date(recordedAtMs).valueOf())) {
     throw new CaptureRequestError(422, "recordedAt must be a positive Unix timestamp in milliseconds");
@@ -488,6 +491,7 @@ async function parsePebbleIndex(request: Request, route: CaptureRouteConfig, bod
     client,
     sourceTrigger,
     sourceWebhookVersion,
+    ...(spokenTimeUnknown ? { spokenTimeUnknown: true as const } : {}),
     ...(agentSource ? { agentSource } : {}),
   };
 }
@@ -500,14 +504,30 @@ async function parsePebbleIndex(request: Request, route: CaptureRouteConfig, bod
  * recording length in "Transcription only" mode, so the words-to-length check needs the
  * gesture set to "Both", which adds the audio and its X-Audio-Size.
  */
-function logPebbleCaptureShape(request: Request, form: FormData, text: string, recordedAtMs: number) {
+function logPebbleCaptureShape(request: Request, form: FormData, text: string, recordedAtMs: number): boolean {
+  const words = text.trim().split(/\s+/).filter(Boolean).length;
+  const receivedAfterRecordedMs = Number.isFinite(recordedAtMs) ? Date.now() - recordedAtMs : null;
+  // The app's own send time, present when request signing is on: it separates a phone that
+  // waited to send from a network that held the request (2027-01-01 could not tell them apart).
+  const sentAtSeconds = Number(request.headers.get("x-index-timestamp"));
+  const spokenTimeUnknown = receivedAfterRecordedMs !== null && !ringTimeCanBePressTime(words, receivedAfterRecordedMs);
   log("info", "pebble_capture_shape", {
     fields: [...form.entries()].map(([name, value]) => `${name}:${typeof value === "string" ? value.length : `file(${value.size})`}`),
-    transcript_words: text.trim().split(/\s+/).filter(Boolean).length,
+    index_headers: [...request.headers.keys()].filter((name) => name.toLowerCase().startsWith("x-index-")),
+    transcript_words: words,
     transcript_chars: text.length,
     audio_bytes: Number(request.headers.get("x-audio-size")) || null,
-    received_after_recorded_ms: Number.isFinite(recordedAtMs) ? Date.now() - recordedAtMs : null,
+    received_after_recorded_ms: receivedAfterRecordedMs,
+    received_after_sent_ms: sentAtSeconds > 0 ? Date.now() - sentAtSeconds * 1000 : null,
   });
+  if (spokenTimeUnknown || (receivedAfterRecordedMs ?? 0) > SLOW_PEBBLE_ARRIVAL_MS) {
+    log("warn", "pebble_capture_late", {
+      reason: spokenTimeUnknown ? "ring_time_not_press_time" : "slow_arrival",
+      transcript_words: words,
+      received_after_recorded_ms: receivedAfterRecordedMs,
+    });
+  }
+  return spokenTimeUnknown;
 }
 
 function parseThinkering(request: Request, route: CaptureRouteConfig, body: Uint8Array): TextCapture {
@@ -976,6 +996,7 @@ export class ProductionCaptureServices implements CaptureServices {
             ...(capture.sourceEventId ? { reportId: capture.sourceEventId } : {}),
             ...(capture.urgency ? { urgency: capture.urgency } : {}),
             ...(capture.holdForReview ? { holdForReview: true } : {}),
+            ...(capture.spokenTimeUnknown ? { spokenTime: "unknown" } : {}),
             ...(capture.agentSource ? { agentSource: capture.agentSource } : {}),
           },
         } } : {}),
