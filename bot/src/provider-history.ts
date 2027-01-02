@@ -3,7 +3,8 @@ import {noteDetail,notePhase,timedPhase} from "./history-read-phases";
 import { forkSession, getSessionMessages, type GetSessionMessagesOptions, type SessionMessage } from "@anthropic-ai/claude-agent-sdk";
 import { Database } from "bun:sqlite";
 import {createHash,randomUUID} from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
 import {mkdir,mkdtemp,open as openFile,readdir,readFile,rename,rm,stat,statfs,unlink,utimes,writeFile} from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -583,7 +584,9 @@ async function sweepStaleImportScratch() {
  * so the copy can never exhaust it; otherwise the root temporary folder is used as before.
  */
 const OFF_ROOT_SCRATCH = [process.env.CONCIERGE_HISTORY_SCRATCH_DIR, "/build/concierge-history-import"].filter((path): path is string => !!path);
-async function importScratchRoot(sourceBytes: number): Promise<string> {
+/** The scratch folder for an import, or null when neither disk can take the copy with 1 GiB to spare:
+ * the import then waits rather than filling a nearly full root. */
+async function importScratchRoot(sourceBytes: number): Promise<string | null> {
   const rootDevice = (await stat(tmpdir()).catch(() => null))?.dev;
   for (const candidate of OFF_ROOT_SCRATCH) {
     const mount = (await stat(dirname(candidate)).catch(() => null));
@@ -592,7 +595,9 @@ async function importScratchRoot(sourceBytes: number): Promise<string> {
     if (!space || space.bavail * space.bsize < sourceBytes + 1024 ** 3) continue;
     try { await mkdir(candidate, { recursive: true, mode: 0o700 }); return candidate; } catch { continue; }
   }
-  return tmpdir();
+  // Root also holds the ledger, so it keeps 4 GiB after the copy; below that the import waits.
+  const root = await statfs(tmpdir()).catch(() => null);
+  return root && root.bavail * root.bsize >= sourceBytes + 4 * 1024 ** 3 ? tmpdir() : null;
 }
 /**
  * Only one process imports a conversation at a time. The queue is per process and two history
@@ -601,23 +606,23 @@ async function importScratchRoot(sourceBytes: number): Promise<string> {
  * the claiming pid; a claim whose process is gone, or older than any import can run, is taken over.
  */
 async function claimImport(sessionUuid: string): Promise<(() => Promise<void>) | null> {
-  const path = `${cachePath(sessionUuid)}.import-claim`;
+  // An exclusive kernel flock on a file that is never deleted: the kernel releases it when this
+  // process closes the descriptor or dies, so there is no stale claim to judge, read or remove.
+  // (A pid-in-file claim could be read before its writer filled it, and two contenders taking over
+  // a stale one could remove each other's claims.) A short-lived flock child locks the inherited
+  // open-file description, as claude-transcript-lock does, so the Bun loop never blocks.
+  if (process.platform !== "linux") return async () => {};
+  const path = `${cachePath(sessionUuid)}.import-lock`;
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const handle = await openFile(path, "wx", 0o600);
-      await handle.writeFile(JSON.stringify({ pid: process.pid, at: Date.now() }));
-      await handle.close();
-      return async () => { await unlink(path).catch(() => {}); };
-    } catch (error: any) {
-      if (error?.code !== "EEXIST") throw error;
-      const held = await readFile(path, "utf8").then(text => JSON.parse(text)).catch(() => null);
-      const alive = Number.isSafeInteger(held?.pid) && (() => { try { process.kill(held.pid, 0); return true; } catch { return false; } })();
-      if (alive && Date.now() - Number(held?.at) < 10 * 60_000) return null;
-      await unlink(path).catch(() => {});
-    }
-  }
-  return null;
+  const fd = openSync(path, fsConstants.O_CREAT | fsConstants.O_RDWR | fsConstants.O_NOFOLLOW | fsConstants.O_CLOEXEC, 0o600);
+  const locked = await new Promise<boolean>(resolve => {
+    const child = spawn("/usr/bin/flock", ["--exclusive", "--nonblock", "3"], { stdio: ["ignore", "ignore", "ignore", fd] });
+    child.once("error", () => resolve(false));
+    child.once("exit", code => resolve(code === 0));
+  });
+  if (!locked) { closeSync(fd); return null; }
+  let released = false;
+  return async () => { if (!released) { released = true; closeSync(fd); } };
 }
 const queuedVerifications = new Map<string,Promise<void>>();
 let importLane = Promise.resolve();
@@ -811,7 +816,13 @@ function queueCanonicalImport(sessionUuid: string, cwd: string, sourcePath: stri
     const release = await claimImport(sessionUuid);
     if (!release) { heldElsewhere = true; return; }
     const sourceBytes = (await stat(sourcePath).catch(() => null))?.size ?? 0;
-    const scratch = await mkdtemp(join(await importScratchRoot(sourceBytes), IMPORT_SCRATCH_PREFIX)).catch(async error => { await release(); throw error; });
+    const scratchRoot = await importScratchRoot(sourceBytes);
+    if (!scratchRoot) {
+      await release(); heldElsewhere = true;
+      log("warn", "provider_history_import_deferred", { session_uuid: sessionUuid, source_bytes: sourceBytes, reason: "no_scratch_space" });
+      return;
+    }
+    const scratch = await mkdtemp(join(scratchRoot, IMPORT_SCRATCH_PREFIX)).catch(async error => { await release(); throw error; });
     const command = process.platform === "linux"
       ? ["setpriv", "--pdeathsig", "KILL", process.execPath, "run", worker, sessionUuid, cwd, sourcePath, cachePath(sessionUuid), String(cutoff)]
       : [process.execPath, "run", worker, sessionUuid, cwd, sourcePath, cachePath(sessionUuid), String(cutoff)];
