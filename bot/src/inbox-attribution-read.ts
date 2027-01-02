@@ -2,6 +2,7 @@ import type {Database} from 'bun:sqlite';
 import {localSessionNumber,peerRequestMessage,receiveSessionFromPeer} from './peer-identity';
 import {SERVICE_NOTICE_SCOPE,noticeTime} from './provider-free-notice';
 import {authorSessionOf} from './session-presence';
+import {pebbleDoor} from './pebble-arrival';
 import {FIXED_PRODUCER_DOORS,readerCaptureVia,shareDeliveryDoor,type InboxProducerKind} from './inbox-producer-sources';
 
 type Input={id:string;session_id:number;scope:string;action_id:string;kind:string;origin:'human'|'agent'|'service';
@@ -11,12 +12,6 @@ const inputById=(db:Database,id:string)=>db.query('SELECT * FROM session_inputs 
 const correction=(db:Database,id:string)=>db.query('SELECT author_session_id,reason,created_at FROM session_input_author_corrections WHERE input_id=?')
   .get(id) as {author_session_id:number|null;reason:string;created_at:string}|null;
 const human=(db:Database,input:Input)=>input.origin==='human'&&!correction(db,input.id);
-const minutesText=(ms:number)=>{const minutes=Math.round(ms/60_000);return minutes>=120?`${Math.round(minutes/60)} hours`:`${minutes} min`;};
-const pebbleWait=(source:{kind?:unknown;recordedAt?:unknown}|undefined,acceptedAt:string)=>{
-  if(source?.kind!=='pebble'||typeof source.recordedAt!=='string')return null;
-  const recorded=Date.parse(source.recordedAt),arrived=Date.parse(acceptedAt.includes('T')?acceptedAt:acceptedAt.replace(' ','T')+'Z');
-  return Number.isFinite(recorded)&&Number.isFinite(arrived)&&arrived-recorded>120_000?arrived-recorded:null;
-};
 const captureDevices:Record<string,string>={'ios-share-extension':'iPhone share','ios-action-button':'iPhone Action Button',
   'apple-watch':'Watch','mac-capture':'Mac quick capture'};
 
@@ -129,8 +124,7 @@ export function inboxAttribution(db:Database){
     if(typeof body?.door==='string')return body.door;
     const capture=body?.capture?.source;
     if(capture?.kind==='pebble'){
-      const wait=pebbleWait(capture,input.created_at);
-      return wait===null?'Pebble':`Pebble · recorded ${noticeTime(db,Date.parse(capture.recordedAt))}, reached the server ${minutesText(wait)} later`;
+      return pebbleDoor(capture,input.created_at,ms=>noticeTime(db,ms));
     }
     const readerDoor=readerCaptureVia(capture);
     if(readerDoor)return shareDeliveryDoor(readerDoor,capture,input.created_at,ms=>noticeTime(db,ms));

@@ -71,11 +71,26 @@ suspended in the background, or the ring not yet synced), it arrives late, often
 in a burst with its neighbours, and every attempt is accepted on the first try.
 Ingress logs the gap as `received_after_recorded_ms` on `pebble_capture_shape`.
 Cloudflare's worker invocation count shows whether an earlier attempt reached the
-edge at all. Once the gap passes two minutes (`pebbleArrivalWaitMs` in
-`session-inbox.ts`), the Inbox message's door reads "Pebble · recorded <time>,
-reached the server N min later". The Inbox agent's input carries an "Arrived late"
-line, so a burst of old notes reads as the phone catching up, not as the Inbox
-holding them (2026-10-07: notes were 21–23 minutes late and he read that as being ignored).
+edge at all. Once the gap passes two minutes (`pebble-arrival.ts`), the Inbox
+message's door reads "Pebble · recorded <time>, reached the server N min later".
+The Inbox agent's input carries an "Arrived late" line, so a burst of old notes
+reads as the phone catching up, not as the Inbox holding them (2026-10-07: notes
+were 21–23 minutes late and he read that as being ignored).
+
+`recordedAt` is the ring's button-press time only when the ring's transfer carries
+it; otherwise Pebble's app sends the moment the phone took the recording off the
+ring (`buttonPressed ?: task.created` in its `RecordingProcessingQueue`). A note
+held on the ring then arrives seconds after its `recordedAt`, and the two-minute
+check cannot see it (2027-01-01: seven notes held since before the Dec 31 party
+arrived within 42 seconds, each 1–5 seconds after its timestamp). Ingress therefore
+checks a physical bound: a webhook cannot arrive before the words were said, so a
+gap shorter than the transcript takes at four words a second means the time is not
+when he spoke. Such a note is stored with `metadata.spokenTime: "unknown"`, its
+door reads "Pebble · held on the ring, spoken some time before <arrival>", the
+Inbox agent is told to check it is still current before acting, and ingress logs
+`pebble_capture_late` (warn) for it and for any note over two minutes late.
+`pebble_capture_shape` also lists the `X-Index-*` headers sent and, when request
+signing is on, `received_after_sent_ms` from the app's own send time.
 
 Public health:
 
