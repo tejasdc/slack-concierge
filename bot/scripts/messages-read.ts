@@ -24,11 +24,13 @@ import { recordMessagesRead } from '../src/messages-read-log';
 import { ledgerRows } from '../src/ledger-rows';
 import { attachmentRefusal, exportAttachment, listAttachments, messageWords } from '../src/messages-attachments';
 import { readTapbacks } from '../src/messages-tapbacks';
+import { readCarrierCounts } from '../src/messages-carrier-counts';
 
 const usage = 'usage: router-actions.sh messages [--with <number, address or chat name> | --chat-guid <exact conversation GUID>]'
   + ' [--days <n> | --all | --from YYYY-MM-DD --before YYYY-MM-DD] [--q <words>] [--limit <n, default 50, max 500>]'
   + ' | --tapbacks --chat-guid <exact direct conversation GUID> --from YYYY-MM-DD --before YYYY-MM-DD [--limit <n>]'
-  + ' | --attachment <attachment id from a read> --to <folder>. Without dates, word searches cover all local history and other reads cover seven days. Dates are UTC; before is exclusive.';
+  + ' | --attachment <attachment id from a read> --to <folder>. Without dates, word searches cover all local history and other reads cover seven days. Dates are UTC; before is exclusive.\n'
+  + '       router-actions.sh messages-carrier-counts (no arguments)';
 
 function option(args: string[], name: string): string | undefined {
   const at = args.indexOf(name);
@@ -37,6 +39,11 @@ function option(args: string[], name: string): string | undefined {
 
 const args = process.argv.slice(2);
 const tapbacks = args.includes('--tapbacks');
+const carrierCounts = args.includes('--carrier-counts');
+if (carrierCounts && args.length !== 1) {
+  console.error(JSON.stringify({ error: 'MESSAGES_CARRIER_COUNTS_TAKES_NO_ARGUMENTS' }));
+  process.exit(2);
+}
 if (args.includes('--help') || args.includes('-h')) { console.log(usage); process.exit(0); }
 if (process.platform !== 'darwin') {
   console.log(agentJson({ error: 'MESSAGES_NOT_ON_THIS_MACHINE', message: 'His texts live only on the Mac. Ask a Mac session, or read his own sent texts through thnkr.ing.' }));
@@ -92,7 +99,25 @@ const MAX_DATE_SECONDS = 8_640_000_000_000;
 const now = Date.now() / 1000;
 const since = (historical ? fromTime! : now - days * 86_400) - APPLE_EPOCH;
 const until = (historical ? beforeTime! : now) - APPLE_EPOCH;
-const database = new Database(join(homedir(), 'Library', 'Messages', 'chat.db'), { readonly: true });
+const openMessages = () => new Database(join(homedir(), 'Library', 'Messages', 'chat.db'), { readonly: true });
+if (carrierCounts) {
+  try {
+    const source = openMessages();
+    let counts;
+    try {
+      counts = readCarrierCounts(source);
+    } finally {
+      source.close();
+    }
+    recordMessagesRead({ event: 'messages_carrier_counts_read', cwd: process.cwd() });
+    console.log(JSON.stringify(counts));
+    process.exit(0);
+  } catch {
+    console.error(JSON.stringify({ error: 'MESSAGES_CARRIER_COUNTS_UNAVAILABLE' }));
+    process.exit(2);
+  }
+}
+const database = openMessages();
 if (tapbacks) database.exec('BEGIN'); // Source and reaction evidence must come from one snapshot.
 const selectedChat = selectedChatGuid ? database.query(`
   SELECT c.ROWID AS id FROM chat c

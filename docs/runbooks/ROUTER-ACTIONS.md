@@ -546,6 +546,17 @@ reports through the installed service-notice script, run as root with
 
 ## Reading his texts (Mac)
 
+Use the installed `router-actions.sh messages-carrier-counts` on the Mac with
+no arguments. From the server, ask a Mac session for this fixed operator
+read. The existing signed Concierge host reads the current Mac store and
+returns exactly four counts, grouped under `SMS` and `RCS` with
+`incoming` and `outgoing` keys. It matches case-sensitive native service
+labels and integer direction values zero and one. Counts cover all
+retained local rows and do not establish device or forwarding provenance.
+The query reads only service and direction. The result contains no
+per-message metadata. A pinned release without support refuses the
+command. The existing Messages diagnostics record successful calls.
+
 Use `messages --tapbacks --chat-guid <exact direct GUID> --from YYYY-MM-DD --before YYYY-MM-DD`
 for a metadata-only window. A server-native scheduled session uses its ordinary Mac
 Messages request with the authorized chat and date scope. Scheduled callers use

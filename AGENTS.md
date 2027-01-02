@@ -12,7 +12,8 @@ wording and Tejas's quoted reasons as dated evidence, not current operating auth
 ## Work and delivery
 
 - The signed Mac Messages reader supports an optional, exact direct-chat Tapback
-  metadata read through the existing Mac Messages request path. See
+  metadata read and a fixed SMS/RCS count by direction through the existing Mac
+  Messages request path. See
   [Reading his texts](docs/runbooks/ROUTER-ACTIONS.md#reading-his-texts-mac)
   for scope, coverage and release verification.
 
